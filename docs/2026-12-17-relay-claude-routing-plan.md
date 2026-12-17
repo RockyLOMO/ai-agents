@@ -1,8 +1,8 @@
 # Claude Code 专用中转：轻量化安全切换与会话路由实施计划
 
-- 日期：2026-12-17；状态：待实施（本提交仅计划）
+- 日期：2026-12-17；修订：v2（底层模块抽象、Command Code 扩展边界）；状态：待实施（本提交仅计划）
 - 基线：main / db4a0f73ce3d1119251b06e91119af4948c0ee16，BUILD=2026-12-16h
-- 范围：relay-dashboard/relay-retry-proxy.mjs 及现有测试、README；只保证 Claude Code CLI 的 Anthropic Messages / count_tokens 链路，不扩展其他客户端、OpenAI 协议或多租户。
+- 范围：relay-dashboard/relay-retry-proxy.mjs 及拟新增 core 模块、现有测试、README；只保证 Claude Code CLI 的 Anthropic Messages / count_tokens 链路，不扩展其他客户端、OpenAI 协议或多租户。
 - 原则：个人使用、内存优先、少磁盘 IO、无新增运行时依赖、无数据库/Redis/消息队列；不重写已经稳定的 gzip、流式上传、HTTP keep-alive、SSE 透传与看板。
 - 线上状态：README 记录 16h 已于 12-16 23:44 发布；本计划未连接生产、未使用用户凭据、未执行测试。实际线上配置、模型能力及第三方响应需实施时核实。不得将凭据或真实请求内容提交到公开仓库。此前聊天中暴露的入口凭据需由用户轮换。
 
@@ -11,6 +11,8 @@
 | 项 | 决策 |
 |---|---|
 | 客户端 | 仅 Claude Code CLI；原客户端模型别名、max effort 等尽量不改 |
+| 底层抽象 | ModelRouter、ProviderRouter、KeyPool、SessionStore、ProviderAdapter、Transport 明确分层，原生 ESM 模块、同进程运行 |
+| 供应商范围 | 本期仅现有 New API、OpenCode；Command Code 为下一步接入目标，本期用通用适配器与 mock 验证扩展能力；DeepSeek 官方 API 暂不考虑，不配置、不接入、不测试其真实接口 |
 | 夜间 | 硬规则：北京时间默认 23:00–次日 08:59（含最后一分钟），可以安全点延迟数分钟，不能长期继续 New API；结束后不强制立刻来回切换 |
 | Key 策略 | 删除 random（含其加权/随机组内选择分支）；保留已有组级 sticky（默认保持 300s，兼容可选）；新增 session-sticky 并作为默认；Key 限额/失效时自动换可用 Key |
 | 切换模式 | strict / compatible / aggressive 三种，默认 aggressive；任何模式都不得绕过协议和容量硬限制 |
@@ -44,17 +46,42 @@
 | L1916–1942 refreshGoQuota | 官方额度查询仅显示 | 保留，不接入本期调度 |
 | L2663–2935 admin/server | GET/POST 管理与转发混用入口；health 依赖 Host | 统一鉴权、资源准入、结构化错误 |
 
-## 3. 最小代码组织
+## 3. 底层抽象（必须实施，不只是把函数改名）
 
-优先在现有 mjs 内按功能分区，只有路由逻辑明显过大时才新增同目录 relay-routing.mjs（纯函数/状态，不引入依赖）；不拆 dashboard HTML，不改变部署脚本单文件交付约定，若拆文件必须同时更新所有 build、复制、镜像及回滚脚本，否则保持单文件。以下函数名为拟新增，非已存在。
+### 3.1 目标与模块边界
 
-- readRequestMeta / inspectHistory：读取 model、max_tokens、thinking、tools、messages 的结构化摘要。
-- ModelRegistry：静态配置表+启动验证，不建 class 层级。
-- chooseRoute / buildCandidates / validateCandidate / prepareForRoute：纯决策、候选排序、校验及必要的请求改写。
-- SessionStore / pickSessionKey：Map + 有界淘汰；复用 makePool 的分组权重。
-- classifyFailure / applyCooldown / selectNextAttempt：统一错误分类、熔断及回退。
-- noteAttempt / normalizeUsage：复用现有 tr、用量环形数组；无额外日志服务。
-- handle 仍负责 I/O 生命周期；transport 不参与业务路由。保持原路径、响应格式、看板入口与客户端配置兼容。
+现有 relay-retry-proxy.mjs 同时处理业务路由、Key、网络、看板，未来增加供应商时不能继续在 handle 中增加 if (provider === ...) 分支。采用 Node 原生 ESM、普通函数/对象、Map；不使用依赖注入框架、不引入第三方包、服务进程仍只有一个。以下路径和接口为拟新增，实施时以源码为准；不为每个小函数单建文件。
+
+| 文件（相对 relay-dashboard/） | 职责与最小接口 | 从现有代码迁移/复用 |
+|---|---|---|
+| core/model-router.mjs | ModelRegistry、ModelRouter：resolveIntent(meta, session, policy, now) → 有序逻辑模型候选、允许 provider 集合、切换原因/截止；validateCandidate(meta, targetCapabilities) → allow/deny + reason；inspectHistory(meta) → 安全点/历史能力要求 | canon、peakHours、nightCfg/nightActive、fallback chain、sessionRouter 内模型决策、handle 夜间/force/GLM 特例。只做逻辑模型和约束，不选 Key、不发 HTTP |
+| core/provider-router.mjs | ProviderRouter：listCandidates(intent, snapshot, binding) → provider×wire model 有序目标；selectNextAttempt(ctx, failure) → 下一候选或终止；checkAdmission(target, now, policy) → 是否仍满足夜间准入 | routes、跨上游 fallback、handle 中 provider 选择、重试决策；只看配置、已知冷却、会话和并发，不解析凭据、不直接请求网络 |
+| core/key-pool.mjs | KeyPool：pick(target, binding, exclude, now)、reportFailure(keyId, target, error)、reportSuccess(...)、reload(snapshot)；输出稳定 Key ID/内部凭据句柄 | makePool、smoothStep、pickSticky、熔断/回探。管理 group 权重、session-sticky 绑定、账户限额主体；禁止了解时段和逻辑模型兜底顺序 |
+| core/session-store.mjs | SessionStore：get/peek、begin、commit/abort、scheduleSwitch、evict、snapshot/restore；generation 防旧请求覆盖 | sessions、busy、touchSession、evictSession、binding、force。仅保存元数据，不保存完整历史；与 dashboard recent_page_count 解耦 |
+| core/provider-adapter.mjs | 统一 AnthropicAdapter 合约：prepareRequest(meta, rawBody, target)、classifyError(status, headers, boundedBody)、normalizeUsage(event)、inspectResponse(event)、可选 readQuota；通过 adapter registry 按配置取适配器 | swapModel、请求认证头生成、usage 归一、错误匹配；共享通用 Anthropic 实现，仅存在实测协议差异时加小型 provider hook。不是每家重复实现整个协议栈 |
+| core/transport.mjs | Transport：acquire/release、send(target, prepared, signal)、stream/abort；独立连接池、缓冲预算、gzip、SSE、超时、头过滤 | makeUpstream 的连接池部分、StreamBody、sendUpstream、readAll、filterHeaders、并发槽。传入已确定的 endpoint/headers/body，禁止自行选择模型、供应商或 Key |
+| relay-retry-proxy.mjs | Composition Root：读取配置、组装模块、管理鉴权与 HTTP 入口、handle 编排、看板和现有持久化 | 保留入口与控制面；handle 不再维护多套供应商/模型分支，原 dashboard HTML 不拆、不重写 |
+
+模块间只传普通对象/引用，不做全量 JSON 深拷贝。依赖方向：入口组装 → ModelRouter → ProviderRouter → KeyPool，SessionStore 由入口注入供路由读写；ProviderAdapter 准备协议，Transport 独立执行。核心模块不得反向 import 入口或看板；不通过共享全局变量隐式耦合。统一通过配置快照（带 generation）和注入的 now()、log()、transport() 进行测试；不依赖生产时钟或网络。
+
+### 3.2 最小通用数据契约
+
+- RequestMeta：sessionIdHash、logicalModel、requestedWireName、isCountTokens、historySummary、contextEstimate、maxTokens、requiredCapabilities、originalBody（引用）；只在需要时解析。
+- ModelIntent：logicalModelCandidates[]、allowedProviderIds（夜间硬约束等）、policy、reason、deadline；ModelRouter 不含具体供应商认证。
+- RouteTarget：logicalModel、providerId、wireModel、adapterId、capabilities、endpointRef、keyPoolRef；实际模型与客户端声明分开，不含密钥明文。
+- AttemptContext：target、keyId、sessionGeneration、attemptNo、deadline、signal、committedToClient；密钥仅在适配器组装上游头时通过内部句柄读取。
+- AttemptResult：kind（success/rate_limit/quota/auth/model_unavailable/protocol_error/transport_error/incomplete_stream 等）、scope、retryAt、usage、stopReason、responseCommitted；错误分类不得把普通 429 当作账户月限额。
+- SessionBinding：session + logicalModel → providerId、keyId、generation、lastCompleted、pendingSwitch；不存完整请求或原始 session ID。
+
+handle 的唯一路径：鉴权/资源准入 → 请求摘要 → ModelRouter.resolveIntent → ProviderRouter.listCandidates → KeyPool.pick → Adapter 校验/适配 → Transport.send → Adapter 分类/usage → SessionStore/KeyPool 更新 → 成功透传或统一回退。每次实际发送（含重试、探测、count_tokens、排队取槽后）必须调用同一夜间准入；已发送响应不重放。所有模块复用一份不可变路由快照，不因重试递归调用 handle。夜间规则属于 ModelRouter/ProviderRouter，不允许写死 OpenCode 作为网络层特例；配置默认只允许 OpenCode。
+
+### 3.3 供应商扩展合约
+
+本期生产仅使用现有 New API 和 OpenCode；Flash 的 provider list 默认只有 opencode。下一步会增加 Command Code：本期通过独立 mock provider 验证仅新增配置即可路由、独立认证/连接池/Key 池、正确 wire model、同模型故障转移、夜间准入和独立 usage；不要求现在购买或启用 Command Code。真实接入时以当时官方文档和最小实测确认 base URL、wire model、Anthropic 认证、count_tokens、Thinking 历史和 usage 格式；如通用 adapter 已兼容，仅改配置；如有差异，仅在 adapter registry 增加小 hook 和 fixture，不修改 ModelRouter、ProviderRouter、KeyPool、SessionStore、Transport 或 handle。DeepSeek 官方 API 本期及下一步明确不纳入，不写专属 adapter、配置样例、真实调用或探测。通用合约保留以后扩展能力，但不提前实现未使用功能。
+
+### 3.4 部署兼容
+
+现有部署及历史 build 为单 mjs，拆分源码必须同步修改部署/测试/镜像/回滚链路，不能漏传模块。保持原入口文件名和 Node 启动参数不变；采用原生 ESM 文件随入口同版本复制（启动时模块加载，不增加逐请求 IO），无需 bundler。新 build 保存入口与 core/ 文件的完整同版本快照，发布前校验清单和 SHA256；禁止新入口搭旧 core。旧 16h 单文件 build 原样保留可独立回滚。实施时检查 Install-RelayProxyTask.ps1、relay-retry-proxy.bat、.ai-agents/relay-dashboard/scripts 下 deploy-rehearsal.tpl.ps1、deploy-switch.tpl.ps1、mirror_local.mjs、preview_setup.ps1 及所有复制单 mjs 的 mock/test 脚本（以实际检索结果为准），统一复用一份文件清单/复制帮助方法，不为每个脚本重新维护模块列表。生产发布仍须先通知用户；本次只提交计划。
 
 ## 4. 配置与模型能力
 
@@ -69,14 +96,14 @@
 | claude_session_idle_minutes | 保留 10；仅辅助判断，不等于安全点 |
 | night_opencode_enabled/from/to | 保留 true / 23:00 / 08:59 |
 | night_switch_grace_seconds | 300；合法范围 0–600；到期强制执行夜间准入 |
-| night_model | deepseek-v4.1-flash（归一名）；night_providers 默认 [opencode]，可显式增加已授权的同模型供应商 |
+| night_model | deepseek-v4.1-flash（归一名）；night_providers 默认 [opencode]；未来启用 Command Code 后，只有明确配置才允许夜间使用它 |
 | max_request_bytes / max_buffered_bytes | 67108864 / 536870912；包含原始请求、改写副本、gzip 和保留缓冲的预算，允许配置但不能无限 |
 | max_queued / queue_timeout_ms | 128 / 120000；按上游队列，总量受内存预算约束 |
 | upload_idle_timeout_ms | 120000；仅上传阶段，SSE 长响应不受此限制 |
 | retry_budget_ms / max_attempts | 120000 / 12；仅代理内部重试阶段，从首次尝试算起，不限制成功流的生成时间 |
 | persist_interval_s | 默认建议 300（已有显式配置保留）；无变化不写；可关持久化 |
 
-配置示例不含凭据，沿用 key 文件和 allow；路径不变。新增 model_providers 映射每个逻辑模型到有序 provider 列表（如 Flash: opencode → commandcode → deepseek-official）。provider 内含 wire_model、base_url、key_pool_file/token_file、max_concurrent、capabilities。New API 可仍是主站，按模型映射多个能力条目。旧 model_upstreams/fallbacks 在启动时转换为统一内部结构，原配置无需立即迁移；旧链如 kimi-k3 → glm-5.4 以及 minimax-m4 → glm-5.4 → kimi-k3 保留，以实际文件为准。去环、去重并禁止未知 provider/重复目标；无凭据的备用 provider 不启用；明确限制账户范围，仅使用获授权的渠道与配额，不把同账户多 Key 当成额外额度。
+配置示例不含凭据，沿用 key 文件和 allow；路径不变。新增 model_providers 映射每个逻辑模型到有序 provider 列表（本期 Flash: [opencode]；未来启用 Command Code 后可变为 [opencode, commandcode]）。provider 内含 adapter_id、base_url、key_pool_file/token_file、max_concurrent；每个 provider×model 映射单独含 wire_model、capabilities。配置与运行时凭据分离，不含密钥明文。New API 可仍是主站，按模型映射多个能力条目。旧 model_upstreams/fallbacks 在启动时转换为统一内部结构，原配置无需立即迁移；旧链如 kimi-k3 → glm-5.4 以及 minimax-m4 → glm-5.4 → kimi-k3 保留，以实际文件为准。去环、去重并禁止未知 provider/重复目标；无凭据的备用 provider 不启用；明确限制账户范围，仅使用获授权的渠道与配额，不把同账户多 Key 当成额外额度。
 
 ### 4.2 能力注册表
 
@@ -84,7 +111,7 @@
 
 | 逻辑模型 | 当前/计划 provider | 客户端别名 | 核验项 |
 |---|---|---|---|
-| deepseek-v4.1-flash | OpenCode、未来可配 Command Code/官方 | Opus、默认 | 1214 实际版本、1M 及输出限制、thinking/effort、图片和工具协议 |
+| deepseek-v4.1-flash | OpenCode；Command Code 后续接入（本期仅 mock 扩展验证） | Opus、默认 | 1214 实际版本、1M 及输出限制、thinking/effort、图片和工具协议 |
 | glm-5.4 | New API | Fable | 实际上下文/输出、adaptive/effort、tool_reference |
 | kimi-k3 | New API | Sonnet | 同上，特别是 thinking 历史 |
 | MiniMax-M3.1-Flash | New API | Haiku | 同上 |
@@ -165,9 +192,9 @@
 ## 9. 实施顺序与交付文件
 
 阶段 A（先安全与基础，独立可验）：修改 computeHot、readAll/StreamBody/acquire/release/sendUpstream、recentAllowed、emergencyForward；完成 Host 鉴权收口、缓冲预算、熔断及重试预算、热加载修复。增加 test_resources.mjs（建议新文件）。不调整线上配置、不部署。
-阶段 B（路由核心）：修改 routes/makePool/sessionRouter/handle，建立 ModelRegistry、SessionStore、provider 列表及 session-sticky；迁移旧配置、去掉 random；补充 test_sticky、test_sessions、test_upstreams；删除 GLM 特例及重复路由逻辑。
+阶段 B（底层抽象为强制交付项）：按第 3 节新建 core/ 六个模块，迁移 routes/makePool/sessionRouter/handle 的相应职责，定义统一数据契约，建立 ModelRegistry、SessionStore、provider 列表及 session-sticky；迁移旧配置、去掉 random；补充 test_sticky、test_sessions、test_upstreams，新增纯函数测试 test_routing_core.mjs；删除 GLM 特例及重复路由逻辑。现有 New API/OpenCode 先通过；随后新增 Command Code 形态的 mock 配置验证扩展，不启用真实账户。同步修正模块复制/部署/镜像/回滚文件清单。
 阶段 C（跨模型/夜间）：增加 inspectHistory/prepareForRoute/夜间 pending/deadline/能力验证；改 test_force、test_settings、test_chain；新建 test_model_switch.mjs，模拟真实 Anthropic 内容块、SSE 和时间。实际 provider 小流量核验独立于 mock；未验证的适配不得默认开启。
-阶段 D（统计与回归）：修改 noteRecent/normTok/stateSnapshot/stateRestore/dashboard 相关函数；扩展 test_recent、test_persist、test_ajax；README 增配置、模式、硬夜间边界、失败行为与迁移说明。更新 .ai-agents/relay-dashboard/测试套件.md、部署与回滚.md 及 run_all.ps1，复用既有脚本。若新增模块，则同时修改部署/回滚文件清单。既有脚本不被静默绕过。
+阶段 D（统计与回归）：修改 noteRecent/normTok/stateSnapshot/stateRestore/dashboard 相关函数；扩展 test_recent、test_persist、test_ajax；README 增配置、模式、硬夜间边界、失败行为与迁移说明。更新 .ai-agents/relay-dashboard/测试套件.md、部署与回滚.md 及 run_all.ps1，复用既有脚本。核对第 3.4 节的模块部署/回滚文件清单。既有脚本不被静默绕过。
 阶段 E（发布前）：node --check、所有本地 mock、现有全量回归与有限真实渠道测试通过；记录版本和测试证据，用户确认后按部署文档发布。不得将计划完成误认为实现完成。
 
 A、B 的纯状态/资源测试可并行编写，B 依赖 A 的重试/认证契约，C 依赖 B 的路由接口，D 可与 C 并行开发统计但最终统一 trace 字段。仅一个 agent 合并修改核心 mjs，避免相互覆盖；使用同一基线及独立 worktree，不在生产实例做开发验证。
@@ -180,7 +207,7 @@ A、B 的纯状态/资源测试可并行编写，B 依赖 A 的重试/认证契�
 |---|---|---|
 | R01 | 50 个合法 session，各 20 次正常请求，跨 300s | session-sticky 100% 同 Key/provider（无故障/配置变化）；组权重在足够样本接近设定 ±10个百分点 |
 | R02 | 一个 Key 返回 429/401/无模型权限 | 合规备用 Key 自动接替，后续同 session 保持；同账户共享硬额度不绕过 |
-| R03 | OpenCode 限额，同模型有 Command Code/官方 mock | 先同模型再跨模型；模型 wire ID 与 provider 匹配；没配置的 provider 不发 |
+| R03 | OpenCode 限额，同模型有 Command Code 形态 mock | 先同模型再跨模型；模型 wire ID 与 provider 匹配；没配置的 provider 不发 |
 | R04 | strict / compatible / aggressive，完整及未完成工具循环 | 三种模式符合 5.2；不兼容历史不送上游；工具 ID 和结果顺序完整 |
 | R05 | 假时钟 22:59:59、23:00、23:04:59、23:05、次日 08:59:59、09:00 | 夜间新会话立即迁移；宽限仅既有会话；截止后 New API 新请求数=0；已在途 SSE 正常结束 |
 | R06 | 夜间 force GLM、GLM fallback、count_tokens、排队、后台探测、emergency | 截止后全部不调用 New API；夜间目标不可用标准错误；恢复后 force 仍保留 |
@@ -197,19 +224,21 @@ A、B 的纯状态/资源测试可并行编写，B 依赖 A 的重试/认证契�
 | R17 | 单槽累计 3,000,000,000 token，存盘重启、旧 state | 不溢出，统计正确；旧记录兼容；无变化不写；快照不含 Key、body 或原始 session |
 | R18 | 原生 Claude Code CLI 当前版本真实链路 | 固定模型完成 Read/Edit/Bash/子 Agent；跨模型在新回合/compact 后及已验证工具循环继续；未知兼容情形按策略拒绝，禁止声称无条件连续 |
 | R19 | 性能对比基线，同机同负载，5MiB 原样请求 | 保留 gzip/流式上传；正常快路径 p95 代理新增开销目标≤基线+10%或20ms（取较宽者），不新增逐请求同步磁盘写 |
-| R20 | 全量脚本、镜像、回滚 | 所有适用套件 exit=0，生产不被碰；旧 build 可回滚，配置备份/旧 state 路径可用 |
+| R20 | 全量脚本、镜像、回滚 | 所有适用套件 exit=0，生产不被碰；新入口与 core 文件完整同版本，旧单文件 build 可回滚，配置备份/旧 state 路径可用 |
+| R21 | 新增第三个 Anthropic mock provider（模拟未来 Command Code），不修改核心源码 | 仅配置即可注册模型、wire ID、独立 Key 池、认证、连接池、冷却和 usage；故障转移顺序正确；未显式允许时夜间调用次数=0；允许后能同模型兜底 |
+| R22 | 模块边界与依赖检查 | 六个 core 模块可独立 import/测试，无入口反向依赖、无第三方依赖；handle 无供应商专属选择分支，Transport 不选路；原生产只配置 New API/OpenCode 即可启动，无 Command Code/DeepSeek 官方真实探测 |
 
 最小命令（Windows pwsh，仓库根目录；新脚本完成后纳入 all）：
 - node --check relay-dashboard/relay-retry-proxy.mjs
-- pwsh -NoLogo -NoProfile -File .ai-agents/relay-dashboard/scripts/run_all.ps1 -Only test_sessions.mjs,test_sticky.mjs,test_upstreams.mjs,test_force.mjs,test_settings.mjs,test_model_switch.mjs,test_resources.mjs
+- pwsh -NoLogo -NoProfile -File .ai-agents/relay-dashboard/scripts/run_all.ps1 -Only test_sessions.mjs,test_sticky.mjs,test_upstreams.mjs,test_force.mjs,test_settings.mjs,test_model_switch.mjs,test_resources.mjs,test_routing_core.mjs
 - pwsh -NoLogo -NoProfile -File .ai-agents/relay-dashboard/scripts/run_all.ps1
 - 真实 Claude Code 测试需使用独立测试入口、临时 workspace 及授权的最小额度，脱敏记录各 provider 版本、count_tokens/usage、HTTP/SSE 结果；不使用用户聊天中披露的 Key。
 
-完成标准：R01–R20 有测试证据，未通过/不可测项单独标记并限制相应功能；不得为了通过测试删除硬约束。特别是夜间已过硬截止、且目标无法兼容时，宁可返回明确错误也不能偷用 New API；不能承诺所有历史都能被任意模型接续。
+完成标准：R01–R22 有测试证据，未通过/不可测项单独标记并限制相应功能；不得为了通过测试删除硬约束。特别是夜间已过硬截止、且目标无法兼容时，宁可返回明确错误也不能偷用 New API；不能承诺所有历史都能被任意模型接续。
 
 ## 11. 本期明确不做
 
-其他客户端、OpenAI 协议转换、多租户、账号管理系统、分布式调度、Redis、数据库、请求体落盘、自动摘要模型、完整账单系统、额度预测/智能调权、动态 GPU 调度、全量 tracing、生产自动部署、为未用模型建立适配器。尽量复用现有功能；新增一个小 Map/计数器能解决的事，不引入独立服务。
+DeepSeek 官方 API（不配置、不适配、不调用）、Command Code 真实付费接入（后续单独启用）、其他客户端、OpenAI 协议转换、多租户、账号管理系统、分布式调度、Redis、数据库、请求体落盘、自动摘要模型、完整账单系统、额度预测/智能调权、动态 GPU 调度、全量 tracing、生产自动部署、为未用模型建立适配器。尽量复用现有功能；新增一个小 Map/计数器能解决的事，不引入独立服务。
 
 ## 12. 回滚与执行注意事项
 
