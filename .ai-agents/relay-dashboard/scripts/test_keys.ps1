@@ -19,9 +19,11 @@ function Get-State { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__stat
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function Clear-Hits { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__clear | Out-Null }
 function KeyHits { @((Get-State).keyHits) }
-function Get-Health { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:8419/__relay_proxy_health | ConvertFrom-Json }
+$Auth = @('-u', 'admin:kit-pass-2026')            # 管理端点的口令（2026-12-17 起一律要：本机也没有豁免；假口令在 scripts/lib/relay-test-kit.mjs 里）
+function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载按稳定 ID 保留熔断，不再顺带清）
+function Get-Health { curl.exe -s --noproxy '*' -m 3 @Auth http://127.0.0.1:8419/__relay_proxy_health | ConvertFrom-Json }
 function Reset-Pool { Set-Mock 'm4=up'; Set-Mock 'glm=up'; Set-Mock 'kimi=up'; foreach ($k in 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'stranger') { Set-Mock "key=$k&mode=up"; Set-Mock "noacc=${k}:x:off" }; Reload-Keys; Clear-Hits }   # 顺带取消各 key 的「令牌无权访问模型」
-function Reload-Keys { (Get-Item "$kf\keys.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3; Clear-Hits }   # 触发 key 池热加载 = 清空熔断
+function Reload-Keys { (Get-Item "$kf\keys.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3; Reset-Cool; Clear-Hits }   # 触发 key 池热加载，再用管理接口清空熔断
 function Send([string]$json, [string]$ClientKey) {
     foreach ($f in 'hdr.txt', 'body.txt') { if (Test-Path "$t\$f") { Remove-Item "$t\$f" -Force } }
     [IO.File]::WriteAllText("$t\req.json", $json, $utf8)
@@ -42,7 +44,7 @@ function Send-Glm([string]$ClientKey) { Send '{"model":"glm-5.4","stream":true,"
 # 6 个 key，权重与线上一致：5 / 4 / 4 / 8 / 3 / 3（总 27）
 $KEYS6 = '{"keys":[{"key":"k1","weight":5},{"key":"k2","weight":4},{"key":"k3","weight":4},{"key":"k4","weight":8},{"key":"k5","weight":3},{"key":"k6","weight":3}],"allow":["client-ok"]}'
 [IO.File]::WriteAllText("$kf\keys.json", $KEYS6, $utf8)
-$CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_concurrent":0,"retry_waits_ms":[500,1000],"fallbacks":{"minimax-m4":["glm-5.4","kimi-k3"]},"fallback_error_pattern":"2056|Token Plan|使用上限|公平使用","fallback_cooldown_ms":6000,"fallback_probe_ms":3000,"key_pool_file":"' + ($kf.Replace('\', '/') + '/keys.json') + '","key_probes_per_level":2}'
+$CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_concurrent":0,"retry_waits_ms":[500,1000],"fallbacks":{"minimax-m4":["glm-5.4","kimi-k3"]},"fallback_error_pattern":"2056|Token Plan|使用上限|公平使用","fallback_cooldown_ms":6000,"fallback_probe_ms":3000,"key_pool_file":"' + ($kf.Replace('\', '/') + '/keys.json') + '","key_probes_per_level":2,"recent_page_user":"admin","recent_page_pass_sha256":"f3a6fd484104d4e42f42651b4fd06b3091ab1deaba23d94148ca7744d45a4ef5"}'
 [IO.File]::WriteAllText("$kf\relay-proxy.config.json", $CFG, $utf8)
 
 "=== setup ==="
@@ -134,7 +136,7 @@ $nAfter3 = (KeyHits).Count
 $sw = [Diagnostics.Stopwatch]::StartNew(); $r4 = Send-M4 $ClientOk; $sw.Stop()
 $n4 = @(KeyHits | Select-Object -Last 1)
 Check 'K8 前 3 个请求每个 429（每一级各试 2 个 key：M4 + glm + kimi 共 6 次，6 个 key 被逐个探完）' (($rs | Where-Object { $_.Code -ne '429' }).Count -eq 0 -and $nAfter3 -eq 18) "codes=$(($rs | ForEach-Object Code) -join ',') hits=$nAfter3"
-Check 'K8b 第 4 个请求：立即 429 返回，只打了上游 1 次（不循环）' ($r4.Code -eq '429' -and (KeyHits).Count -eq 19 -and $sw.ElapsedMilliseconds -lt 5000) "code=$($r4.Code) hits=$((KeyHits).Count) ms=$($sw.ElapsedMilliseconds)"
+Check 'K8b 第 4 个请求：立即 429 返回，不打上游（2026-12-17 起不再"强制试最后一级"；回的是最近一次的上游报错，带 Retry-After = 最早恢复的 key 的秒数）' ($r4.Code -eq '429' -and (KeyHits).Count -eq 18 -and $sw.ElapsedMilliseconds -lt 5000 -and $r4.Hdr -match '(?im)^retry-after:\s*[1-6]\s*$') "code=$($r4.Code) hits=$((KeyHits).Count) ms=$($sw.ElapsedMilliseconds) hdr=$(($r4.Hdr -split "`r?`n" | Where-Object { $_ -match '^(?i)retry-after' }) -join ' | ')"
 
 "=== K9 429 [1302] 速率限制 = key 自身限流 → 同一请求换 key 试同一个模型（2026-12-14f 起，用户定的：限流兜底到别的 key 的同一个模型） ==="
 Reset-Pool
@@ -354,7 +356,7 @@ Set-Mock 'noacc=k4:minimax-m4:en'; Clear-Hits                           # k4（�
 $codes = @{}; $null = 1..27 | ForEach-Object { $r = Send-M4 $ClientOk; $codes["$($r.Code)|$($r.Model)"] = 1 + [int]$codes["$($r.Code)|$($r.Model)"] }
 $kh = @(KeyHits); $i4 = [array]::IndexOf($kh, 'minimax-m4@k4')
 Check 'T1 27 个 M4 请求全部 200（客户端一次都没见到 403）；k4 对 minimax-m4 只被试了 1 次，紧跟的那一次是换 key 后的 M4' ($codes.Count -eq 1 -and $codes['200|'] -eq 27 -and $i4 -eq 0 -and $kh.Count -eq 28 -and $kh[1] -match '^minimax-m4@k[12356]$' -and @($kh | Where-Object { $_ -match '@k4$' }).Count -eq 1) (($codes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') + " hits=$($kh.Count) at=$i4 next=$($kh[$i4 + 1])"
-$j = curl.exe -s --noproxy '*' -m 5 'http://127.0.0.1:8419/__relay_proxy_recent?json=1' | ConvertFrom-Json
+$j = curl.exe -s --noproxy '*' -m 5 @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?json=1' | ConvertFrom-Json
 $k4 = @($j.groups[0].keys | Where-Object { $_.label -eq '#4(…k4)' })[0]
 $log = [IO.File]::ReadAllText("$kf\relay-proxy.log", $utf8)
 Check 'T2 页面上 k4 的状态是「暂不用于 minimax-m4（30 分钟）」；日志：key 切换 #4(…k4)：上游 403「… This token has no access to model minimax-m4 …」；30 分钟内不用它请求 minimax-m4' ($k4.state -eq '暂不用于 minimax-m4（30 分钟）' -and $k4.usable -eq $false -and $log -match 'key 切换 #4\(…k4\)：上游 403「\{"error":\{"code":"","message":"This token has no access to model minimax-m4","type":"new_api_error"\}\}」；30 分钟内不用它请求 minimax-m4') "state=$($k4.state) usable=$($k4.usable)"

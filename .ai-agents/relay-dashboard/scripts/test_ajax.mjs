@@ -1,9 +1,10 @@
 // test_ajax.mjs — 用无头 Edge（DevTools 协议）实测查询页面的脚本刷新。全部是本地实例（不碰线上）：
-//   8420（127.0.0.1，不要口令）跑主要场景；8421 / 8423 绑在 127.0.0.2 上、要口令（Host 不是 127.0.0.1，代理就按"经入口"处理），
-//   用来测两种真实的口令路径：网址里带口令打开、弹框里输口令打开（CDP 代答弹框）。mock 上游 4018 共用。
+//   8420（127.0.0.1）跑主要场景；8421 / 8423 绑在 127.0.0.2 上、要口令（Host 不是 127.0.0.1，代理就按"经入口"处理），
+//   用来测两种真实的口令路径：网址里带口令打开、弹框里输口令打开（CDP 代答弹框）。2026-12-17 起主实例也要口令（管理端点一律 Basic Auth，本机直连不豁免）：
+//   浏览器那一侧用 CDP 的 Network.setExtraHTTPHeaders 带上；J0 先测不带口令 / 带错口令 → 401。mock 上游 4018 共用。
 // 检查：不再整页刷新、数据变了才换内容、切 tab 不跳页、悬停读数在刷新后不丢、取失败的提示和恢复、401 的处理、后台不取、换版（build 变了）自动整页重载、
 //       图下面"额度限制"那一块（key × 模型列出近 24 小时的额度错误；它的高度算进图的高度上限）。
-// 用法: node test_ajax.mjs
+// 用法: node test_ajax.mjs（要和 PowerShell 套件错开：共用 %TEMP%\ai\relay-retry-proxy\dev 和 4018 / 8420 端口）
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -16,7 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url)), t = path.join(os.tmpd
 fs.mkdirSync(t, { recursive: true });
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const base = 'http://127.0.0.1:8420', url = base + '/__relay_proxy_recent', A1 = 'http://127.0.0.2:8421/__relay_proxy_recent', A2 = 'http://127.0.0.2:8423/__relay_proxy_recent';
-const USER = 'tester', PW = 's3cret';
+const USER = 'tester', PW = 's3cret', ADMIN = 'Basic ' + Buffer.from(`${USER}:${PW}`).toString('base64');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
 const check = (label, ok, detail = '') => { if (ok) pass++; else fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + String(detail).split(PW).join('<pw>') + ')' : ''}`); };
@@ -26,7 +27,7 @@ killAll();
 for (const f of ['now.txt', 'page.hdr', 'page.out']) { try { fs.unlinkSync(`${t}/${f}`); } catch { /* ignore */ } }
 copyBuild(t);
 const cfgOf = (port, host, auth) => ({ upstream: 'http://127.0.0.1:4018', port, host, max_concurrent: 0, retry_waits_ms: [300, 600], fallbacks: { 'minimax-m4': ['glm-5.4', 'kimi-k3'] }, fallback_error_pattern: '2056|Token Plan|使用上限|公平使用', fallback_cooldown_ms: 6000, fallback_probe_ms: 3000, key_pool_file: `${t}/keys.json`, key_probes_per_level: 6, recent_page_count: 20, recent_refresh_s: 5, ...(auth ? { recent_page_user: USER, recent_page_pass_sha256: createHash('sha256').update(`${USER}:${PW}`).digest('hex') } : {}) });   // recent_refresh_s = 5：这一套的节奏按"每 5 秒取一次"定的（好多处 sleep(6500)）；2026-12-16h 起默认是 10 秒，不写回 5 的话对不上
-fs.writeFileSync(`${t}/relay-proxy.config.json`, JSON.stringify(cfgOf(8420, '127.0.0.1', false)));
+fs.writeFileSync(`${t}/relay-proxy.config.json`, JSON.stringify(cfgOf(8420, '127.0.0.1', true)));   // 主实例也配上口令（2026-12-17）
 for (const [dir, port] of [['auth1', 8421], ['auth2', 8423]]) { fs.mkdirSync(`${t}/${dir}`, { recursive: true }); copyBuild(`${t}/${dir}`); fs.writeFileSync(`${t}/${dir}/relay-proxy.config.json`, JSON.stringify(cfgOf(port, '127.0.0.2', true))); }
 fs.writeFileSync(`${t}/keys.json`, '{"group_weights":{"a":2,"b":4,"c":4},"keys":[{"key":"k1","group":"a"},{"key":"k2","group":"a"},{"key":"k3","group":"b"},{"key":"k4","group":"c"}],"allow":["client-ok"]}');
 const procs = [];
@@ -37,7 +38,7 @@ let proxy;
 const startProxy = () => { proxy = spawnNode([`${t}/relay-retry-proxy.mjs`]); return proxy; };
 const stopProxy = () => { if (proxy && proxy.exitCode === null) { try { process.kill(proxy.pid); } catch { /* ignore */ } } };
 const call = async (model = 'glm-5.4') => { const r = await fetch(base + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client-ok', 'x-api-key': 'client-ok' }, body: JSON.stringify({ model, stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }), signal: AbortSignal.timeout(30000) }); await r.arrayBuffer(); return r.status; };
-const healthy = async (b = base) => { for (let i = 0; i < 40; i++) { try { const r = await fetch(b + '/__relay_proxy_health', { signal: AbortSignal.timeout(2000) }); if (r.ok) { try { return (await r.json()).build; } catch { return 'up'; } } } catch { /* retry */ } await sleep(250); } throw new Error('proxy did not come up: ' + b); };   // 要口令的实例不回答健康检查（Host 不是 127.0.0.1，请求被转给上游了），能连上就算起来
+const healthy = async (b = base) => { for (let i = 0; i < 40; i++) { try { const r = await fetch(b + '/__relay_proxy_health', { headers: { authorization: ADMIN }, signal: AbortSignal.timeout(2000) }); if (r.ok) { try { return (await r.json()).build; } catch { return 'up'; } } } catch { /* retry */ } await sleep(250); } throw new Error('proxy did not come up: ' + b); };   // 要口令的实例不回答健康检查（Host 不是 127.0.0.1，请求被转给上游了），能连上就算起来
 
 let browser, cdp;
 try {
@@ -67,6 +68,14 @@ try {
   const errNow = () => ev(`document.getElementById('err').textContent`);
   cdp = { send };
   await send('Page.enable'); await send('Runtime.enable'); await send('Network.enable');
+  const authHeaders = on => send('Network.setExtraHTTPHeaders', { headers: on ? { authorization: ADMIN } : {} });
+  await authHeaders(true);                               // 这个标签页发的每个请求都带管理口令
+
+  console.log('=== J0 管理端点的口令（2026-12-17：本机直连也要，没配口令 = 关闭）===');
+  const r0a = await fetch(url, { signal: AbortSignal.timeout(5000) }), r0b = await fetch(url, { headers: { authorization: 'Basic ' + Buffer.from(`${USER}:wrong`).toString('base64') }, signal: AbortSignal.timeout(5000) }), r0c = await fetch(url, { headers: { authorization: ADMIN }, signal: AbortSignal.timeout(5000) });
+  check('J0a 本机直连不带口令打开页面 → 401 + WWW-Authenticate（Basic）；错口令 → 401；对口令 → 200 的 HTML', r0a.status === 401 && /Basic/.test(r0a.headers.get('www-authenticate') || '') && r0b.status === 401 && r0c.status === 200 && /text\/html/.test(r0c.headers.get('content-type') || ''), `${r0a.status} ${r0a.headers.get('www-authenticate')} | ${r0b.status} | ${r0c.status} ${r0c.headers.get('content-type')}`);
+  const r0d = await fetch(base + '/__relay_proxy_no_such_path?x=1', { headers: { authorization: ADMIN }, signal: AbortSignal.timeout(5000) });
+  check('J0b 不认识的管理路径（/__relay_proxy*）→ 404，绝不转给上游（带上口令也一样）', r0d.status === 404 && /没有这个管理路径/.test(await r0d.text()), String(r0d.status));
 
   console.log('=== J1 首屏 ===');
   await navigate(url);
@@ -246,6 +255,7 @@ try {
   await sleep(6500);
   check('J9b 不再回 401 后提示自动消失', (await errNow()) === '', `err=${await errNow()}`);
 
+  await authHeaders(false);                               // J12 / J11 测的是浏览器自己的两种口令路径：先把额外请求头里的口令拿掉
   console.log('=== J12 网址里自带口令打开（http://用户:口令@…/，8421 那个实例要口令）：页面打得开，之后的自动刷新也拿得到数据 ===');
   let evFrom = events.length;
   await navigate(`http://${USER}:${PW}@127.0.0.2:8421/__relay_proxy_recent`);
@@ -277,6 +287,7 @@ try {
   check('J11a 页面打开（中途真的被要求过口令，代答了 ' + authAsked + ' 次）；之后的 ajax 请求是 200（浏览器自动带上了口令）、头部时间在走、没有报错、没有重载', opened11 && authAsked >= 1 && st11.length >= 1 && st11.every(x => x === 200) && h11b !== h11a && err11 === '' && navsAll() === myNavs, `opened=${opened11} authAsked=${authAsked} ajaxStatuses=${st11.join(',')} err=${err11} navs=${navsAll()}/${myNavs}`);
 
   console.log('=== J14 代理换版（build 变了）：页面下一次取数时自己整页重载一次，之后不再反复 ===');   // 放在 J7 前面：J7 把标签页冻过之后无头浏览器里它一直是 hidden，新载入的页面按设计不取数，没法测换版
+  await authHeaders(true);                                      // 回主实例：它的管理端点也要口令
   await navigate(url);                                           // J11 / J12 停在了要口令的实例上，先回主实例
   check('J14a 回到主实例的页面，记下当时的 build', await waitPage('127.0.0.1:8420') && (await ev(`String(window.__rb)`)) === build, `__rb=${await ev(`String(window.__rb)`).catch(() => '?')} build=${build}`);
   await ev(`window.__mark14 = 55`);

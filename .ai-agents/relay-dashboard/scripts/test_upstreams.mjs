@@ -9,6 +9,8 @@ import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
+import { withAdminAuth, adminConfig } from './lib/relay-test-kit.mjs';
+withAdminAuth();                                    // 2026-12-17 起管理端点（状态 JSON、页面）一律要口令：这一套里的 fetch 自动带上
 
 const dir = fs.mkdtempSync(path.join(process.env.RELAY_TEST_DIR || os.tmpdir(), 'dual-'));
 const flash = 'deepseek-v4.1-flash', requests = [], held = [];
@@ -41,7 +43,7 @@ const write = (file, data) => {
 };
 write('relay-proxy.config.json',{ upstream:url(main), port, max_concurrent:2, night_opencode_enabled:false, retry_waits_ms:[20],   // 夜间规则关着（2026-12-16h 起默认开着；开着的话夜里会把发 New API 的请求改发 OpenCode）
   key_pool_file:write('keys.json',{keys:[{key:'company-1234',group:'a'}],allow:['client']}),
-  model_upstreams:{opencode:{base_url:url(go)+'/inference/go/anthropic/',models:[flash],token_file:write('mock.token','go-secret')}} });
+  model_upstreams:{opencode:{base_url:url(go)+'/inference/go/anthropic/',models:[flash],token_file:write('mock.token','go-secret')}}, ...adminConfig() });   // 管理口令：没配的话管理端点整个关着（2026-12-17）
 const script = copyBuild(dir, { entryName: 'proxy.mjs' });
 const child = spawn(process.execPath,[script],{windowsHide:true});
 const page = '/__relay_proxy_recent';
@@ -67,6 +69,13 @@ try {
   }
   assert.equal(await send({big,model:flash,fail:true}),503);
   assert.equal(requests.length,3);
+  // 2026-12-17：上游 503 之后 OpenCode 池里唯一的 key 在熔断中，下一个请求不再"强制拿它试一次"（16h 会）：一次都不打到上游，
+  // 直接回最近一次的上游报错（原样的正文）+ Retry-After，隔 30 秒才放一个请求回去探（half-open）。清掉熔断，接着测下面的几项
+  const cool = await fetch(base+'/v1/messages/count_tokens?beta=true',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer client','x-claude-code-session-id':'test-session'},body:JSON.stringify({model:flash})});
+  assert.equal(cool.status,503); assert.equal(await cool.text(),'down');
+  assert.ok(Number(cool.headers.get('retry-after'))>0,'retry-after');
+  assert.equal(requests.length,3);
+  assert.equal((await fetch(base+page+'?reset=1',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).status,200);
   assert.equal(await send({model:flash},'/count_tokens'),200);
   assert.equal(requests.at(-1).url,'/inference/go/anthropic/v1/messages/count_tokens?beta=true');
   assert.equal(await send({model:flash,reject:true,big}),200);
@@ -103,7 +112,7 @@ try {
   assert.deepEqual((await state()).concurrency,{keys:{},models:{},upstreams:{}});
   const idle = [...(await (await fetch(base+page)).text()).matchAll(/<table class="ut">[\s\S]*?<\/table>/g)].map(m => cells(m[0]));
   assert.deepEqual([idle[0].map(r => r[5]), idle[1].map(r => r[5])], [['', '', '0'], ['', '', '0']]);   // 没有在途请求：各行留空，两张表的合计都是 0
-  console.log('PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI');
+  console.log("PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI; cooling key = remembered error + Retry-After with zero upstream hits (no forced probe)");
 } finally {
   child.kill(); main.close();go.close();main.closeAllConnections();go.closeAllConnections();
 }

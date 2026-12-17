@@ -9,8 +9,9 @@
 | relay-dashboard：部署与回滚 | 要改代理脚本或配置、换 build 上线、回滚、SSH 到 AnZhi-PC、线上出问题时先看什么 | [relay-dashboard/部署与回滚.md](relay-dashboard/部署与回滚.md) |
 | relay-dashboard：测试 | 改了脚本之后要跑哪些套件、怎么跑、各套件测什么、应该多少项通过 | [relay-dashboard/测试套件.md](relay-dashboard/测试套件.md) |
 | relay-dashboard：新 key 与 key 池 | 用户给了新 key / 新分组 / 新备注，要验证、入池、改 `keys.json` | [relay-dashboard/新key与key池.md](relay-dashboard/新key与key池.md) |
+| relay-dashboard：模型能力核验 | 跨模型切换被拒 / 要放开某模型在某 provider 上的能力（上下文、视觉、工具、工具循环中切换）、做最小实测后改 `model_capabilities` | [relay-dashboard/模型能力核验.md](relay-dashboard/模型能力核验.md) |
 
-脚本在 [relay-dashboard/scripts/](relay-dashboard/scripts/)，历史版本（回滚用）在 [relay-dashboard/builds/](relay-dashboard/builds/)。开发母本在 `D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs`。AnZhi-PC 运行目录是 `D:\relay-dashboard`（与 `D:\rx-mimic` 同级，不走 Syncthing）。
+脚本在 [relay-dashboard/scripts/](relay-dashboard/scripts/)，历史版本（回滚用）在 [relay-dashboard/builds/](relay-dashboard/builds/)。开发母本在 `D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs`（2026-12-17a 起还有同目录 `core\*.mjs` 八个模块，整份一起复制）。AnZhi-PC 运行目录是 `D:\relay-dashboard`（与 `D:\rx-mimic` 同级，不走 Syncthing）。
 
 已有的项目文档（不重复写，只链接）：
 

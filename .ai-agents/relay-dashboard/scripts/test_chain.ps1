@@ -11,10 +11,12 @@ function Check($label, $cond, $detail) {
 }
 function Get-TestProcs { $c = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'mock_chain|ai\\relay-retry-proxy' }; return @($c) }
 function Stop-TestProcs { Get-TestProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }; Start-Sleep -Milliseconds 500 }
+$Auth = @('-u', 'admin:kit-pass-2026')   # 管理端点 2026-12-17 起一律要口令（假口令在 scripts/lib/relay-test-kit.mjs 里）
+function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载不再顺带清熔断）
 function Get-State { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__state | ConvertFrom-Json }
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function New-Hits([int]$n0) { $h = @((Get-State).hits); if ($h.Count -gt $n0) { ($h[$n0..($h.Count - 1)]) -join ',' } else { '' } }
-function Get-Health { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:8419/__relay_proxy_health | ConvertFrom-Json }
+function Get-Health { curl.exe -s --noproxy '*' -m 3 @Auth http://127.0.0.1:8419/__relay_proxy_health | ConvertFrom-Json }
 function Send([string]$json) {
     foreach ($f in 'hdr.txt', 'body.txt') { if (Test-Path "$t\$f") { Remove-Item "$t\$f" -Force } }
     [IO.File]::WriteAllText("$t\req.json", $json, $utf8)
@@ -24,7 +26,7 @@ function Send([string]$json) {
     if (Test-Path "$t\body.txt") { $body = [IO.File]::ReadAllText("$t\body.txt", [Text.Encoding]::UTF8) }
     return [pscustomobject]@{ Code = "$code"; Hdr = $hdr; Body = $body }
 }
-$CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_concurrent":2,"retry_waits_ms":[500,1000],"fallbacks":{"minimax-m4":["glm-5.4","kimi-k3"],"MiniMax-M3.1-Flash":"glm-5.3-flash"},"fallback_error_pattern":"2056|Token Plan|使用上限|公平使用","fallback_cooldown_ms":6000}'
+$CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_concurrent":2,"retry_waits_ms":[500,1000],"fallbacks":{"minimax-m4":["glm-5.4","kimi-k3"],"MiniMax-M3.1-Flash":"glm-5.3-flash"},"fallback_error_pattern":"2056|Token Plan|使用上限|公平使用","fallback_cooldown_ms":6000,"recent_page_user":"admin","recent_page_pass_sha256":"f3a6fd484104d4e42f42651b4fd06b3091ab1deaba23d94148ca7744d45a4ef5"}'
 
 "=== setup ==="
 Stop-TestProcs
@@ -50,7 +52,7 @@ Start-Sleep -Seconds 7          # M4 的 6s 熔断到期；glm 还没被触发�
 $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'C3 M4 2056, glm 1308 -> served by kimi-k3 in the same request' ($r.Code -eq '200' -and $r.Body -match 'hello from kimi-k3' -and (New-Hits $n0) -eq 'minimax-m4,glm-5.4,kimi-k3' -and $r.Hdr -match 'x-relay-proxy-model: kimi-k3') "code=$($r.Code) hits=$(New-Hits $n0)"
 $h = Get-Health
-$rawH = curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:8419/__relay_proxy_health
+$rawH = curl.exe -s --noproxy '*' -m 3 @Auth http://127.0.0.1:8419/__relay_proxy_health
 $null = ($rawH -match '"until":"([^"]+)"'); $until = [datetimeoffset]::Parse($Matches[1])      # 从原始 JSON 取时间，避开 ConvertFrom-Json 的日期自动转换
 Check 'C4 health: M4 + glm-5.4 skipped, using kimi-k3; glm cooldown uses the reset time in the error but is capped at 30 min' ((($h.fallbackOpen.'minimax-m4'.skip) -join ',') -eq 'minimax-m4,glm-5.4' -and $h.fallbackOpen.'minimax-m4'.using -eq 'kimi-k3' -and ($until - [datetimeoffset]::UtcNow).TotalMinutes -gt 28 -and ($until - [datetimeoffset]::UtcNow).TotalMinutes -lt 31) "raw=$rawH until=$until"
 $n0 = @((Get-State).hits).Count; $r = Send $M4
@@ -64,14 +66,14 @@ Start-Sleep -Seconds 7
 $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'C7 M4 recovered -> back on M4 even though glm is still cooling' ($r.Code -eq '200' -and $r.Body -match 'hello from minimax-m4' -and (New-Hits $n0) -eq 'minimax-m4' -and $r.Hdr -notmatch 'x-relay-proxy-model') "code=$($r.Code) hits=$(New-Hits $n0)"
 
-(Get-Item "$t\relay-proxy.config.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3     # 触发热加载 = 清空熔断
+Reset-Cool
 Set-Mock 'm4=down'; Set-Mock 'kimi=down'
 $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'C8a whole chain exhausted -> the last 429 is passed through' ($r.Code -eq '429' -and (New-Hits $n0) -eq 'minimax-m4,glm-5.4,kimi-k3') "code=$($r.Code) hits=$(New-Hits $n0)"
 $n0 = @((Get-State).hits).Count; $r = Send $M4
-Check 'C8b all levels cooling -> only the last model is attempted, 429 passed through' ($r.Code -eq '429' -and (New-Hits $n0) -eq 'kimi-k3') "code=$($r.Code) hits=$(New-Hits $n0)"
+Check 'C8b all levels cooling -> NOT one upstream request (2026-12-17 起不再"强制试最后一级"），the last upstream 429 is passed straight back with hits empty' ($r.Code -eq '429' -and (New-Hits $n0) -eq '') "code=$($r.Code) hits=$(New-Hits $n0)"
 
-(Get-Item "$t\relay-proxy.config.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3     # 触发热加载 = 清空熔断
+Reset-Cool
 Set-Mock 'kimi=up'; Set-Mock 'glm=other429'; Set-Mock 'm4=down'
 $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'C9 1302 rate-limit 429 without a key pool is passed through (nothing to switch to), kimi NOT attempted —— 池子里才有"换 key"这一手（2026-12-14f 起 1302 对池内请求 = 换 key）' ($r.Code -eq '429' -and $r.Body -match '1302' -and (New-Hits $n0) -eq 'minimax-m4,glm-5.4') "code=$($r.Code) hits=$(New-Hits $n0) body=$($r.Body)"
@@ -92,8 +94,9 @@ $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'C12b follows the new order: M4 -> kimi (down) -> glm-5.4' ($r.Code -eq '200' -and (New-Hits $n0) -eq 'minimax-m4,kimi-k3,glm-5.4' -and $r.Body -match 'hello from glm-5.4') "code=$($r.Code) hits=$(New-Hits $n0)"
 
 "=== 503 也兜底（自带凭证的请求）：minimax-m4 在中转那头回 503（上游通道下线）==="
-[IO.File]::WriteAllText("$t\relay-proxy.config.json", $CFG.Replace('"fallback_cooldown_ms":6000}', '"fallback_cooldown_ms":6000,"fallback_probe_ms":3000}'), $utf8)   # 回探间隔 3 秒；顺带热加载 = 清空熔断，兜底链恢复成 glm-5.4 → kimi-k3
+[IO.File]::WriteAllText("$t\relay-proxy.config.json", $CFG.Replace('"fallback_cooldown_ms":6000,', '"fallback_cooldown_ms":6000,"fallback_probe_ms":3000,'), $utf8)   # 回探间隔 3 秒；兜底链恢复成 glm-5.4 → kimi-k3（热加载不再顺带清熔断，下面单独调管理接口）
 Start-Sleep -Seconds 3
+Reset-Cool
 Set-Mock 'm4=offen'; Set-Mock 'glm=up'; Set-Mock 'kimi=up'            # 英文报文：No available channel for model minimax-m4 under group …
 $n0 = @((Get-State).hits).Count; $r = Send $M4
 Check 'D1 M4 回 503（英文的 No available channel）→ 同一个请求改用 glm-5.4：客户端 200，兜底头是 glm-5.4（以前这种报文认不出来，503 被原样交回客户端）' ($r.Code -eq '200' -and $r.Body -match 'hello from glm-5.4' -and (New-Hits $n0) -eq 'minimax-m4,glm-5.4' -and $r.Hdr -match '(?im)^x-relay-proxy-model:\s*glm-5.4') "code=$($r.Code) hits=$(New-Hits $n0) hdr=$($r.Hdr)"
@@ -142,5 +145,5 @@ Check 'R4 concurrency cap still enforced (8 truly parallel requests, upstream pe
 "=== summary ==="
 "PASS=$script:pass FAIL=$script:fail"
 Stop-TestProcs
-"test processes stopped; production proxy still up: " + (curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:6015/__relay_proxy_health)
+"test processes stopped; production proxy untouched (HTTP status; 401 = it is up and now wants the admin password): " + (curl.exe -s --noproxy '*' -m 3 -o NUL -w '%{http_code}' http://127.0.0.1:6015/__relay_proxy_health)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }

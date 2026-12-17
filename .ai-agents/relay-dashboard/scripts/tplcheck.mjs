@@ -3,7 +3,7 @@
 // 不连任何真实服务：上游是本文件的假上游，key / 口令都是假的。
 // 用法：**从 Bash 工具里跑**（在 scripts 下 `node tplcheck.mjs`；别从 PowerShell 工具跑：pwsh 7 起的 powershell.exe 5.1 继承了 PSModulePath，Get-FileHash 找不到，
 //       切换模板的 SYNC script= 是空的、脚本中止，会有一批假 FAIL——2026-12-16 踩过）。Git Bash 里再带 NO_PROXY=127.0.0.1,localhost。
-// 临时目录：%TEMP%\ai\<当天>\relay-tplcheck（全过才清）。2026-12-16h：26 项（其中 N1 – N4 是"夜里跑彩排"那一路：彩排副本不关夜间规则、不发 New API）。
+// 临时目录：%TEMP%\ai\<当天>\relay-tplcheck（全过才清）。2026-12-17a：多文件 build（入口 + core.new\ + manifest.new.json 暂存并核对哈希）+ 管理端点统一口令（POST 写操作）；N1 – N4 是"夜里跑彩排"那一路（彩排副本不关夜间规则、不发 New API）。
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,16 +12,33 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { ENTRY, buildFiles, buildOf, copyBuild, manifestDoc } from './lib/relay-build.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));   // 本脚本所在的目录：两个模板在这里
-const dev = process.env.RELAY_DEV || 'D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs';
+const repo = path.resolve(scripts, '..', '..', '..');   // 仓库根（本脚本在 .ai-agents/relay-dashboard/scripts）
+const devDir = process.env.RELAY_DEV_DIR || path.join(repo, 'relay-dashboard');   // 开发母本目录：入口 + core/（多文件 build）
+const old16b = path.join(repo, '.ai-agents', 'relay-dashboard', 'builds', 'relay-retry-proxy.2026-12-16b.mjs');   // 16b：单文件、不会存盘（试 SEED）
 const stamp = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
 const scratch = path.join(os.tmpdir(), 'ai', stamp(), 'relay-tplcheck'); fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'run-'));
 const sha16 = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').slice(0, 16).toUpperCase(), sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 let pass = 0, fail = 0;
 const check = (label, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + detail + ')' : ''}`); };
-const BUILD = '2026-12-16h', flash = 'deepseek-v4.1-flash';   // 新版本（母本）；老版本用 builds 里的 16b
+const BUILD = buildOf(devDir), flash = 'deepseek-v4.1-flash';   // 新版本（母本）；老版本用 builds 里的 16b
+const AUTH = 'Basic ' + Buffer.from('tester:s3cret').toString('base64'), adminGet = (port, p) => fetch(`http://127.0.0.1:${port}${p}`, { headers: { authorization: AUTH } });
+function stageNew(toDir) {   // 像发布时那样暂存新版本：入口 *.mjs.new、core.new\*.mjs、manifest.new.json
+  fs.mkdirSync(toDir, { recursive: true });
+  for (const rel of buildFiles(devDir)) {
+    const dst = rel === ENTRY ? path.join(toDir, ENTRY + '.new') : path.join(toDir, rel.replace(/^core\//, 'core.new/'));
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(devDir, rel), dst);
+  }
+  fs.writeFileSync(path.join(toDir, 'manifest.new.json'), JSON.stringify(manifestDoc(devDir)));
+}
+function activateStaged(toDir) {   // 换文件那几步（切换模板里被滤掉的部分）：入口 + core\
+  fs.copyFileSync(path.join(toDir, ENTRY + '.new'), path.join(toDir, ENTRY));
+  if (fs.existsSync(path.join(toDir, 'core.new'))) { fs.rmSync(path.join(toDir, 'core'), { recursive: true, force: true }); fs.cpSync(path.join(toDir, 'core.new'), path.join(toDir, 'core'), { recursive: true }); }
+}
 
 let probes = 0;                                            // 带 x-relay-proxy-probe 头的请求数（代理在读 key 的中转分组和模型清单）；夜里（规则生效）必须是 0
 const mock = http.createServer(async (req, res) => {
@@ -47,7 +64,7 @@ let child;
 async function start(dir, port) {
   fs.rmSync(path.join(dir, 'proxy.log'), { force: true });
   child = spawn(process.execPath, [path.join(dir, 'relay-retry-proxy.mjs')], { windowsHide: true, stdio: 'ignore' });
-  for (let i = 0; i < 120; i++) { if (child.exitCode !== null) throw Error(`proxy exited ${child.exitCode}`); try { return await (await fetch(`http://127.0.0.1:${port}/__relay_proxy_health`)).json(); } catch { await delay(100); } }
+  for (let i = 0; i < 120; i++) { if (child.exitCode !== null) throw Error(`proxy exited ${child.exitCode}`); try { return await (await adminGet(port, '/__relay_proxy_health')).json(); } catch { await delay(100); } }
   throw Error('startup failed');
 }
 const stop = async () => { if (child && child.exitCode === null && child.signalCode === null) { const gone = new Promise(r => child.once('exit', r)); child.kill(); await Promise.race([gone, delay(4000)]); } await delay(200); };
@@ -60,13 +77,17 @@ const killByName = async re => {   // 和彩排模板同一个办法：按命令
 
 try {
   // ---- 切换模板：整份脚本，只去掉 Stop / 换文件 / Start 三步（本机没有那个计划任务）；线上目录换成临时目录、端口换成 47613 ----
-  const switchText = fs.readFileSync(path.join(scripts, 'deploy-switch.tpl.ps1'), 'utf8').split(/\r?\n/).filter(l => !/Install-RelayProxyTask|Move-Item|switch took/.test(l)).join('\n').replace(/6016/g, '47613').replace(/D:\\home\\\.app\\relay-retry-proxy/g, path.join(root));
-  if (/\.app|6016/.test(switchText)) throw Error('switch text still points at the live folder or port');
+  const kd = path.join(scratch, 'keys'); fs.mkdirSync(kd, { recursive: true });   // 假装的口令目录（口令是假的）
+  fs.writeFileSync(path.join(kd, 'recent-page-password.txt'), 'relay-dashboard recent page password (fake for tplcheck)\nline 2\nline 3\n# s3cret\n');
+  fs.writeFileSync(path.join(kd, 'keys.json'), JSON.stringify({ keys: [{ key: 'main-1234', group: 'a' }], group_notes: {} }));
+  const switchText = fs.readFileSync(path.join(scripts, 'deploy-switch.tpl.ps1'), 'utf8').split(/\r?\n/).filter(l => !/Install-RelayProxyTask|Move-Item|switch took/.test(l)).join('\n')
+    .replace(/6016/g, '47613').replace('D:\\relay-dashboard', root).replace('D:\\home\\.envKeys\\relay-retry', kd);
+  if (switchText.includes('D:\\relay-dashboard') || switchText.includes('D:\\home\\.envKeys') || switchText.includes('6016')) throw Error('switch text still points at the live folder or port');
   const STATE = path.join(root, 'state', 'relay-proxy-state.json').replace(/\\/g, '/');
-  fs.copyFileSync('D:/projs/ai-agents/.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-16b.mjs', path.join(root, 'relay-retry-proxy.mjs'));   // 线上那一版（16b 及更早不会存盘，所以拿它试 SEED）
-  fs.copyFileSync(dev, path.join(root, 'relay-retry-proxy.mjs.new'));
+  fs.copyFileSync(old16b, path.join(root, 'relay-retry-proxy.mjs'));   // 线上那一版（16b 及更早不会存盘，所以拿它试 SEED）
+  stageNew(root);   // 暂存新版本：入口 .new + core.new\ + manifest.new.json（和发布时一样）
   const pool = path.join(root, 'main.json'); fs.writeFileSync(pool, JSON.stringify({ keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] }));
-  fs.writeFileSync(path.join(root, 'relay-proxy.config.json'), JSON.stringify({ upstream: base, port: 47613, max_concurrent: 0, key_pool_file: pool, log_file: path.join(root, 'proxy.log'), persist_file: STATE }));
+  fs.writeFileSync(path.join(root, 'relay-proxy.config.json'), JSON.stringify({ upstream: base, port: 47613, max_concurrent: 0, key_pool_file: pool, log_file: path.join(root, 'proxy.log'), persist_file: STATE, recent_page_user: 'tester', recent_page_pass_sha256: sha256('tester:s3cret') }));
   fs.rmSync(STATE, { force: true });
   await start(root, 47613);
   await call(47613); await call(47613, 'minimax-m4');
@@ -76,25 +97,25 @@ try {
   check('A1 老版本在跑：save=1 回的是网页 → 走 SEED', a.code === 0 && /FILE NOT IN SYNC|ABORT|Exception|Error/.test(a.out) === false && /SAVE_BEFORE_STOP http=200 n\/a \(this build cannot save\)/.test(a.out) && /SEED old build cannot save: its page JSON was written to the state file as a seed \(\d+ bytes\) -> /.test(a.out) && /SEED skipped/.test(a.out) === false);
   check('A2 种子文件 = 老版本本机的 ?json=1', !!seed && seed.build === '2026-12-16b' && !('v' in seed) && Array.isArray(seed.recent) && seed.recent.length === 2, seed ? `build=${seed.build} recent=${seed.recent.length}` : 'missing');
   await stop();
-  fs.copyFileSync(path.join(root, 'relay-retry-proxy.mjs.new'), path.join(root, 'relay-retry-proxy.mjs'));   // 换文件
+  activateStaged(root);   // 换文件：入口 + core\
   const h1 = await start(root, 47613);
   check(`A3 新版本（${BUILD}）启动：认出种子并读回（loadedBuild = 16b）`, h1.build === BUILD && h1.persist?.loadedBuild === '2026-12-16b' && h1.persist?.file === path.join(root, 'state', 'relay-proxy-state.json') && h1.recent?.count === 2 && h1.usage?.calls === 2, `loadedBuild=${h1.persist?.loadedBuild} recent=${h1.recent?.count} calls=${h1.usage?.calls}`);
   await call(47613); await delay(1500);
   const f1 = JSON.parse(fs.readFileSync(STATE, 'utf8'));
-  check(`A4 下一秒重写成正式的状态文件（build = ${BUILD}）`, f1.v === 1 && f1.build === BUILD && f1.recent.length === 3, `v=${f1.v} build=${f1.build} recent=${f1.recent.length}`);
+  check(`A4 下一秒重写成正式的状态文件（build = ${BUILD}，v2）`, f1.v === 2 && f1.build === BUILD && f1.recent.length === 3, `v=${f1.v} build=${f1.build} recent=${f1.recent.length}`);
   const b = await ps51(switchText);
   console.log('--- switch template against the new build:\n' + b.out.split(/\r?\n/).filter(l => /^(SYNC|LIVE_BEFORE|QUIET|SAVE_BEFORE_STOP|SEED|LIVE_AFTER|LOCAL_PAGE|DONE|FILE NOT)/.test(l)).map(l => l.slice(0, 700)).join('\n'));
   const m = /\nSAVE_BEFORE_STOP http=200 (\{[^\r\n]*\})/.exec(b.out);
   check('B1 新版本在跑：save=1 回 JSON（ok、文件、字节数），不走 SEED', b.code === 0 && !!m && JSON.parse(m[1]).ok === true && path.resolve(JSON.parse(m[1]).file) === path.resolve(STATE) && JSON.parse(m[1]).bytes > 500 && !/SEED old build/.test(b.out), m ? m[1].slice(0, 160) : 'no SAVE line');
-  check('B2 LIVE_AFTER 那行带 persist、recent、keyPick / sticky（没配 key_pick → random，保持时长默认 300 秒；random 时 sticky 一律是 {}）', new RegExp(`LIVE_AFTER build=${BUILD} .*persist=\\{"file":.*"saves":\\d+.*"loadedBuild":"2026-12-16b".*"dirty":false,"error":""\\} recent="recent":\\{"max":20,"count":3\\} keyPick=random/300s sticky=\\{\\}`).test(b.out) && /SEED/.test(b.out) === false);
-  check('B2b LIVE_AFTER 那行带 night / refreshS（2026-12-16h）：没配模型上游 → 规则开着但不生效（active=false、upstream 是空的）；刷新间隔默认 10', new RegExp(`LIVE_AFTER build=${BUILD} .* night="night":\\{"enabled":true,"from":"23:00","to":"08:59","active":false,"model":"","upstream":""\\} refreshS=10`).test(b.out), (b.out.match(/ night=[^\r\n]*/) || ['no night='])[0].slice(0, 160));
+  check('B2 LIVE_AFTER 那行带 persist、recent、keyPick / sticky（没配 key_pick → session-sticky，保持时长默认 300 秒；session-sticky 时 sticky 是 {}）', new RegExp(`LIVE_AFTER build=${BUILD} .*persist=\\{"file":.*"saves":\\d+.*"loadedBuild":"2026-12-16b".*"dirty":false,"error":""\\} recent="recent":\\{"max":20,"count":3\\} keyPick=session-sticky/300s sticky=\\{\\}`).test(b.out) && /SEED/.test(b.out) === false);
+  check('B2b LIVE_AFTER 那行带 night / refreshS / policy（2026-12-17a）：没配叫 opencode 的模型上游 → 不生效（enabled=false、active=false、upstream 是空的）；宽限 300 秒、策略 aggressive；刷新间隔默认 10', new RegExp(`LIVE_AFTER build=${BUILD} .* night="night":\\{"enabled":false,"from":"23:00","to":"08:59","active":false,"model":"deepseek-v4.1-flash","upstream":"","graceSeconds":300,"policy":"aggressive"\\} refreshS=10 policy=aggressive`).test(b.out), (b.out.match(/ night=[^\r\n]*/) || ['no night='])[0].slice(0, 200));
   await stop();
 
   // 16e：配置热加载成 sticky（保持 300 秒）后再跑一遍切换模板 → LIVE_AFTER 的 keyPick=sticky/300s，sticky 里是 a 组此刻盯住的 key
   const cfgFile = path.join(root, 'relay-proxy.config.json'), cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
   await start(root, 47613);                          // 上面 B 段结束时已经停了：先按原配置（random）再起来
   fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, key_pick: 'sticky', key_hold_seconds: 300 }));
-  await delay(3500); const key = await (await fetch('http://127.0.0.1:47613/__relay_proxy_health')).json();
+  await delay(3500); const key = await (await adminGet(47613, '/__relay_proxy_health')).json();
   check('D0 热加载后健康检查：keyPool.pick=sticky、holdSeconds=300', key.keyPool?.pick === 'sticky' && key.keyPool?.holdSeconds === 300, `pick=${key.keyPool?.pick} hold=${key.keyPool?.holdSeconds}`);
   await call(47613);
   const d = await ps51(switchText);
@@ -105,7 +126,7 @@ try {
   // ---- 彩排模板的几段：PERSIST（存盘 → 强杀 → 重启 → 核对）、FORCE、NIGHT / SETTINGS / NOTE（目录名必须是 rehearsal，模板按命令行找进程）----
   const rh = path.join(root, 'rehearsal'), node = process.execPath;
   const all = fs.readFileSync(path.join(scripts, 'deploy-rehearsal.tpl.ps1'), 'utf8').split(/\r?\n/);
-  fs.mkdirSync(rh, { recursive: true }); fs.copyFileSync(dev, path.join(rh, 'relay-retry-proxy.mjs'));
+  copyBuild(rh, { from: devDir });
   const rhCfgFile = path.join(rh, 'relay-proxy.config.json');
   fs.writeFileSync(rhCfgFile, JSON.stringify({ upstream: base, port: 6026, max_concurrent: 0, key_pool_file: pool, log_file: path.join(rh, 'test.log'), recent_page_user: 'tester', recent_page_pass_sha256: sha256('tester:s3cret'), persist_file: path.join(rh, 'state.json'),
     night_opencode_enabled: false,                      // 和线上彩排一样：彩排副本先把夜间规则关掉（下面几段要往"New API"发真请求），最后一段再经设置接口打开
@@ -115,19 +136,19 @@ try {
   for (let i = 0; i < 3; i++) await call(6026);
   await fetch('http://127.0.0.1:6026/v1/messages', { method: 'POST', headers: { authorization: 'Bearer client', 'content-type': 'application/json', 'user-agent': 'claude-cli/2.1.347 (external, sdk-cli)', 'x-claude-code-session-id': '11111111-2222-3333-4444-555555555555' }, body: JSON.stringify({ model: 'glm-5.4', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }) }).then(r => r.text());   // 第 4 条带会话 ID：会话 tab 里才有行、有下拉框
   await delay(200);
-  fs.writeFileSync(path.join(rh, 'page.json'), await (await fetch('http://127.0.0.1:6026/__relay_proxy_recent?json=1')).text());   // 模板里更早那一步取的那份
+  fs.writeFileSync(path.join(rh, 'page.json'), await (await adminGet(6026, '/__relay_proxy_recent?json=1')).text());   // 模板里更早那一步取的那份
   const i0 = all.findIndex(l => l.startsWith('# PERSIST (2026-12-16d')), i1 = all.findIndex(l => l.includes('"PERSIST recent before='));
   const block = all.slice(i0, i1 + 1);
   const pre = `[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $node = '${node}'; $u = 'tester'; $pw = 's3cret'\n$o2 = [IO.File]::ReadAllText("$rh\\page.json", [Text.Encoding]::UTF8) | ConvertFrom-Json\n`;
   const c = await ps51(pre + block.join('\n') + '\n');
   console.log('--- rehearsal template PERSIST block:\n' + c.out.split(/\r?\n/).filter(l => /^PERSIST/.test(l)).map(l => l.slice(0, 330)).join('\n'));
   const hline = all.find(l => l.startsWith('"HEALTH build="'));
-  const e = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$h = (& curl.exe -s --noproxy "*" -m 5 http://127.0.0.1:6026/__relay_proxy_health) -join ''\n` + hline + '\n');
+  const e = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$h = (& curl.exe -s --noproxy "*" -m 5 -u "tester:s3cret" http://127.0.0.1:6026/__relay_proxy_health) -join ''\n` + hline + '\n');
   console.log('--- rehearsal template HEALTH line:\n' + e.out.split(/\r?\n/).filter(l => /^HEALTH/.test(l)).map(l => l.slice(0, 500)).join('\n'));
-  check(`C0 彩排模板的 HEALTH 行带 keyPick / sticky / night / refreshS（这个彩排实例没配 key_pick → random/300s；random 时 sticky 一律是 {}；夜间规则在彩排副本里是关着的）`, e.code === 0 && new RegExp(`^HEALTH build=${BUILD} .*keyPick=random/300s sticky=\\{\\} night="night":\\{"enabled":false,"from":"23:00","to":"08:59","active":false,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode"\\} refreshS=10`).test(e.out), (e.out.split(/\r?\n/).find(l => l.startsWith('HEALTH')) || 'no HEALTH line').slice(0, 260));
+  check(`C0 彩排模板的 HEALTH 行带 keyPick / sticky / night / refreshS（这个彩排实例没配 key_pick → session-sticky/300s；session-sticky 时 sticky 是 {}；夜间规则在彩排副本里是关着的；night 带宽限 300 秒、策略 aggressive）`, e.code === 0 && new RegExp(`^HEALTH build=${BUILD} .*keyPick=session-sticky/300s sticky=\\{\\} night="night":\\{"enabled":false,"from":"23:00","to":"08:59","active":false,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode","graceSeconds":300,"policy":"aggressive"\\} refreshS=10`).test(e.out), (e.out.split(/\r?\n/).find(l => l.startsWith('HEALTH')) || 'no HEALTH line').slice(0, 260));
   // 彩排模板里 FORCE 那几行（2026-12-16f）：强制模型的接口只拿"不是 JSON"（415）和"没有这个会话"（404）去碰，会话 tab 里有下拉框和可选项
   const k0 = all.findIndex(l => l.startsWith('# FORCE (2026-12-16f')), k1 = all.findIndex(l => l.startsWith('"FORCE plain='));
-  const g = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'\n` + all.slice(k0, k1 + 1).join('\n') + '\n');
+  const g = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $u = 'tester'; $pw = 's3cret'\n` + all.slice(k0, k1 + 1).join('\n') + '\n');
   console.log('--- rehearsal template FORCE block:\n' + g.out.split(/\r?\n/).filter(l => /^FORCE/.test(l)).map(l => l.slice(0, 200)).join('\n'));
   check('E1 彩排模板的 FORCE 行：不是 JSON 的请求体 → 415，没有这个会话 → 404（"ok":false），会话 tab 有 1 个下拉框、可选项不止一个', g.code === 0 && /FORCE plain=415 unknown=\{"ok":false[^\r\n]*\}\|404 selects=1 options=(\d+)/.test(g.out) && Number(/options=(\d+)/.exec(g.out)[1]) > 1, (g.out.split(/\r?\n/).find(l => l.startsWith('FORCE')) || 'no FORCE line').slice(0, 160));
   check('C1 存盘：ok、文件在、不留 .tmp', c.code === 0 && /PERSIST save=\{"ok":true,.*\} file=\d+ bytes tmpLeft=False/.test(c.out));
@@ -142,19 +163,19 @@ try {
   const cfgText0 = fs.readFileSync(rhCfgFile, 'utf8');
   const reqLine = all.find(l => l.startsWith('[IO.File]::WriteAllText("$rh\\req.json"'));   // 模板里更早那一步写的请求体文件（NIGHT 那一行要用；这里只跑后面几段，所以替它先写上）
   if (!reqLine) throw Error('rehearsal template: req.json line not found');
-  const f = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $tok = 'main-1234'\n` + reqLine + '\n$c = Get-Content "$rh\\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json\n' + all.slice(i2, i3 + 1).join('\n') + '\n');
+  const f = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $tok = 'main-1234'; $u = 'tester'; $pw = 's3cret'\n` + reqLine + '\n$c = Get-Content "$rh\\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json\n' + all.slice(i2, i3 + 1).join('\n') + '\n');
   const fl = f.out.split(/\r?\n/).filter(l => /^(SETTINGS|NIGHT|NOTE)/.test(l)).map(l => l.replace(/\{"ok":true,"changed":.*\}\|200/, '{"ok":true,"changed":…,"settings":{…}}|200'));
   console.log('--- rehearsal template NIGHT / SETTINGS / NOTE block:\n' + fl.map(l => l.slice(0, 620)).join('\n'));
-  check('F1 设置接口的只读一份（彩排实例上夜间规则关着）：十个字段都在；值和配置对得上；没有 key 明文、没有口令的哈希、没有 key 池文件的路径', f.code === 0 && new RegExp(`SETTINGS fields=refreshS,night,session,pool,groups,groupsHtml,routing,restartNeeded,file,cli refreshS=10 night=\\{"enabled":false,"from":"23:00","to":"08:59","active":false,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode"\\} session=\\{"routing":false,"force":true,"idleMinutes":10\\} pool=\\{"pick":"random","holdSeconds":300\\} groups=a:0/1 routingKeys=model_upstreams restartNeeded=False cli=0 groupsHtmlRows=1 keyLeak=False hashLeak=False poolPathLeak=False`).test(f.out), (fl.find(l => l.startsWith('SETTINGS ')) || 'no SETTINGS line').slice(0, 300));
+  check('F1 设置接口的只读一份（彩排实例上夜间规则关着）：十二个字段都在；值和配置对得上；没有 key 明文、没有口令的哈希、没有 key 池文件的路径', f.code === 0 && new RegExp(`SETTINGS fields=refreshS,night,session,pool,groups,groupsHtml,routing,restartNeeded,file,cli,policy,config refreshS=10 night=\\{"enabled":false,"from":"23:00","to":"08:59","active":false,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode","graceSeconds":300,"policy":"aggressive"\\} session=\\{"routing":false,"force":true,"idleMinutes":10\\} pool=\\{"pick":"session-sticky","holdSeconds":300\\} groups=a:0/1 routingKeys=model_upstreams restartNeeded=False cli=0 groupsHtmlRows=1 keyLeak=False hashLeak=False poolPathLeak=False`).test(f.out), (fl.find(l => l.startsWith('SETTINGS ')) || 'no SETTINGS line').slice(0, 300));
   check('F2 一定通不过校验的保存（刷新间隔 2 秒）→ 400 + 说明；彩排副本的配置文件一个字节没动', /SETTINGS_BAD \{"ok":false,"error":"[^"]*"\}\|400 fileUnchanged=True/.test(f.out), (fl.find(l => l.startsWith('SETTINGS_BAD')) || 'no SETTINGS_BAD line').slice(0, 200));
-  check('F3 合法的保存（刷新间隔 12 秒 + 夜间规则打开、时段是"现在前后各 10 分钟"）→ 200、changed 是这四项；彩排副本的配置文件被改写、不留 .tmp；健康检查里 refreshS=12、night.enabled=true、active=true；页面标题 / 设置按钮 / 对话框都在、没有「旧数据」', new RegExp(`SETTINGS_OK \\{"ok":true,"changed":\\["recent_refresh_s","night_opencode_enabled","night_opencode_from","night_opencode_to"\\],"restart":\\[\\],"settings":\\{.*\\}\\}\\|200 fileChanged=True tmpLeft=False health="night":\\{"enabled":true,"from":"\\d\\d:\\d\\d","to":"\\d\\d:\\d\\d","active":true,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode"\\} refreshS=12 title=True gear=True dialog=True oldLabel=False`).test(f.out), (fl.find(l => l.startsWith('SETTINGS_OK')) || 'no SETTINGS_OK line').slice(0, 330));
+  check('F3 合法的保存（刷新间隔 12 秒 + 夜间规则打开、时段是"现在前后各 10 分钟"）→ 200、changed 是这四项；彩排副本的配置文件被改写、不留 .tmp；健康检查里 refreshS=12、night.enabled=true、active=true；页面标题 / 设置按钮 / 对话框都在、没有「旧数据」', new RegExp(`SETTINGS_OK \\{"ok":true,"changed":\\["recent_refresh_s","night_opencode_enabled","night_opencode_from","night_opencode_to"\\],"restart":\\[\\],"settings":\\{.*\\}\\}\\|200 fileChanged=True tmpLeft=False health="night":\\{"enabled":true,"from":"\\d\\d:\\d\\d","to":"\\d\\d:\\d\\d","active":true,"model":"${flash.replace(/\./g, '\\.')}","upstream":"opencode","graceSeconds":300,"policy":"aggressive"\\} refreshS=12 title=True gear=True dialog=True oldLabel=False`).test(f.out), (fl.find(l => l.startsWith('SETTINGS_OK')) || 'no SETTINGS_OK line').slice(0, 330));
   check('F4 夜间规则打开以后：本来要发 New API 的 glm-5.4 请求改发了 opencode 的 deepseek-v4.1-flash（200）；不在许可名单里的凭证 → 503；GET /v1/models（不是 Anthropic 格式）→ 503', /NIGHT glm status=200 upstream=opencode model=deepseek-v4\.1-flash key=#\d\(\*[0-9A-Za-z]{4}\)/.test(f.out) && /NIGHT stranger=503 models=503/.test(f.out), (fl.filter(l => l.startsWith('NIGHT')).join(' | ') || 'no NIGHT lines').slice(0, 200));
   check('F5 备注：给一个不存在的会话写 → 404（"ok":false）', /NOTE unknown=\{"ok":false,"error":"[^"]*"\}\|404/.test(f.out), (fl.find(l => l.startsWith('NOTE ')) || 'no NOTE line').slice(0, 160));
   const cfgText1 = fs.existsSync(rhCfgFile) ? fs.readFileSync(rhCfgFile, 'utf8') : '', cfg1 = (() => { try { return JSON.parse(cfgText1); } catch { return null; } })();
   const hm = t => String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
   check('F6 彩排副本的配置文件：保存以后是两个空格缩进、结尾一个换行的 JSON（和手工维护的一样），原有的一项没少（端口、key 池、落盘、口令、模型上游都在），多了刷新间隔和夜间的三项', !!cfg1 && cfgText1 === JSON.stringify(cfg1, null, 2) + '\n' && Object.keys(JSON.parse(cfgText0)).every(k => k in cfg1) && cfg1.port === 6026 && cfg1.recent_page_user === 'tester' && !!cfg1.model_upstreams?.opencode?.token_file && cfg1.recent_refresh_s === 12 && cfg1.night_opencode_enabled === true && /^\d\d:\d\d$/.test(cfg1.night_opencode_from) && /^\d\d:\d\d$/.test(cfg1.night_opencode_to) && cfg1.night_opencode_from !== undefined && (cfg1.night_opencode_from === hm(new Date(Date.now() - 10 * 60e3)) || cfg1.night_opencode_from === hm(new Date(Date.now() - 11 * 60e3))) && (cfg1.night_opencode_to === hm(new Date(Date.now() + 10 * 60e3)) || cfg1.night_opencode_to === hm(new Date(Date.now() + 9 * 60e3))) && !fs.readdirSync(rh).some(x => /\.tmp$/.test(x)), cfg1 ? `keys=${Object.keys(cfg1).length} refreshS=${cfg1.recent_refresh_s} night=${cfg1.night_opencode_enabled} ${cfg1.night_opencode_from}-${cfg1.night_opencode_to}` : 'config unreadable: ' + cfgText1.slice(0, 80));
-  const hn2 = await (await fetch('http://127.0.0.1:6026/__relay_proxy_health')).json();
-  check('F7 这一刻彩排实例里真的是：刷新间隔 12、夜间规则开着且在时段内（模型 deepseek-v4.1-flash、上游 opencode）', hn2.refreshS === 12 && hn2.night?.enabled === true && hn2.night?.active === true && hn2.night?.model === flash && hn2.night?.upstream === 'opencode', `refreshS=${hn2.refreshS} night=${JSON.stringify(hn2.night)}`);
+  const hn2 = await (await adminGet(6026, '/__relay_proxy_health')).json();
+  check('F7 这一刻彩排实例里真的是：刷新间隔 12、夜间规则开着且在时段内（模型 deepseek-v4.1-flash、上游 opencode、宽限 300 秒、策略 aggressive）', hn2.refreshS === 12 && hn2.night?.enabled === true && hn2.night?.active === true && hn2.night?.model === flash && hn2.night?.upstream === 'opencode' && hn2.night?.graceSeconds === 300 && hn2.night?.policy === 'aggressive' && hn2.policy === 'aggressive', `refreshS=${hn2.refreshS} night=${JSON.stringify(hn2.night)}`);
   // ---- 夜里跑彩排的样子（2026-12-16h）。彩排模板前面有一段按线上配置算"此刻夜间规则生不生效"（$nightNow）：白天把彩排副本的规则关掉（上面那些段才能往 New API 发真请求），
   // 夜里不关 —— 和切换以后的线上一样，连 key 探测都不发 New API。用户的要求是"这个时间段不允许调用 new-api"，所以这一段单独查：
   // N1 = 那几行的算法（假的 Get-Date + 几份配置，PS 5.1 里实跑）；N2 = 副本一开始就开着规则时重启：没有探测发到上游、清单是空的；N3 = 最后那一段在夜里照样成立
@@ -173,10 +194,10 @@ try {
   fs.writeFileSync(rhCfgFile, JSON.stringify({ ...JSON.parse(cfgText0), night_opencode_enabled: true, night_opencode_from: hm(new Date(Date.now() - 20 * 60e3)), night_opencode_to: hm(new Date(Date.now() + 20 * 60e3)) }));   // 像夜里的彩排副本：规则开着（时段覆盖此刻，和模板末尾那段要存的"前后各 10 分钟"不是同一组字样）
   const hn0 = await start(rh, 6026);
   await delay(2500);
-  const pj = await (await fetch('http://127.0.0.1:6026/__relay_proxy_recent?json=1')).json();
+  const pj = await (await adminGet(6026, '/__relay_proxy_recent?json=1')).json();
   const keyList = pj.groups.flatMap(g => g.keys || []).filter(k => k.upstream !== 'opencode');   // 只看发往主站的那一站的 key（OpenCode 那一站同组同 key 另列一条，它的模型清单是配置里写的、不是探测来的）
   check('N2 规则开着（在时段内）重启：没有任何 key 探测发到上游（白天那几次启动是有的，计数器数得到）、健康检查 night.active=true、页面里每个 key 的模型清单是空的', hn0.night?.enabled === true && hn0.night?.active === true && probes - probes0 === 0 && probes0 >= 2 && keyList.length === 1 && keyList.every(k => !(k.models || []).length && !k.infoAt), `probes before=${probes0} after restart=${probes} active=${hn0.night?.active} keys=${keyList.length} models=${keyList.map(k => (k.models || []).length).join(',')} infoAt=${keyList.map(k => !!k.infoAt).join(',')}`);
-  const f2 = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $tok = 'main-1234'\n` + reqLine + '\n$c = Get-Content "$rh\\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json\n' + all.slice(i2, i3 + 1).join('\n') + '\n');
+  const f2 = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $tok = 'main-1234'; $u = 'tester'; $pw = 's3cret'\n` + reqLine + '\n$c = Get-Content "$rh\\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json\n' + all.slice(i2, i3 + 1).join('\n') + '\n');
   const f2l = f2.out.split(/\r?\n/).filter(l => /^(SETTINGS|NIGHT|NOTE)/.test(l)).map(l => l.replace(/\{"ok":true,"changed":.*\}\|200/, '{"ok":true,"changed":…,"settings":{…}}|200'));
   console.log('--- rehearsal template NIGHT / SETTINGS / NOTE block, the night path (rule ON from the start):\n' + f2l.map(l => l.slice(0, 620)).join('\n'));
   check('N3 夜里跑彩排时这最后一段照样成立：只读一份里 night.enabled=true、active=true；通不过的保存 → 400、文件没动；合法的保存 → 200、changed 是刷新间隔和时段两头（开关本来就是开的，不在里面）；glm 请求改发 opencode、陌生凭证 503、/v1/models 503；备注 404', f2.code === 0 && /SETTINGS fields=[^\r\n]*night=\{"enabled":true,"from":"\d\d:\d\d","to":"\d\d:\d\d","active":true/.test(f2.out) && /SETTINGS_BAD \{"ok":false,"error":"[^"]*"\}\|400 fileUnchanged=True/.test(f2.out) && new RegExp(`SETTINGS_OK \\{"ok":true,"changed":\\["recent_refresh_s","night_opencode_from","night_opencode_to"\\],"restart":\\[\\],"settings":\\{.*\\}\\}\\|200 fileChanged=True tmpLeft=False health="night":\\{"enabled":true,"from":"\\d\\d:\\d\\d","to":"\\d\\d:\\d\\d","active":true,.*\\} refreshS=12 title=True gear=True dialog=True oldLabel=False`).test(f2.out) && /NIGHT glm status=200 upstream=opencode model=deepseek-v4\.1-flash key=#\d\(\*[0-9A-Za-z]{4}\)/.test(f2.out) && /NIGHT stranger=503 models=503/.test(f2.out) && /NOTE unknown=\{"ok":false,"error":"[^"]*"\}\|404/.test(f2.out), f2l.filter(l => l.startsWith('SETTINGS_OK')).join(' ').slice(0, 330));

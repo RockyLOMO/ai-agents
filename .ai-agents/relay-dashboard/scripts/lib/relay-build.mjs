@@ -46,6 +46,8 @@ export function buildManifest(dir = BUILD_DIR) {
     return { file, bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex').toUpperCase() };
   });
 }
+// 清单文件 manifest.json 的内容：{ build, files: [...] }（部署模板核对暂存的新版本用这一种；入口的 sha256 就是这一版的 build 哈希）
+export function manifestDoc(dir = BUILD_DIR) { return { build: buildOf(dir), files: buildManifest(dir) }; }
 // 核对一份复制出来的 build 和清单一致（每个文件都在、哈希相同；core\ 里没有清单以外的文件）。返回第一条不符的说明，null = 一致
 export function verifyBuild(dir, manifest) {
   const have = buildFiles(dir), want = manifest.map(m => m.file);
@@ -57,11 +59,12 @@ export function verifyBuild(dir, manifest) {
   return null;
 }
 
-// 命令行：node relay-build.mjs list|build|manifest [目录]（给别的脚本 / 人工核对用）
+// 命令行：node relay-build.mjs list|build|manifest|manifestdoc [目录]（给别的脚本 / 人工核对用）
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [cmd, arg] = process.argv.slice(2), dir = arg ? path.resolve(arg) : BUILD_DIR;
   if (cmd === 'list') console.log(buildFiles(dir).join('\n'));
   else if (cmd === 'build') console.log(buildOf(dir));
   else if (cmd === 'manifest') console.log(JSON.stringify(buildManifest(dir), null, 1));
-  else { console.error('用法：node relay-build.mjs list|build|manifest [build 目录]'); process.exitCode = 2; }
+  else if (cmd === 'manifestdoc') console.log(JSON.stringify(manifestDoc(dir), null, 1));
+  else { console.error('用法：node relay-build.mjs list|build|manifest|manifestdoc [build 目录]'); process.exitCode = 2; }
 }

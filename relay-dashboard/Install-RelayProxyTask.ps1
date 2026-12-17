@@ -35,11 +35,29 @@ function Get-ProxyProcesses {
 function Stop-ProxyProcesses {
     Get-ProxyProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
+function Get-AdminAuth {
+    # 2026-12-17a: every admin endpoint needs Basic Auth (no localhost exemption). The credential file sits next to keys.json
+    # (key_pool_file's folder\recent-page-password.txt, same file the deploy templates use); without it no -u is sent.
+    try {
+        $c = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+        $kd = Split-Path -Parent ([string]$c.key_pool_file)
+        if (-not $kd) { return "" }
+        $credFile = Join-Path $kd "recent-page-password.txt"
+        if (-not (Test-Path $credFile)) { return "" }
+        $cred = @(Get-Content $credFile)
+        $pw = ($cred[3] -replace '^[^A-Za-z0-9]+', '').Trim()
+        $u = [string]$c.recent_page_user
+        if ($u -and $pw) { return "${u}:${pw}" }
+    } catch { }
+    return ""
+}
 function Get-ProxyHealth {
     # curl.exe: bypasses any system proxy, available on every Windows 10/11 box.
     # Windows PowerShell 5.1 turns native stderr into error records, so relax EAP for this call.
+    # The credentials go through curl's -K stdin config, never on the command line.
     $ErrorActionPreference = 'Continue'
-    $out = & curl.exe -s --noproxy "*" -m 3 "http://127.0.0.1:$Port/__relay_proxy_health" 2>$null
+    $auth = Get-AdminAuth
+    $out = if ($auth) { "user = `"$auth`"`n" | & curl.exe -s --noproxy "*" -m 3 -K - "http://127.0.0.1:$Port/__relay_proxy_health" 2>$null } else { & curl.exe -s --noproxy "*" -m 3 "http://127.0.0.1:$Port/__relay_proxy_health" 2>$null }
     return ($out -join "")
 }
 function Show-Proxy {

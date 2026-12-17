@@ -10,6 +10,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $script:pass = 0; $script:fail = 0
 $ClientOk = 'client-ok'
 $PageUrl = 'http://127.0.0.1:8422/__relay_proxy_recent'
+$Au = @('-u', 'admin:kit-pass-2026')              # 管理端点的口令（2026-12-17 起一律要：本机也没有豁免；假口令在 scripts/lib/relay-test-kit.mjs 里）
 $unit = 'The quick brown fox jumps over the lazy dog. 中文内容占一半，用来模拟真实的对话上下文。'
 
 function Check($label, $cond, $detail) {
@@ -19,12 +20,12 @@ function Get-TestProcs { $c = Get-CimInstance Win32_Process -Filter "Name='node.
 function Stop-Procs { Get-TestProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }; Start-Sleep -Milliseconds 600 }
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function Mock { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__state | ConvertFrom-Json }
-function State { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:8422/__relay_proxy_health | ConvertFrom-Json }
-function Recent { curl.exe -s --noproxy '*' -m 5 'http://127.0.0.1:8422/__relay_proxy_recent?json=1' | ConvertFrom-Json }
+function State { curl.exe -s --noproxy '*' -m 3 @Au http://127.0.0.1:8422/__relay_proxy_health | ConvertFrom-Json }
+function Recent { curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8422/__relay_proxy_recent?json=1' | ConvertFrom-Json }
 function Start-Proxy { Start-Process node -ArgumentList "`"$p\relay-retry-proxy.mjs`"" -WindowStyle Hidden | Out-Null; Start-Sleep -Seconds 2 }
 function Restart-Proxy { Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'ai\\relay-retry-proxy\\dev\\perf' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }; Start-Sleep -Milliseconds 600; Start-Proxy }
 function New-Cfg($extra) {
-    $o = [ordered]@{ upstream = 'http://127.0.0.1:4018'; port = 8422; host = '127.0.0.1'; max_concurrent = 0; retry_waits_ms = @(300, 600); fallbacks = @{ 'minimax-m4' = @('glm-5.4', 'kimi-k3') }; fallback_error_pattern = '2056|Token Plan|使用上限|公平使用'; fallback_cooldown_ms = 6000; fallback_probe_ms = 3000; key_pool_file = ($p.Replace('\', '/') + '/keys.json'); key_probes_per_level = 6; recent_page_count = 20 }
+    $o = [ordered]@{ upstream = 'http://127.0.0.1:4018'; port = 8422; host = '127.0.0.1'; max_concurrent = 0; retry_waits_ms = @(300, 600); fallbacks = @{ 'minimax-m4' = @('glm-5.4', 'kimi-k3') }; fallback_error_pattern = '2056|Token Plan|使用上限|公平使用'; fallback_cooldown_ms = 6000; fallback_probe_ms = 3000; key_pool_file = ($p.Replace('\', '/') + '/keys.json'); key_probes_per_level = 6; recent_page_count = 20; recent_page_user = 'admin'; recent_page_pass_sha256 = 'f3a6fd484104d4e42f42651b4fd06b3091ab1deaba23d94148ca7744d45a4ef5' }
     foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }
     [IO.File]::WriteAllText("$p\relay-proxy.config.json", ($o | ConvertTo-Json -Depth 5), $utf8)
     Start-Sleep -Seconds 3                                   # 触发热加载
@@ -58,7 +59,7 @@ Start-Process node -ArgumentList "`"$mockDir\mock_chain.mjs`" 4018" -WindowStyle
 Start-Proxy
 Set-Mock 'm4=up'; Set-Mock 'glm=up'; Set-Mock 'kimi=up'; Set-Mock 'nogzip=0'; $null = curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__clear
 $h = State
-Check 'S1 proxy up（build 里是 2026-12-16h，stream 开着）' ($h.ok -and $h.build -eq '2026-12-16h' -and $h.stream.on) ($h | ConvertTo-Json -Compress -Depth 3)
+Check 'S1 proxy up（build 里是 2026-12-16h，stream 开着）' ($h.ok -and $h.build -eq '2026-12-17a' -and $h.stream.on) ($h | ConvertTo-Json -Compress -Depth 3)
 
 "=== P1 大的 JSON 请求体：gzip 后再发给上游，上游解开后的内容一字不差（现在第一次发是边收边压边发的分块上传） ==="
 $txt = Body 'glm-5.4' 2000

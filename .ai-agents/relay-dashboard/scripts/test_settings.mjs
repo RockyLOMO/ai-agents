@@ -24,7 +24,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-16h', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-17a', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -74,18 +74,19 @@ const pc = write('clock.cjs', "const fs=require('fs'); Date.now=()=>Number(fs.re
 const clock = (day, hm) => Date.parse('2026-12-' + day + 'T' + hm + '+08:00');   // day '16' = 周三，'17' = 周四，'18' = 周五
 const setTime = (day, hm) => write('now', String(clock(day, hm)));
 const addTime = ms => write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + ms));   // 假时钟往前拨
-const USER = 'tester', PW = 's3cret';
+const USER = 'tester', PW = 's3cret', ADMIN = { authorization: 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64') };   // 管理口令：2026-12-17 起管理端点一律要（本机也一样），所以这一套从头就配着
 const statePath = fwd(path.join(root, 'state', 'relay-proxy-state.json'));
 const config = { _test_comment: '注释项：留着别动', upstream: base, port, host: '127.0.0.1', max_concurrent: 0, claude_session_routing: true, retry_waits_ms: [], fallback_error_pattern: '1308', fallback_cooldown_ms: 60000, fallback_probe_ms: 30000,
   fallbacks: { 'minimax-m4': [glm, kimi], 'kimi-k3': glm },
   key_pool_file: fwd(write('main.json', { keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] })),
-  model_upstreams: { opencode: { base_url: base + '/go', models: [flash], token_file: fwd(write('go.token', 'alternate-1234')) } } };
+  model_upstreams: { opencode: { base_url: base + '/go', models: [flash], token_file: fwd(write('go.token', 'alternate-1234')) } },
+  recent_page_user: USER, recent_page_pass_sha256: sha(USER + ':' + PW) };
 const cfgFile = path.join(root, 'relay-proxy.config.json'), poolFile = config.key_pool_file;
 const handWrite = cfg => write('relay-proxy.config.json', cfg);   // 手改配置文件（不走设置接口）
 handWrite(config);
 let child;
 const raw = (method, p, { headers = {}, body = '', port: p2 = port } = {}) => new Promise((res, rej) => {   // 原样发一个 HTTP 请求（能自己定 Host 头：模拟"经入口进来"的那种请求）
-  const r = http.request({ host: '127.0.0.1', port: p2, method, path: p, headers }, q => { const cs = []; q.on('data', c => cs.push(c)); q.on('end', () => res({ status: q.statusCode, body: Buffer.concat(cs).toString('utf8'), h: q.headers })); });
+  const r = http.request({ host: '127.0.0.1', port: p2, method, path: p, headers: { ...ADMIN, ...headers } }, q => { const cs = []; q.on('data', c => cs.push(c)); q.on('end', () => res({ status: q.statusCode, body: Buffer.concat(cs).toString('utf8'), h: q.headers })); });
   r.on('error', rej); r.end(body);
 });
 const get = async p => (await raw('GET', p)).body;
@@ -102,6 +103,8 @@ const notePost = async (session, note, headers = {}) => parse(await raw('POST', 
 const forcePost = async (session, model) => parse(await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session, model }) }));
 const cfgText = () => fs.readFileSync(cfgFile, 'utf8'), cfgObj = () => JSON.parse(cfgText());
 const tmpLeft = () => fs.readdirSync(root).filter(f => /\.tmp$/.test(f));
+const save = () => raw('POST', '/__relay_proxy_recent?save=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST
+const resetCool = () => raw('POST', '/__relay_proxy_recent?reset=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 清空熔断：这一套的假时钟会在各段之间往回拨，之前留下的冷却（按时刻算）不会再自己到期；2026-12-17 起全在熔断时是直接回错、不再强制试
 async function start(args = []) {
   child = spawn(process.execPath, ['--require', pc, script, ...args], { windowsHide: true, stdio: 'inherit' });
   for (let i = 0; i < 150; i++) { try { if ((await health()).build === BUILD) return; } catch { /* 还没起来 */ } await delay(40); }
@@ -136,17 +139,17 @@ try {
 
   console.log('=== 1 默认值；页面改名；"设置"按钮和对话框的骨架；JSON / 健康检查里的新字段 ===');
   const h0 = await health(), j0 = await state(), p0 = await page(), s0 = await html('sessions'), a0 = await ajax('usage'), g0 = await getSettings();
-  check('1a 健康检查：build 2026-12-16h；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode）', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode' }), json([h0.build, h0.refreshS, h0.night]));
+  check('1a 健康检查：build 2026-12-17a；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-dashboard 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-dashboard 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-dashboard 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
-  const ids = ['s_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
-  check('1d tab 栏在 .bar 里、右边是「设置」按钮；设置对话框（<dialog>）和它的 18 个控件都在页面里；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="random">随机</option><option value="sticky">最小时长</option>`) && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
+  const ids = ['s_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
+  check('1d tab 栏在 .bar 里、右边是「设置」按钮；设置对话框（<dialog>）和它的 19 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
   check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
   check('1h 「会话」tab：还是 13 列；「会话摘要」表头的说明里讲了 ✎；小标题里提了备注', (s0.match(/<th[ >]/g) || []).length === 13 && s0.includes('<th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注') && s0.includes('· 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>'), '');
-  check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（随机 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
-  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（随机、300 秒）、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'random', holdSeconds: 300 }) && eq(g0.j.groups, [{ group: 'a', weight: 0, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
+  check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
+  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: 0, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
   check('1k routing 里没有口令的哈希、key 池 / 令牌文件的路径、上游地址、端口、注释项这些不该给页面的', ['recent_page_pass_sha256', 'recent_page_user', 'key_pool_file', 'upstream', 'port', 'host', '_test_comment', 'log_file'].every(k => !(k in g0.j.routing)) && !g0.body.includes('_test_comment') && !/pass_sha256|"upstream":"http/.test(g0.body), '');
 
   console.log('=== 2 夜间规则（默认 23:00–08:59）：改发 OpenCode；边界；不转发的几种；OpenCode 挂了也不回 New API ===');
@@ -195,7 +198,7 @@ try {
   console.log('=== 3 时段的几种写法和开关（在"设置"里改，马上生效，不用重启） ===');
   const r3a = await setPost({ night: { from: '12:00', to: '13:00' } }), h3a = await health();
   check('3a 改成当天内的 12:00–13:00：接口回 200、改了 night_opencode_from / night_opencode_to；健康检查和配置文件里都是新的时段', r3a.status === 200 && eq(r3a.j.changed, ['night_opencode_from', 'night_opencode_to']) && h3a.night.from === '12:00' && h3a.night.to === '13:00' && cfgObj().night_opencode_from === '12:00' && cfgObj().night_opencode_to === '13:00', r3a.body?.slice(0, 200));
-  const at = async (day, hm) => { setTime(day, hm); return (await call(null, glm)).sent[0].site; };
+  const at = async (day, hm) => { setTime(day, hm); await resetCool(); return (await call(null, glm)).sent[0].site; };
   const w1 = [await at('16', '11:59:59'), await at('16', '12:00:00'), await at('16', '12:30'), await at('16', '13:00:59'), await at('16', '13:01:00')];
   check('3b 11:59:59 发 New API；12:00:00、12:30、13:00:59 改发 OpenCode；13:01:00 又发 New API', eq(w1, ['new-api', 'opencode', 'opencode', 'opencode', 'new-api']), w1.join(','));
   await setPost({ night: { from: '05:00', to: '05:00' } });
@@ -315,7 +318,9 @@ try {
   const h7i2 = await health(), st7 = h7i2.keyPool.sticky;
   check('7i 策略改成"最小时长"、时长 120 秒：接口 200（改了 key_pick、key_hold_seconds）；健康检查 pick = sticky、holdSeconds = 120；发过一个请求以后组 a 盯住了一个 key、剩余不超过 120 秒；日志里的热加载那一行带着这些值', s7i.status === 200 && eq(s7i.j.changed, ['key_pick', 'key_hold_seconds']) && h7i.keyPool.pick === 'sticky' && h7i.keyPool.holdSeconds === 120 && !!st7.a && st7.a.leftS <= 120 && st7.a.leftS > 100 && cfgObj().key_pick === 'sticky' && cfgObj().key_hold_seconds === 120, json([s7i.j.changed, h7i.keyPool.pick, h7i.keyPool.holdSeconds, st7]));
   const s7j = await setPost({ pool: { pick: 'random', holdSeconds: 300 } }), h7j = await health();
-  check('7j 改回"随机"：pick = random；没有组再盯着哪个 key（sticky 是空的）', s7j.status === 200 && h7j.keyPool.pick === 'random' && eq(h7j.keyPool.sticky, {}) && h7j.keyPool.holdSeconds === 300, json(h7j.keyPool.sticky));
+  check('7j 改回"随机"（2026-12-17 起停用）→ 400，说明里写着只能选 session-sticky / sticky；文件没动、还是 sticky', s7j.status === 400 && /random 已经停用/.test(s7j.j.error) && /session-sticky/.test(s7j.j.error) && cfgObj().key_pick === 'sticky' && h7j.keyPool.pick === 'sticky', s7j.body);
+  const s7j2 = await setPost({ pool: { pick: 'session-sticky', holdSeconds: 300 } }), h7j2 = await health();
+  check('7j2 改回"会话粘住"（默认）：pick = session-sticky、时长 300；没有组再盯着哪个 key（sticky 是空的）', s7j2.status === 200 && eq(s7j2.j.changed, ['key_pick', 'key_hold_seconds']) && h7j2.keyPool.pick === 'session-sticky' && eq(h7j2.keyPool.sticky, {}) && h7j2.keyPool.holdSeconds === 300 && cfgObj().key_pick === 'session-sticky', s7j2.body.slice(0, 500));
   const badPool = [await setPost({ pool: 'x' }), await setPost({ pool: { pick: 'bogus' } }), await setPost({ pool: { holdSeconds: 0 } }), await setPost({ pool: { holdSeconds: 90000 } }), await setPost({ pool: { holdSeconds: 1.5 } }), await setPost({ pool: { holdSeconds: 'abc' } })];
   check('7k 策略和时长的 6 种错误写法 → 都是 400，说明里点了哪一项', badPool.every(r => r.status === 400 && /pool/.test(r.j.error) && !/^\s*$/.test(r.j.error)), badPool.map(r => r.status + ' ' + r.j.error).join(' | '));
   const t7l = cfgText(), s7l = await setPost({ routing: { bogus_key: 1 } });
@@ -342,11 +347,11 @@ try {
   ]);
   check('7m 路由配置的 14 种错误写法 → 都是 400，说明和预期一致（key_pick / key_hold_seconds 不在路由配置里，它们是表单上的控件）', res7.every((r, i) => r.status === 400 && bad[i][2].test(r.j.error)), res7.map((r, i) => r.status + ' ' + r.j.error).join(' | '));
   check('7n 表单各项的 13 种错误写法（间隔 2 / 301 / 文字 / 小数，时间 24:00 / 8:59，开关写文字，请求体不是对象…）→ 都是 400', badTxt.every(r => r.status === 400 && r.j.ok === false && r.j.error.length > 4), badTxt.map(r => r.status + ' ' + r.j.error).join(' | '));
-  check('7o 这 34 次校验没通过，配置文件一个字节没动；内存里的设置也没变（刷新 15、分流开、强制开、随机）', cfgText() === t7l && (await health()).refreshS === 15 && (await health()).sessionRouting.enabled === true && (await health()).sessionRouting.force === true && (await health()).keyPool.pick === 'random', '');
-  const s7p = await setPost({}), s7p2 = await setPost({ refreshS: 15, pool: { pick: 'random', holdSeconds: 300 }, session: { routing: true, force: true } });
+  check('7o 这 34 次校验没通过，配置文件一个字节没动；内存里的设置也没变（刷新 15、分流开、强制开、会话粘住）', cfgText() === t7l && (await health()).refreshS === 15 && (await health()).sessionRouting.enabled === true && (await health()).sessionRouting.force === true && (await health()).keyPool.pick === 'session-sticky', '');
+  const s7p = await setPost({}), s7p2 = await setPost({ refreshS: 15, pool: { pick: 'session-sticky', holdSeconds: 300 }, session: { routing: true, force: true } });
   check('7p 没有要改的（空对象、或者和现在一样的值）→ 200，changed 是空的，文件没动', s7p.status === 200 && eq(s7p.j.changed, []) && s7p2.status === 200 && eq(s7p2.j.changed, []) && cfgText() === t7l, s7p2.body?.slice(0, 80));
   const up2 = { ...oc, models: [flash, 'mimo-v2.6-flash'] }, s7q = await setPost({ routing: { model_upstreams: { opencode: up2 } } });
-  check('7q 改 model_upstreams（多配一个模型）：200，changed 是 model_upstreams、restart 也是它；settings.restartNeeded 变成 true；文件里是新的一份', s7q.status === 200 && eq(s7q.j.changed, ['model_upstreams']) && eq(s7q.j.restart, ['model_upstreams']) && s7q.j.settings.restartNeeded === true && eq(cfgObj().model_upstreams.opencode, up2), s7q.body?.slice(0, 120));
+  check('7q 改 model_upstreams（多配一个模型）：200，changed 是 model_upstreams、restart 也是它；settings.restartNeeded 变成 true；文件里是新的一份', s7q.status === 200 && eq(s7q.j.changed, ['model_upstreams']) && eq(s7q.j.restart, ['model_upstreams', 'model_providers']) && s7q.j.settings.restartNeeded === true && eq(cfgObj().model_upstreams.opencode, up2), s7q.body?.slice(0, 120));
   const m7 = await call(null, 'mimo-v2.6-flash');
   check('7r 重启之前运行中的还是老的一份：mimo-v2.6-flash 还没有被路由，照旧发 New API', m7.sent[0].site === 'new-api' && m7.sent[0].model === 'mimo-v2.6-flash', json(m7.sent));
   await restart();
@@ -354,16 +359,19 @@ try {
   check('7s 重启以后新的一份生效（保存时校验过，起得来）：mimo-v2.6-flash 发 OpenCode；settings.restartNeeded 回到 false', m7b.sent[0].site === 'opencode' && m7b.sent[0].model === 'mimo-v2.6-flash' && m7b.sent[0].uri === '/go/v1/messages?beta=true' && g7s.j.restartNeeded === false, json(m7b.sent));
   const s7t = await setPost({ routing: { model_upstreams: config.model_upstreams } });
   await restart();                                       // 这一次启动读到的又是原来那一份
-  check('7t 把 model_upstreams 改回原来的：还是要重启一次（restart 里列着它）；重启以后 settings.restartNeeded 是 false（文件和启动时读的一样）', s7t.status === 200 && eq(s7t.j.restart, ['model_upstreams']) && s7t.j.settings.restartNeeded === true && (await getSettings()).j.restartNeeded === false, s7t.body?.slice(0, 80));
-  // 口令（和看页面是同一套）
-  handWrite({ ...config, recent_page_user: USER, recent_page_pass_sha256: sha(USER + ':' + PW) });
-  await waitOk(async () => (await getSettings(remote)).status === 401, 5000);
-  const a7u = [(await getSettings(remote)).status, (await getSettings({ ...remote, ...auth('wrong') })).status, (await getSettings({ ...remote, ...auth(PW) })).status,
-    (await setPost({ refreshS: 12 }, remote)).status, (await setPost({ refreshS: 12 }, { ...remote, ...auth('wrong') })).status, (await setPost({ refreshS: 12 }, { ...remote, ...auth(PW) })).status,
-    (await notePost('abcdef012345', 'x', remote)).status];
-  check('7u 配了口令以后：经入口（Host 不是本机）GET / POST 设置不带口令 → 401、错口令 → 401、对口令 → 200（刷新间隔改成 12）；备注的 POST 不带口令 → 401', eq(a7u, [401, 401, 200, 401, 401, 200, 401]) && (await health()).refreshS === 12, a7u.join(','));
+  check('7t 把 model_upstreams 改回原来的：还是要重启一次（restart 里列着它）；重启以后 settings.restartNeeded 是 false（文件和启动时读的一样）', s7t.status === 200 && eq(s7t.j.restart, ['model_upstreams', 'model_providers']) && s7t.j.settings.restartNeeded === true && (await getSettings()).j.restartNeeded === false, s7t.body?.slice(0, 80));
+  // 口令（和看页面是同一套；2026-12-17 起本机直连也要、没配口令 = 管理端点关闭）
+  const noAuth = { authorization: '' };
+  const a7u = [(await getSettings(noAuth)).status, (await getSettings({ ...remote, ...noAuth })).status, (await getSettings({ ...remote, ...auth('wrong') })).status, (await getSettings({ ...remote, ...auth(PW) })).status,
+    (await setPost({ refreshS: 12 }, noAuth)).status, (await setPost({ refreshS: 12 }, { ...remote, ...auth('wrong') })).status, (await setPost({ refreshS: 12 }, { ...remote, ...auth(PW) })).status,
+    (await notePost('abcdef012345', 'x', noAuth)).status];
+  check('7u 口令：本机直连不带口令 GET / POST 设置 → 401、经入口（Host 不是本机）不带口令 → 401、错口令 → 401、对口令（从哪来都行）→ 200（刷新间隔改成 12）；备注的 POST 不带口令 → 401', eq(a7u, [401, 401, 401, 200, 401, 401, 200, 401]) && (await health()).refreshS === 12, a7u.join(','));
+  handWrite({ ...config, recent_page_user: '', recent_page_pass_sha256: '' });
+  const off7 = await waitOk(async () => (await getSettings({ ...remote, ...auth(PW) })).status === 403, 5000);
+  const x7 = (await call(null, glm)).status;
+  check('7u2 配置里去掉口令（热加载）：管理端点整个关闭 —— 带对口令也是 403（health / 设置 / 页面 / 写操作都一样），转发不受影响', off7 && (await raw('GET', '/__relay_proxy_health')).status === 403 && (await raw('GET', '/__relay_proxy_recent')).status === 403 && (await setPost({ refreshS: 13 })).status === 403 && x7 === 200, '');
   handWrite(config);
-  await waitOk(async () => (await getSettings(remote)).status !== 401, 5000);
+  await waitOk(async () => (await getSettings({ ...remote, ...auth(PW) })).status === 200, 5000);
   const big = 'x'.repeat(70000);
   const a7v = [(await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'text/plain' }, body: '{}' })).status, (await setPost({ routing: { fallback_probe_ms: 5000 }, pad: 'x'.repeat(5000) })).status, (await setPost({ pad: big })).status, (await notePost(sid(n8), 'x'.repeat(5000))).status, (await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json' }, body: '{oops' })).status];
   check('7v 请求体不是 JSON → 415；设置里带 5000 字节的多余内容 → 照常（上限 64 KB）；超过 64 KB → 413；备注的请求体上限还是 4 KB → 413；JSON 写坏了 → 400', eq(a7v, [415, 200, 413, 413, 400]), a7v.join(','));
@@ -404,7 +412,7 @@ try {
   check('7yg 没有要改的（把本来就没配权重的组再"清掉"、或者空的 weights）→ 200，changed 是空的', gy5.status === 200 && eq(gy5.j.changed, []) && gy6.status === 200 && eq(gy6.j.changed, []), gy5.body.slice(0, 120));
   await restart();
   check('7yh 权重存在 key 池文件里：重启以后还是 { a: 2, c: 4 }', eq((await health()).keyPool.groupWeights, { a: 2, c: 4 }) && eq(JSON.parse(poolText()).group_weights, { a: 2, c: 4 }), '');
-  await setPost({ pool: { pick: 'random' } });
+  await setPost({ pool: { pick: 'session-sticky' } });
 
   console.log('=== 8 刷新间隔跟代理走；⑨ 设置对话框；⑩ 会话备注的页面（无头 Edge） ===');
   const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', prof = path.join(root, 'edgeprof'), dbg = http.createServer().listen(0, '127.0.0.1');
@@ -424,6 +432,7 @@ try {
     const dlgState = () => ev(`JSON.stringify({ open: document.getElementById('dlg').open, msg: document.getElementById('s_msg').textContent, cls: document.getElementById('s_msg').className, refresh: document.getElementById('s_refresh').value, night: document.getElementById('s_night').checked, from: document.getElementById('s_from').value, to: document.getElementById('s_to').value, pick: document.getElementById('s_pick').value, hold: document.getElementById('s_hold').value, err: document.getElementById('err').textContent })`);
     const saveDlg = async (setup) => { await ev(`(function () { ${setup} document.getElementById('dsave').click(); return 1; })()`); await delay(900); };
     await send('Page.enable'); await send('Runtime.enable'); await send('Network.enable');
+    await send('Network.setExtraHTTPHeaders', { headers: ADMIN });   // 2026-12-17 起页面本身也要口令：这个标签页发的每个请求都带 上
 
     // ---- 8 刷新间隔 ----
     await setPost({ refreshS: 3 });
@@ -442,7 +451,7 @@ try {
     await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
     await openDlg();
     const d9o = JSON.parse(await dlgState()), g9 = await getSettings(), d9x = await ev(`JSON.stringify({ nm: document.getElementById('s_nm').textContent, nstat: document.getElementById('s_nstat').textContent, route: document.getElementById('s_route').checked, force: document.getElementById('s_force').checked, idle: document.getElementById('s_idle').value, json: document.getElementById('s_json').value, modal: document.getElementById('dlg').matches(':modal'), gw: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + i.value + '/' + i.placeholder; }), off: (document.getElementById('s_groups').textContent.match(/已停用的组：d/) || [''])[0] })`), d9y = JSON.parse(d9x);
-    check('9a 点「设置」：对话框打开（模态），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框（先列配了权重的 a=2、c=4，再列没配的 b —— 留空）和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'random' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
+    check('9a 点「设置」：对话框打开（模态），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框（先列配了权重的 a=2、c=4，再列没配的 b —— 留空）和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'session-sticky' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
     await saveDlg(`document.getElementById('s_refresh').value = '20';`);
     const d9b = JSON.parse(await dlgState());
     check('9b 把间隔改成 20、点「保存」：底栏写「已保存：recent_refresh_s」（绿色）；代理那边是 20；对话框没关', d9b.msg === '已保存：recent_refresh_s' && d9b.cls === 'dmsg ok' && d9b.refresh === '20' && d9b.open === true && (await health()).refreshS === 20, json(d9b));
@@ -470,7 +479,7 @@ try {
     await key('Escape', 'Escape', 27); await delay(3600);
     const d9i = await ev(`JSON.stringify({ open: document.getElementById('dlg').open, head: document.getElementById('head').textContent })`), d9j = JSON.parse(d9i);
     check('9i 按 Esc：对话框关了；页头那一行回到「未到时段 · 23:00–08:59 …」', d9j.open === false && d9j.head.includes('未到时段 · 23:00–08:59'), d9i.slice(0, 300));
-    await setPost({ pool: { pick: 'random', holdSeconds: 300 } });
+    await setPost({ pool: { pick: 'session-sticky', holdSeconds: 300 } });
 
     // ---- 10 会话备注（页面） ----
     await setPost({ refreshS: 3 });
@@ -530,19 +539,19 @@ try {
   const c11h = await call(C);                           // 用 C（A 得留在最久没活动的位置上，下一段要它先被淘汰）
   check('11h 备注只是显示，不参与任何选路：C 的下一条请求照旧发 OpenCode 的 Flash', c11h.sent[0].site === 'opencode' && c11h.sent[0].model === flash, '');
   // 持久化 + 会话被淘汰以后备注还在
-  handWrite({ ...config, persist_file: statePath, recent_page_count: 3 });
-  check('11i 打开落盘、上限 3 个（热加载）：多出来的会话马上淘汰，剩下最近的 A、B、C', await waitOk(async () => (await health()).persist?.file === path.resolve(statePath) && (await health()).recent.max === 3 && eq((await state()).sessions.map(s => s.id), [sid(C), sid(B), sid(A)]), 5000), json([(await health()).persist, (await state()).sessions.map(s => s.id)]));
+  handWrite({ ...config, persist_file: statePath, session_max: 3, recent_page_count: 3 });   // 会话上限 = session_max（2026-12-17 起）；recent_page_count 只管"最近调用"
+  check('11i 打开落盘、会话上限 3 个（session_max，热加载）：多出来的会话马上淘汰，剩下最近的 A、B、C', await waitOk(async () => (await health()).persist?.file === path.resolve(statePath) && (await health()).sessions?.max === 3 && (await health()).recent.max === 3 && eq((await state()).sessions.map(s => s.id), [sid(C), sid(B), sid(A)]), 5000), json([(await health()).persist, (await state()).sessions.map(s => s.id)]));
   const D = randomUUID();
   await call(D);                                          // 上限 3 个：A 是最久没活动的，被淘汰
   const j11j = await state(), h11j = await html('sessions');
-  await raw('GET', '/__relay_proxy_recent?save=1');
+  await save();
   const f11j = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   check('11j D 进来以后 A 被淘汰（会话列表、页面的"会话"tab 里都没有它了），它的备注还留着：存到状态文件里的 notes 里 A 和 B 的都在', !sessionOf(j11j, A) && !h11j.includes(`data-sid="${sid(A)}"`) && f11j.notes.some(n => n[0] === sid(A) && n[1] === 'A 的备注') && f11j.notes.some(n => n[0] === sid(B) && n[1] === 'B 的备注'), json(f11j.notes));
   check('11k 给一个已经被淘汰、但还有备注的会话删备注 → 200；删掉以后它不在会话列表里，再想写新的 → 404', (await notePost(sid(A), '')).status === 200 && (await notePost(sid(A), '新')).status === 404, '');
   await call(A);                                          // A 的下一条请求来了：又回到列表里（最久的 B 被淘汰，B 的备注留着）
   const j11l = await state(), c11l = (await notePost(sid(A), 'A 的备注')).status, h11l = await html('sessions');
   check('11l A 又回到列表里（B 被淘汰）；给 A 写备注又是 200；「会话」tab 里 A 那一行带着备注', !!sessionOf(j11l, A) && !sessionOf(j11l, B) && eq(j11l.sessions.map(s => s.id), [sid(A), sid(D), sid(C)]) && c11l === 200 && rowOf(h11l, A)?.note === 'A 的备注', json(j11l.sessions.map(s => s.id)));
-  await raw('GET', '/__relay_proxy_recent?save=1');
+  await save();
   const f11 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   check('11m 落盘：状态文件里有 notes（[会话摘要, 文字, 时刻]）：A 和 B 的都在（B 已经不在会话列表里了）；文件里没有 key 明文', Array.isArray(f11.notes) && f11.notes.some(n => Array.isArray(n) && n[0] === sid(A) && n[1] === 'A 的备注' && n[2] > 0) && f11.notes.some(n => n[0] === sid(B) && n[1] === 'B 的备注') && !/main-1234|alternate-1234/.test(fs.readFileSync(statePath, 'utf8')), json(f11.notes));
   const t11 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -550,7 +559,7 @@ try {
   fs.writeFileSync(statePath, json(t11));
   await restart();
   const j11n = await state(), h11n = await html('sessions');
-  await raw('GET', '/__relay_proxy_recent?save=1');
+  await save();
   const f11n = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   const got11 = f11n.notes.map(n => n[0]);
   check('11n 存盘 → 重启：备注读回来了（A 在会话列表里、带着备注）；状态文件被手改坏的那几项（摘要不对、空文字、文字不是字符串、不是数组…）只丢那一项，合法的照样收下', sessionOf(j11n, A).note === 'A 的备注' && rowOf(h11n, A)?.note === 'A 的备注' && [sid(A), sid(B), 'fedcba654321'].every(id => got11.includes(id)) && ['notahex', sid(B) + '0', '123456789abc', 'abcdef012345'].every(id => !got11.includes(id)) && f11n.notes.length === t11.notes.filter(n => Array.isArray(n) && /^[\da-f]{12}$/.test(String(n[0])) && typeof n[1] === 'string' && n[1].trim()).length && f11n.notes.find(n => n[0] === 'fedcba654321')[2] === 0, json(f11n.notes));
