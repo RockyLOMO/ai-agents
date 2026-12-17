@@ -10,6 +10,13 @@
 - 重新测试已发布版本：显式 `existingDeployment:true`，不再包含 deploy，先查询已有作业（如必要），然后再次验证真实目标版本，再执行失败/受影响 API。是否复用由主模型核实制品身份、代码、环境和测试影响；不会自动继承旧 PASS，不会自动重复发布。`previousRun` 仅比较测试定义及状态。
 - 每个阶段独立 runId、原始日志落盘、门禁使用 `QUOTA_METRICS_FILE`（兼容 `AGY_METRICS_FILE`）、`QUOTA_RUN_ID`/`QUOTA_RUN_DIR`（旧 AGY 变量仍在）。共享流水线目录 `QUOTA_PIPELINE_DIR` 用于非敏感制品标识及作业状态；项目脚本不可覆盖控制文件。完整失败日志默认不外发；`--authorize` 只用于已经确认可分享、经过脱敏的指定输入，正则不能保证清除所有敏感数据。
 
+## 批量验收
+
+阶段默认串行，共享构建目录或端口的场景按依赖顺序排列。默认最多 64 个阶段；每阶段有独立运行 ID 和超时，门禁在执行前快照。用稳定的任务 ID 和不同的运行 ID 重试。旧格式示例见 [batch.json](../examples/batch.json)。
+- 冷交接在 `handoffInputs` 列出主模型确认的计划与约束。按需用 `analysisInputs` 指定辅助分析材料；外发仅限本次授权范围。批内子测试使用本地报告，获授权时批末集中分析失败。
+- 工作区变化会使原本通过的结果降为 INCONCLUSIVE。Git 指纹不可验证时，主模型需独立核对源码与证据。deep-debug 的各批次用 `debug-ledger.md` 串联排查记录。
+- 冷交接使用 `--detach`；全自动使用 `--mode full-auto`，两者互斥。用 `status ID --full` 查批次、子运行及证据位置。交接与恢复见[桌面交接](handoff.md)。
+
 ## 用法
 `pipeline-plan --spec ...` 本地预检，不执行命令、不调用模型；给出所有阶段 timeout 之和；全部填写 expectedSeconds 时还给出阶段预估和。另加辅助模型及清理时间，将总耗时用于 context-policy。预检也需相同发布授权标志，不能用预检替代用户授权。
 

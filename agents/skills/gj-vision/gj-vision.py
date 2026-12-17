@@ -76,8 +76,11 @@ def post_json(base, tok, path, payload, timeout=240):
         try:
             return json.load(urllib.request.urlopen(req, timeout=timeout))
         except urllib.error.HTTPError as e:
-            detail = e.read()[:200]
-            last = f"HTTP {e.code}: {detail!r}"
+            try:
+                detail = repr(e.read()[:200])
+            except Exception as e2:  # 读错误响应体时也可能断线（WinError 10054）；不能让它越过重试和兜底
+                detail = f"<错误响应体读取失败: {e2}>"
+            last = f"HTTP {e.code}: {detail}"
             if e.code not in (403, 408, 429, 500, 502, 503, 504):
                 break
         except Exception as e:

@@ -5,7 +5,8 @@
 
 | 主题 | 什么时候看 | 资料 |
 |---|---|---|
-| 当前交接状态 | 新会话接续或查看最新里程碑、约束与已改文件 | [handoff.md](handoff.md) |
+| relay-dashboard 交接 | 接续代理部署、看板与测试工作 | [handoff.md](handoff.md) |
+| agents 交接 | 更新全局规则、技能与分发脚本 | [agents/handoff.md](agents/handoff.md) |
 | relay-dashboard：部署与回滚 | 要改代理脚本或配置、换 build 上线、回滚、SSH 到 AnZhi-PC、线上出问题时先看什么 | [relay-dashboard/部署与回滚.md](relay-dashboard/部署与回滚.md) |
 | relay-dashboard：测试 | 改了脚本之后要跑哪些套件、怎么跑、各套件测什么、应该多少项通过 | [relay-dashboard/测试套件.md](relay-dashboard/测试套件.md) |
 | relay-dashboard：新 key 与 key 池 | 用户给了新 key / 新分组 / 新备注，要验证、入池、改 `keys.json` | [relay-dashboard/新key与key池.md](relay-dashboard/新key与key池.md) |

@@ -16,8 +16,9 @@ def prompt_for(host,prompt):
     return f'接力宿主：{model}。不得委托 Haiku/Sonnet 制定计划或实施代码。\n'+prompt+'\n接力前确认旧主模型已停止写入；通过 owner 状态校验控制权。不得自动切换其他宿主。'
 
 def root():
-    p=w.STATE/'control'
-    if w.STATE.is_symlink() or p.is_symlink(): raise ValueError('unsafe control directory')
+    legacy = w.checked_state_path(w.LEGACY_STATE/'control')
+    # Existing owners must keep their original lock and generation across versions.
+    p = legacy if (legacy/'owner.json').exists() or (legacy/'owner.lock').exists() else w.checked_state_path(w.STATE/'control')
     p.mkdir(parents=True,exist_ok=True,mode=0o700); return p
 
 def read(path):
@@ -154,7 +155,7 @@ def clean_env():
 
 def last_cold(task):
     if not task: return None
-    p=profiles.task_path(task)/'cold-start.json'
+    p=profiles.task_file(task,'cold-start.json')
     return read(p) if p.exists() else None
 
 def drive(a):
@@ -165,7 +166,7 @@ def drive(a):
     if not capabilities('claude')['resumeSyntaxAvailable']: raise ValueError('Claude CLI resume/model/json flags unavailable')
     profiles.task_path(a.task_id)
     if os.environ.get('QUOTA_DRIVER_REQUEST') or os.environ.get('CLAUDECODE'): raise ValueError('launch driver from ordinary terminal, not inside Claude')
-    rid='driver-'+uuid.uuid4().hex[:12]; d=root()/rid; d.mkdir(mode=0o700)
+    rid='driver-'+uuid.uuid4().hex[:12]; d=w.create_run(rid)
     if a.run_id:
         run,m=validate_ready(a.run_id)
         if m['taskId']!=a.task_id: raise ValueError('handoff task mismatch')
@@ -221,9 +222,9 @@ def drive(a):
     except (Exception,KeyboardInterrupt) as e:
         state.update(status='STOPPED_VERIFY_REQUIRED',detail=w.bounded(w.redact(str(e)),512))
         # retain owner on ambiguous external state, require manual reconciliation.
-        dump(d/'status.json',state); print('STATUS: '+state['status']+'\nDRIVER: '+rid+'\nDETAIL: '+state['detail']); return 125
+        dump(d/'status.json',state); print('STATUS: '+state['status']+'\nDRIVER: '+rid+'\nRUN_DIR: '+str(d)+'\nDETAIL: '+state['detail']); return 125
     release(a.task_id,session,o['generation']); dump(d/'status.json',state)
-    print('STATUS: '+state['status']+'\nDRIVER: '+rid+'\nSESSION: '+session+'\nCYCLES: '+str(state['cycles']))
+    print('STATUS: '+state['status']+'\nDRIVER: '+rid+'\nRUN_DIR: '+str(d)+'\nSESSION: '+session+'\nCYCLES: '+str(state['cycles']))
     return 0 if state['status']=='PRIMARY_EXITED' else 126
 
 def add_args(subs):

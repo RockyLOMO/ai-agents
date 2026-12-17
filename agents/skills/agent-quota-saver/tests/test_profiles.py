@@ -1,10 +1,11 @@
+from storage_fixture import isolated_env, run_dir
 import json, os, pathlib, subprocess, sys, tempfile, unittest
 SKILL=pathlib.Path(__file__).resolve().parents[1]; RUNNER=SKILL/'scripts/workflow.py'
 @unittest.skipIf(os.name=='nt','POSIX integration fixtures')
 class Profiles(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=pathlib.Path(self.tmp.name)
-        self.env=os.environ.copy(); self.bin=self.root/'bin'; self.bin.mkdir(); self.env['PATH']=str(self.bin)+os.pathsep+self.env['PATH']
+        self.env=isolated_env(self); self.bin=self.root/'bin'; self.bin.mkdir(); self.env['PATH']=str(self.bin)+os.pathsep+self.env['PATH']
     def call(self,*args,rc=0):
         p=subprocess.run([sys.executable,str(RUNNER),*args],cwd=self.root,env=self.env,text=True,capture_output=True,timeout=30)
         self.assertEqual(p.returncode,rc,(p.stdout,p.stderr)); return p.stdout
@@ -12,7 +13,7 @@ class Profiles(unittest.TestCase):
     def task(self,*args): return json.loads(self.call('task-profile','--task-id','task1',*args))
     def spec(self,**kw):
         p=self.root/'batch.json'; p.write_text(json.dumps(dict(taskId='task1',stages=[dict(id='repro',cmd='false')],**kw))); return str(p)
-    def run_dir(self,r): return self.root/'.agent-workflow/runs'/r
+    def run_dir(self,r): return run_dir(self,r)
     def state(self,r): return json.loads((self.run_dir(r)/'status.json').read_text())
     def mock(self,body):
         p=self.bin/'claude'; p.write_text('#!'+sys.executable+'\n'+body); p.chmod(0o700)
@@ -48,18 +49,18 @@ class Profiles(unittest.TestCase):
         ledger.write_text('tamper'); self.call('resume','one',rc=125)
     def test_profile_route(self):
         self.task('--profile','bugfix')
-        self.mock('import sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="haiku"\nprint(json.dumps(dict(brief="fact",artifact="body")))')
+        self.mock('import sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="haiku"\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result=json.dumps(dict(brief="fact",artifact="body")))))')
         self.call('delegate','--role','docs','--task-id','task1','--authorize','--query','fact','--run-id','doc')
         self.assertEqual(self.state('doc')['model'],'haiku')
-        self.mock('import sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nprint(json.dumps(dict(brief="fact",artifact="body")))')
+        self.mock('import sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result=json.dumps(dict(brief="fact",artifact="body")))))')
         self.call('delegate','--role','test-select','--profile','feature','--authorize','--query','tests','--run-id','sel')
         self.assertEqual(self.state('sel')['model'],'sonnet')
     def test_haiku_escalation_same_call(self):
-        self.mock('import sys,json\nm=sys.argv[sys.argv.index("--model")+1]\nprint(json.dumps(dict(brief="fact",artifact="body",needsMoreAnalysis=m=="haiku")))')
+        self.mock('import sys,json\nm=sys.argv[sys.argv.index("--model")+1]\nresult=json.dumps(dict(brief="fact",artifact="body",needsMoreAnalysis=m=="haiku"))\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result=result)))')
         self.call('delegate','--role','scout','--profile','bugfix','--authorize','--query','fact','--run-id','esc'); s=self.state('esc')
-        self.assertEqual((s['model'],s['claudeCalls'],s['escalatedFrom']),('sonnet',2,'haiku'))
+        self.assertEqual((s['model'],s['claudeCalls'],s['escalatedFrom']),('sonnet',2,'haiku')); self.assertEqual(s['cwd'],str(self.root.resolve())); self.assertEqual(len(s['sessionIds']),2); self.assertNotEqual(s['sessionIds'][0],s['sessionIds'][1]); self.assertEqual(s['sessionId'],s['sessionIds'][-1])
     def test_deep_debug_batch_routes_sonnet(self):
-        self.mock('import sys\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nprint("evidence")')
+        self.mock('import sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result="evidence")))')
         self.call('batch','--authorize','--spec',self.spec(profile='deep-debug'),'--run-id','deep',rc=1)
         self.assertEqual(self.state('deep')['analysisModel'],'sonnet')
     def test_compact_record_cooldown(self):

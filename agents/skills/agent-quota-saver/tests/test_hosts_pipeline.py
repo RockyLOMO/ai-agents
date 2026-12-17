@@ -1,3 +1,4 @@
+from storage_fixture import isolated_env, run_dir
 import json, os, pathlib, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SKILL=pathlib.Path(__file__).resolve().parents[1]; RUNNER=SKILL/'scripts/workflow.py'
@@ -5,14 +6,14 @@ SKILL=pathlib.Path(__file__).resolve().parents[1]; RUNNER=SKILL/'scripts/workflo
 class HostsPipeline(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=pathlib.Path(self.tmp.name)
-        self.env=os.environ.copy(); self.bin=self.root/'bin'; self.bin.mkdir(); self.env['PATH']=str(self.bin)+os.pathsep+self.env['PATH']
+        self.env=isolated_env(self); self.bin=self.root/'bin'; self.bin.mkdir(); self.env['PATH']=str(self.bin)+os.pathsep+self.env['PATH']
         self.env.pop('CLAUDECODE',None); self.env.pop('QUOTA_DRIVER_REQUEST',None)
     def call(self,*args,rc=0):
         p=subprocess.run([sys.executable,str(RUNNER),*map(str,args)],cwd=self.root,env=self.env,text=True,capture_output=True,timeout=35)
         self.assertEqual(p.returncode,rc,(p.stdout,p.stderr)); return p.stdout
     def spec(self,stages,**kw):
         p=self.root/'batch.json'; p.write_text(json.dumps(dict(taskId='task1',stages=stages,**kw))); return p
-    def state(self,r): return json.loads((self.root/'.agent-workflow/runs'/r/'status.json').read_text())
+    def state(self,r): return json.loads((run_dir(self,r)/'status.json').read_text())
     def mock(self,name,body):
         p=self.bin/name; p.write_text('#!'+sys.executable+'\n'+body); p.chmod(0o700)
     def git(self):
@@ -56,7 +57,7 @@ class HostsPipeline(unittest.TestCase):
         self.call('owner','release','--task-id','task1','--session','s1','--generation',g,'--confirm-idle'); self.call('owner','claim','--task-id','task1','--host','codex','--session','s2','--confirm-idle')
         self.call('owner','release','--task-id','task1','--session','s1','--generation',g,'--confirm-idle',rc=125)
     def test_portable_prompts_and_tamper(self):
-        p=self.spec([dict(id='a',cmd='true')]); self.git(); self.call('pipeline','--spec',p,'--run-id','r'); d=self.root/'.agent-workflow/runs/r'
+        p=self.spec([dict(id='a',cmd='true')]); self.git(); self.call('pipeline','--spec',p,'--run-id','r'); d=run_dir(self,'r')
         for host in ('agy','codex','claude','generic'):
             self.assertIn('agent-quota-saver',(d/f'resume-{host}.txt').read_text()); self.call('resume','r','--host',host)
         (d/'resume-codex.txt').write_text('tamper'); self.call('resume','r','--host','codex',rc=125)
@@ -71,7 +72,7 @@ class HostsPipeline(unittest.TestCase):
         p=self.spec([dict(id='a',cmd='true')],handoffInputs=['plan.md']); self.mock('codex','import sys\nif "--help" in sys.argv: print("--thread --message")\nelse: assert "--thread" in sys.argv'); self.git()
         o=json.loads(self.call('owner','claim','--task-id','task1','--host','codex','--session','s2','--confirm-idle'))
         self.call('pipeline','--spec',p,'--run-id','r','--owner-session','s2','--generation',o['generation'],'--detach','--queue-on-complete','--confirm-idle','--no-notify')
-        ev=self.root/'.agent-workflow/runs/r'/f'resume-event-{o["generation"]}.json'
+        ev=run_dir(self,'r')/f'resume-event-{o["generation"]}.json'
         end=time.monotonic()+20
         while time.monotonic()<end:
             if ev.exists() and json.loads(ev.read_text()).get('status')=='SUBMITTED_UNVERIFIED': break
@@ -88,12 +89,12 @@ class HostsPipeline(unittest.TestCase):
 if '--help' in sys.argv: print('--resume --session-id --model --output-format'); sys.exit(0)
 assert sys.argv[sys.argv.index('--model')+1]=='opus'
 flag='--resume' if '--resume' in sys.argv else '--session-id'; session=sys.argv[sys.argv.index(flag)+1]
-p=pathlib.Path('.agent-workflow/calls'); calls=json.loads(p.read_text()) if p.exists() else []; calls.append([flag,session]); p.write_text(json.dumps(calls))
+p=pathlib.Path(os.environ['TEMP'])/'calls'; calls=json.loads(p.read_text()) if p.exists() else []; calls.append([flag,session]); p.write_text(json.dumps(calls))
 if len(calls)<3:
  a=[sys.executable,{str(RUNNER)!r},'yield-pipeline','--spec',{str(plan)!r}]
  if len(calls)==2:a.append('--cold')
  subprocess.run(a,check=True,stdout=subprocess.DEVNULL)
 print(json.dumps(dict(session_id=session,is_error=False,result='ok')))
 '''); self.git(); self.call('claude-drive','--task-id','task1','--prompt-file',prompt,'--confirm-idle','--max-cycles',4)
-        calls=json.loads((self.root/'.agent-workflow/calls').read_text()); self.assertEqual([x[0] for x in calls],['--session-id','--resume','--session-id']); self.assertEqual(calls[0][1],calls[1][1]); self.assertNotEqual(calls[1][1],calls[2][1]); self.assertEqual(json.loads(self.call('owner','status'))['state'],'released')
+        calls=json.loads((pathlib.Path(self.env['TEMP'])/'calls').read_text()); self.assertEqual([x[0] for x in calls],['--session-id','--resume','--session-id']); self.assertEqual(calls[0][1],calls[1][1]); self.assertNotEqual(calls[1][1],calls[2][1]); self.assertEqual(json.loads(self.call('owner','status'))['state'],'released')
 if __name__=='__main__': unittest.main()

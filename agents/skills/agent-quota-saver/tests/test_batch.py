@@ -1,16 +1,17 @@
+from storage_fixture import isolated_env, run_dir
 import json, os, pathlib, subprocess, sys, tempfile, time, unittest
 SKILL=pathlib.Path(__file__).resolve().parents[1]; RUNNER=SKILL/'scripts/workflow.py'
 @unittest.skipIf(os.name=='nt','POSIX integration fixtures')
 class Batch(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=pathlib.Path(self.tmp.name); self.env=os.environ.copy()
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=pathlib.Path(self.tmp.name); self.env=isolated_env(self)
         self.bin=self.root/'bin'; self.bin.mkdir(); self.env['PATH']=str(self.bin)+os.pathsep+self.env['PATH']
     def call(self,*args,rc=0):
         p=subprocess.run([sys.executable,str(RUNNER),*args],cwd=self.root,env=self.env,text=True,capture_output=True,timeout=25)
         self.assertEqual(p.returncode,rc,(p.stdout,p.stderr)); return p.stdout
     def spec(self,stages,**kw):
         p=self.root/'batch.json'; p.write_text(json.dumps(dict(taskId='task1',stages=stages,**kw))); return str(p)
-    def d(self,rid): return self.root/'.agent-workflow/runs'/rid
+    def d(self,rid): return run_dir(self,rid)
     def st(self,rid): return json.loads((self.d(rid)/'status.json').read_text())
     def test_batch_independent_failures(self):
         spec=self.spec([dict(id='a',cmd='false'),dict(id='b',cmd='true'),dict(id='c',cmd='exit 8')]); out=self.call('batch','--spec',spec,'--run-id','one',rc=1)
@@ -23,7 +24,7 @@ class Batch(unittest.TestCase):
         self.call('batch','--spec',self.spec([dict(id='a',cmd='false')]),'--run-id','a',rc=1)
         self.call('batch','--spec',self.spec([dict(id='a',cmd='true')],previousRun='a'),'--run-id','b'); self.assertEqual(self.st('b')['delta'][0]['change'],'CHANGED_SPEC')
     def test_model_route_and_single_analysis(self):
-        cli=self.bin/'claude'; cli.write_text('#!'+sys.executable+'\nimport sys\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nassert sys.argv[sys.argv.index("--tools")+1]==""\nprint("analysis evidence")\n'); cli.chmod(0o700)
+        cli=self.bin/'claude'; cli.write_text('#!'+sys.executable+'\nimport sys,json\nassert sys.argv[sys.argv.index("--model")+1]=="sonnet"\nassert sys.argv[sys.argv.index("--tools")+1]==""\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result="analysis evidence")))\n'); cli.chmod(0o700)
         out=self.call('batch','--authorize','--spec',self.spec([dict(id='a',cmd='false',long=True),dict(id='b',cmd='false')]),'--run-id','a',rc=1); self.assertEqual(self.st('a')['analysisModel'],'sonnet'); self.assertIn('analysis evidence',(self.d('a')/'analysis.md').read_text()); self.assertIn('analysis evidence',out)
     def test_no_auth_and_resume_tamper(self):
         self.call('batch','--spec',self.spec([dict(id='a',cmd='true')]),'--run-id','a'); self.assertNotIn('analysisModel',self.st('a')); self.call('resume','a',rc=126); (self.d('a')/'resume.md').write_text('tampered'); self.call('resume','a',rc=125)

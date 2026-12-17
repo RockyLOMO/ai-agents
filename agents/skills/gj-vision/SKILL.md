@@ -123,19 +123,22 @@ description: Recognize images and videos into text via company relay (new-api) +
 - 上游错误会以 HTTP 200 + `base_resp.status_code≠0` 或直接 HTTP 400 + `unknown model` 返回（如 2013），脚本已识别并报错。
 - **隐私**：文件经公司中转上传到上游模型厂商，医疗截图等敏感内容先问用户。
 - 抽帧临时文件在 `%TEMP%\ai\<日期>\gj-vision\frames\`，不入项目目录。
+- **改了 `gj-vision.py` 之后跑回归**：在脚本所在目录执行 `python tests/test_http_error_read.py`（不联网，退出码 0 为通过）。2026-12-11 加，起因是读错误响应体时断线，异常越过重试和兜底。
 
-## 模型清单现状（2026-11-26 逐个发请求实测：列表 14 个，能调用 10 个）
+## 模型清单现状（2026-12-04 逐个发真实识图请求实测：/v1/models 14 个，能调用 10 个）
 
 | 状态 | 模型 |
 |---|---|
-| 能调用（10 个） | kimi-k3、kimi-k2.7、kimi-for-coding、Kimi-K2.6、glm-5.4、glm-5.3-flash、minimax-m3、MiniMax-M3.1-Flash、glm-5.3、glm-5.2 |
+| 能调用且能看图（9 个） | kimi-k3、kimi-k2.7、kimi-for-coding、Kimi-K2.6、glm-5.4、glm-5.3-flash、minimax-m3、MiniMax-M3.1-Flash、minimax-m4 |
+| 能调用但收不到图 | glm-5.3（自认"无法看到图片"） |
 | 无权限 | glm-5.3-flashx（429 `[1311] 当前订阅套餐暂未开放`） |
 | 已死（上游 2013 unknown model） | minimax-h3、minimax-m3-highspeed、MiniMax-M3.1 |
-| 已下架（不在列表） | minimax-m2.5、minimax-m2.5-highspeed、minimax-m2.7、minimax-m2.7-highspeed |
+| 已下架（不在 /v1/models） | glm-5.2（12-04 起；/api/pricing 15 个里还挂着）、minimax-m2.5 系 4 个 |
 
-- **能调用 ≠ 能看图**：glm-5.3、glm-5.2 调得通但收不到图和视频（2026-11-26 复测仍如此）；能看图的是 kimi 系 4 个、glm-5.4、glm-5.3-flash、minimax-m3、MiniMax-M3.1-Flash。识图准确率差很多，选模型看「质量排名」，不要按列表挑。
+- **能调用 ≠ 能看图**：glm-5.3 调得通但收不到图和视频；识图准确率差很多，选模型看「质量排名」，不要按列表挑。
+- **`minimax-m4` 是 12-04 新上**：单题探测识图读对、原生视频读对（文字逐帧变化+方块运动），**但未跑 bench，准确率未知**——勿按"新=好"直接当默认；要定档位先按本 skill 末尾方法跑一轮。
 - **判活要看响应体**：minimax 的死模型走 `/v1/chat/completions` 时返回 HTTP 200，错误藏在 `base_resp.status_code=2013`、`choices=null` 里；走 `/v1/messages` 时才是 HTTP 400。能调用的 10 个在 `/v1/messages` 上都通。
-- 列表会变（`/api/pricing` 11-23 是 16 个，11-26 是 14 个）。再被问"现在有哪些模型能用"就重新实测：`GET /v1/models`，再对每个模型发一条 `hi` 看响应体，不要背这份清单。
+- 列表会变（`/api/pricing` 11-23 是 16 个、11-26 是 14 个、12-04 是 15 个）。再被问"现在有哪些模型能用"就重新实测：`GET /v1/models`，再对每个模型发一张小图看响应体，不要背这份清单。
 - 2026-11-26 新上的 `MiniMax-M3.1-Flash` 已按同法跑过 bench，结论见「质量排名」。
 
 相关：单图交互问答可用 `~/.claude/scripts/vision_qa.py`（默认 kimi-k3）。**读图没有自动钩子兜底**：原 glm-5.3 时代的视觉兜底钩子（Read 图片后自动调模型生成描述并注入上下文）已于 2026-11-26 移除——glm-5.4 能原生看图，钩子在此后 93 次读图里 0 次真正用到、9 次误触发白等 10~30s。会话主模型看不见图时（glm-5.3、glm-5.2），Read 的图片对主模型不可见，必须显式调用本 skill。模型列表再更新时按同法重测：生成带精确 GT 的测试集 → 离线校准打分器 → 每题多轮 → 区分合成图与真实渲染截图。

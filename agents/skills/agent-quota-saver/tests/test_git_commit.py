@@ -1,22 +1,23 @@
+from storage_fixture import isolated_env, run_dir
 import json, os, pathlib, subprocess, sys, tempfile, unittest
 RUNNER=pathlib.Path(__file__).resolve().parents[1]/'scripts/workflow.py'
 @unittest.skipIf(os.name=='nt','POSIX mock CLI integration')
 class GitCommit(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.root=pathlib.Path(self.tmp.name)
-        self.env=dict(os.environ,PATH=str(self.root/'bin')+os.pathsep+os.environ['PATH']); (self.root/'bin').mkdir()
+        self.env=isolated_env(self,dict(os.environ,PATH=str(self.root/'bin')+os.pathsep+os.environ['PATH'])); (self.root/'bin').mkdir()
         self.git('init','-q'); self.git('config','user.email','test@example.com'); self.git('config','user.name','Test'); self.git('config','commit.gpgsign','false')
         (self.root/'a.txt').write_text('old\n'); self.git('add','a.txt'); self.git('commit','-qm','initial'); self.old=self.git('rev-parse','HEAD')
         (self.root/'a.txt').write_text('new\n'); self.git('add','a.txt')
     def git(self,*args): return subprocess.check_output(['git',*args],cwd=self.root,env=self.env,text=True).strip()
     def mock(self,model='haiku',extra='',msg='fix: update a'):
-        p=self.root/'bin/claude'; p.write_text('#!'+sys.executable+'\nimport sys,json,subprocess\nassert sys.argv[sys.argv.index("--model")+1]=='+repr(model)+'\nassert sys.argv[sys.argv.index("--tools")+1]==""\nassert "a.txt" in sys.stdin.read()\n'+extra+'\nprint(json.dumps({"message":'+repr(msg)+'}))\n');p.chmod(0o700)
+        p=self.root/'bin/claude'; p.write_text('#!'+sys.executable+'\nimport sys,json,subprocess\nassert sys.argv[sys.argv.index("--model")+1]=='+repr(model)+'\nassert sys.argv[sys.argv.index("--tools")+1]==""\nassert "a.txt" in sys.stdin.read()\n'+extra+'\nresult=json.dumps({"message":'+repr(msg)+'})\nprint(json.dumps(dict(type="result",subtype="success",is_error=False,result=result)))\n');p.chmod(0o700)
     def run_commit(self,*args,expected=0,auth=True):
         p=subprocess.run([sys.executable,str(RUNNER),'git-commit','--path','a.txt','--run-id','commit-test',*(['--authorize','--allow-commit'] if auth else []),*args],cwd=self.root,env=self.env,text=True,capture_output=True,timeout=20)
         self.assertEqual(p.returncode,expected,(p.stdout,p.stderr));return p.stdout+p.stderr
     def test_small_delegated_commit(self):
         self.mock();out=self.run_commit(); self.assertIn('MODEL: haiku',out);self.assertEqual(self.git('log','-1','--format=%s'),'fix: update a');self.assertNotEqual(self.git('rev-parse','HEAD'),self.old)
-        st=json.loads((self.root/'.agent-workflow/runs/commit-test/status.json').read_text());self.assertEqual(st['claudeCalls'],1)
+        st=json.loads((run_dir(self,'commit-test')/'status.json').read_text());self.assertEqual(st['claudeCalls'],1)
     def test_complex_sonnet(self):
         self.mock('sonnet');self.assertIn('MODEL: sonnet',self.run_commit('--difficulty','complex'))
     def test_no_auth(self):
@@ -37,7 +38,7 @@ class GitCommit(unittest.TestCase):
         out=self.run_commit('--allow-commit','--message','fix: local change',auth=False)
         self.assertIn('MODEL: none',out); self.assertIn('MESSAGE_SOURCE: primary',out)
         self.assertFalse(marker.exists()); self.assertEqual(self.git('log','-1','--format=%s'),'fix: local change')
-        st=json.loads((self.root/'.agent-workflow/runs/commit-test/status.json').read_text());self.assertEqual(st['claudeCalls'],0);self.assertEqual(st['messageSource'],'primary')
+        st=json.loads((run_dir(self,'commit-test')/'status.json').read_text());self.assertEqual(st['claudeCalls'],0);self.assertEqual(st['messageSource'],'primary')
     def test_local_message_commit_permission(self):
         self.run_commit('--message','fix: local change',auth=False,expected=125);self.assertEqual(self.git('rev-parse','HEAD'),self.old)
     def test_local_message_unapproved_staged(self):

@@ -1,4 +1,4 @@
-﻿{
+{
   "tools": [
     {
       "name": "kibana-test-sid",
@@ -1105,8 +1105,8 @@
     {
       "name": "rx-mimic-access",
       "type": "env-key",
-      "path": "D:\\home\\.envKeys\\rx-mimic-access.json",
-      "purpose": "AnZhi rx-mimic caller/admin/STCP credentials; values remain outside source and documentation",
+      "path": "D:\\home\\.envKeys\\rx-mimic.json",
+      "purpose": "AnZhi rx-mimic caller/admin/STCP credentials and JD union login; values remain outside source and documentation",
       "installedAt": "2026-10-20",
       "installedBy": "Codex",
       "notes": "Remote root D:\\rx-mimic; remote AnZhi user env name RX_MIMIC_ADMIN_KEY. No local PATH changes."
@@ -1142,19 +1142,6 @@
       "path": "D:\\home\\.envKeys\\mm-ai-hm-prod-apikeys-20261026.json",
       "purpose": "mm-ai-hm prod ai_model_key 刷密前最终明文快照(11行,与0915版逐字节一致,回滚唯一依赖,prod账号无CREATE权限无法建库内备份表)",
       "installedAt": "2026-10-26"
-    },
-    {
-      "type": "shell",
-      "name": "apache-maven-3.6.3",
-      "installPath": "D:/home/.shell/apache-maven-3.6.3",
-      "binPath": "D:/home/.shell/apache-maven-3.6.3/bin",
-      "verifyCommand": "mvn -v (JAVA_HOME=jdk8)",
-      "version": "3.6.3",
-      "purpose": "编译存量pom含重复依赖声明的老项目(如online-hospital,3.10严格校验拒读)",
-      "installedAt": "2026-10-27",
-      "source": "apache官方二进制zip",
-      "installedBy": "claude",
-      "notes": "未加PATH,按需绝对路径调用;配temurin8-jdk用"
     },
     {
       "name": "temurin17-jdk",
@@ -1250,29 +1237,11 @@
     {
       "name": "ssh-login-key-anzhi-pc",
       "type": "env-key",
-      "purpose": "AnZhi-PC 本机专属 SSH 密钥对（ed25519 纯证书登录）",
+      "purpose": "AnZhi-PC 本机专属 SSH 密钥对（ed25519 纯证书登录）；这台机器从 2026-12-09 起同时是小王游戏的测试服2，验证分发也用这把钥匙连它",
       "path": "D:\\home\\.envKeys\\ssh\\AnZhi-PC\\id_ed25519",
       "installedBy": "agent",
       "installedAt": "2026-11-04",
-      "notes": "存放于专属目录 D:\\home\\.envKeys\\ssh\\AnZhi-PC（严格匹配主机名大小写），公钥已注入 administrators_authorized_keys 与 authorized_keys"
-    },
-    {
-      "name": "oda-file-converter",
-      "type": "shell",
-      "purpose": "ODA File Converter：DWG↔DXF 批量转换（命令行 ODAFileConverter.exe <in> <out> ACAD2018 DXF 1 1），配合 ezdxf 提取 CAD 尺寸标注与渲染图纸",
-      "installPath": "D:\\home\\.shell\\ODAFileConverter",
-      "binPath": "D:\\home\\.shell\\ODAFileConverter\\ODAFileConverter.exe",
-      "version": "QT6 vc16 25.x（MSI 管理员解包）",
-      "source": "official opendesign.com guestfiles (ODAFileConverter_QT6_vc16_amd64dll.msi)",
-      "installedBy": "agent",
-      "installedAt": "2026-11-05",
-      "verifyCommand": "D:\\home\\.shell\\ODAFileConverter\\ODAFileConverter.exe",
-      "userEnv": {
-        "modified": false,
-        "scope": "user",
-        "vars": []
-      },
-      "notes": "msiexec /a 免管理员解包，便携运行；未加 PATH，按需绝对路径调用。与 libredwg(D:\\home\\.app\\libredwg) 并存，ODA 对新版本 DWG 兼容性更好。"
+      "notes": "存放于专属目录 D:\\home\\.envKeys\\ssh\\AnZhi-PC（严格匹配主机名大小写），公钥已注入 administrators_authorized_keys 与 authorized_keys。2026-12-09 登记：同目录的 AnZhi-PC-ssh.json 是它的连接信息（用户名、FRP 入口 cloud.f-li.cn:6014、privateKey 指向这把钥匙），小王仓库的 tools/xw-remote/machine.json 只记这个文件相对工具根目录的位置，不写进口令和密钥内容"
     },
     {
       "name": "wifi-watchdog",
@@ -1282,30 +1251,6 @@
       "installedBy": "agent",
       "installedAt": "2026-11-05",
       "notes": "通过 install-wifi-watchdog-task.ps1 注册计划任务 WifiWatchdog；开机登录及每分钟后台通过 run-hidden.vbs 执行 wifi-watchdog.ps1 进行无弹窗链路巡检与自动重连。"
-    },
-    {
-      "name": "win-temp-cleaner",
-      "type": "shell",
-      "purpose": "Portable Windows TEMP cleanup and daily task",
-      "installPath": "D:\\home\\.app\\win-temp-cleaner",
-      "binPath": "D:\\home\\.app\\win-temp-cleaner\\win-temp-cleaner.cmd",
-      "verifyCommand": "win-temp-cleaner version",
-      "version": "1.2.0",
-      "source": "local",
-      "installedBy": "agent",
-      "installedAt": "2026-11-07",
-      "userEnv": {
-        "modified": true,
-        "scope": "user",
-        "vars": [
-          {
-            "name": "Path",
-            "value": "D:\\home\\.app\\win-temp-cleaner",
-            "action": "append-if-missing"
-          }
-        ]
-      },
-      "notes": "Copy to another Windows PC; run install after moving. Task requires user logon. -Days is ordinary TEMP retention; -AiDays is TEMP\\ai retention."
     },
     {
       "name": "zstd",
@@ -1361,6 +1306,148 @@
       "version": "Python 3.13.16; edge-tts 7.3.1",
       "verifyCommand": "D:\\home\\.app\\edge-tts-venv\\Scripts\\edge-tts.exe --version",
       "notes": "Not added to PATH; gj-video locates it via tools root (env ~~ / fallback D:\\home) or GJ_VIDEO_TTS_PYTHON"
+    },
+    {
+      "name": "win-temp-cleaner",
+      "type": "shell",
+      "purpose": "Portable Windows TEMP cleanup and daily task",
+      "installPath": "D:\\home\\.app\\win-temp-cleaner",
+      "binPath": "D:\\home\\.app\\win-temp-cleaner\\win-temp-cleaner.cmd",
+      "verifyCommand": "win-temp-cleaner version",
+      "version": "1.4.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-12-06",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\win-temp-cleaner",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Copy to another Windows PC; run install after moving. Task requires user logon. -Days is ordinary TEMP retention; -AiDays is TEMP\\ai retention; -AiIdleDays/-AiIdleMiB cap long-lived ai task folders. Also cleans %LOCALAPPDATA%\\Temp and %SystemRoot%\\Temp."
+    },
+    {
+      "name": "relay-retry-proxy",
+      "type": "app",
+      "installPath": "D:\\relay-dashboard",
+      "purpose": "中转入口守卫（403 并发重试 + 跨模型兜底链 + key 池按权重分担/自动切换）：frp 入口 cloud.f-li.cn:6015 → frpc(https2http) → 本代理 127.0.0.1:6016 → new-api.gaojihealth.cn；所有走入口的客户端自动生效，无需本地设置",
+      "installedBy": "agent",
+      "installedAt": "2026-12-08",
+      "notes": "只在 AnZhi-PC 上运行（运行目录在 AnZhi 的 D:\\relay-dashboard，与 D:\\rx-mimic 同级，不在 Syncthing 里）。计划任务 relay-retry-proxy：SYSTEM、开机 25 秒后启动、失败自动重拉；管理用 Install-RelayProxyTask.ps1 -Action Query|Restart|Stop。依赖同机的 frp 任务 anzhi-frp：D:\\home\\.envKeys\\frp\\AnZhi-PC\\proxies\\anzhi-base.toml 里 new_api_https 的插件必须是 https2http、localAddr=127.0.0.1:6016（改前备份 anzhi-base.toml.bak-20261208）。代理任务一停，入口整体不可用。日志 C:\\Users\\AnZhi\\AppData\\Local\\Temp\\relay-proxy\\relay-proxy.log。回滚见目录内 README.md。tools\\ 下有 key 统计脚本：key-stats.mjs（只读代理日志，不发请求）、key-probe.mjs（同步探测，每轮每个 key 一个最小请求）。2026-12-10 12:47 起 build 2026-12-10a：新增查询页面 https://cloud.f-li.cn:6015/__relay_proxy_recent（各分组权重 + 最近 20 条调用；经入口要 Basic Auth，口令文件见 relay-retry-proxy-recent-page；配置项 recent_page_count / recent_page_user / recent_page_pass_sha256 可热加载）。2026-12-10 16:51 起 build 2026-12-10b：页面上组 / key / 模型改用写死的固定配色，并加\"近 24 小时用量\"图表（每个组每个整点的成功调用次数，每次按 $0.01 估；只放内存，24 个整点桶，重启清零）。tools\\ 下另有配色脚本：palette-check.mjs（改了页面颜色就跑一遍复核，不通过退出码 1）、palette-search.mjs（当初搜出这 12 个颜色的脚本）。2026-12-10 17:51 起 build 2026-12-10c：查询页面分三个 tab（网址里 ?tab=usage 默认 / recent / groups，整页刷新后不变），\"近 24 小时用量\"是走势图（每 10 分钟一个点、每个组一条线；内存里 144 个 10 分钟桶，重启清零）。2026-12-10 20:16 起 build 2026-12-10d：查询页面局部刷新（内联脚本每 5 秒取一次 ?ajax=1，只替换变了的那一段，不再整页重载）。2026-12-10 21:28 起 build 2026-12-10e：发给中转的 JSON 请求体先 gzip 再发（upstream_gzip_level / upstream_gzip_min_bytes，热加载；中转不认时同一请求自动改不压缩并暂停 10 分钟），兜底改 model 只换开头那个值，\"最近\"里多\"大小 / 首字节\"两列；实测和改动见 README 的\"性能：代理有没有拖慢请求\"。2026-12-10 23:47 起 build 2026-12-10f：发给中转的大请求体边收边压边发（upstream_stream，热加载，默认开；中转不收分块上传时同一个请求自动改回\"收完再发\"并暂停 10 分钟；健康检查的 stream 字段）。2026-12-11 10:53 起 build 2026-12-11a：模型回 503 也兜底（报文语言不限；从报文里记下 key 在中转那边的分组；短时间内 2 个不同分组都回 503 就按整个模型不可用处理，只留给回探；健康检查 fallbackOpen[].down503、keyPool.keys[].relayGroup）。2026-12-11 11:19 起 build 2026-12-11b：用量 tab 加一张按模型的走势图（JSON 的 usage.models、每格的 m / fb）。2026-12-11 18:52 ~ 19:36 起 build 2026-12-11e（中间经过 11c、11d）：查询页面的\"近 24 小时用量\"两张走势图左右并排、图例各在自己的图下面，图的高度跟着窗口高度走（常见窗口尺寸下整页不用滚动）；keys.json 多一项 group_notes（组的备注，只用于显示）；代理认得英文的 403「This token has no access to model …」（只熔断这个 key × 这个模型 30 分钟、同一请求换 key）和英文的「User has been banned」。测试 / 验证 / 部署脚本和历史版本（10e ~ 11e）在 D:\\projs\\ai-agents\\.ai-agents\\relay-dashboard\\（索引 D:\\home\\.ai-agents\\README.md），换 build 的步骤和踩过的坑见其中 部署与回滚.md；以后从那里跑测试、不再用 %TEMP% 里 RAM disk 上的那套。2026-12-11 22:04 起 build 2026-12-11f：查询页面发现代理换过版本（ajax 里的 build 和载入时记的 window.__rb 不一样）会自己整页重载一次（历史版本 10e ~ 11f）。同晚新增兜底链 kimi-k3 → glm-5.4（m4 的链 minimax-m4 → glm-5.4 → kimi-k3 不变；只改配置热加载）；2026-12-12 18:05 起 build 2026-12-12a：用量 tab 两张图的下面加一块「额度限制」（近 24 小时哪个组 / key / 模型被额度类 429 或 key 自身的额度 / 频率限额拒过，key × 模型一项，带错误码、次数、最近一次和每个小时的小条；只放内存、重启清零；JSON 的 usage.quota、健康检查的 quota）。2026-12-14 13:48 起 build 2026-12-14a：用量 tab「按模型」图例新增「缓存读 / 没走缓存」两列（从 /v1/messages 上游响应的 usage 被动读，缓存读 = cache_read_input_tokens、没走缓存 = input_tokens + cache_creation_input_tokens，kimi 流式整段命中时未缓存记 0；只放内存，JSON 的 usage.tokens 和 usage.models[].tokens）；池子加载后自动探测每个 key 的中转分组和模型清单（6 小时缓存、5 分钟补探），显示在「分组与权重」每个 key 后以及「最近 N 条」key 徽章的悬停提示（JSON 的 groups[].keys[].relayGroup / models / infoAt）。2026-12-14 14:31 起 build 2026-12-14b：「最近 N 条」tab 新增「中转分组」「缓存读」「没走缓存」三列（JSON 的 recent[] 新增 relayGroup 和 tokens）。2026-12-14 15:17 起 build 2026-12-14c：两张表统一将「没走缓存」改名「非缓存读」并放到「缓存读」前面；新增输出生成速率（tok/s）——图表 tab「按模型」图例加 24 小时流式加权平均速率列（走势图每 10 分钟格悬停读数同步带该格速率，JSON 为 usage.tps / tpsOut / tpsMs、usage.models[].tps、usage.buckets[].tps），「最近 N 条」加单条速率列（13 列，JSON 为 recent[].tps / gen）。2026-12-14 18:29 起 build 2026-12-14d：「额度限制」每项带上 key 的中转分组，并记录脱敏后的报错原文（JSON 为 usage.quota.rows[].relayGroup / msgs）；鼠标悬停预览、点击固定弹出 #qpop 对话框可复制（5 秒刷新不打断）。2026-12-14 20:05 起 build 2026-12-14e：查清 182.4–182.9s 的 500 为上游中转侧 180s 超时（代理侧本为 600s、曾过 299s 成功）；「最近 N 条」被动抓透传 500/4xx 等所有非 2xx 前 4KB 报错原文，点击该行弹出 #qpop 对话框（JSON 为 recent[].err，日志同步记 err）；「额度限制」改为每项只留最新 1 条报错原文。2026-12-14 23:21 起 build 2026-12-14f：429「[1302] 账户速率限制」（及英文 rate limit）归进 key 自身问题——同一请求换 key 试同一个模型（此前原样交回），key 熔断 5 分钟并记进「额度限制」；不带 key 池的请求仍透传。历史版本 10e ~ 14f 在 D:\\projs\\ai-agents\\.ai-agents\\relay-dashboard\\builds。2026-12-15a 停用 d 组，New API 9 个活动 key。DeepSeek V4.1 Flash 单走 OpenCode Go；监控增加上游、模型/key 并发和官方额度。 2026-12-16a 两站统一按组、key 负载。Claude Code 工作日高峰新会话和空闲满 10 分钟的 Flash 会话用 GLM，全池限额回 Flash。 2026-12-16b 查询页面改版：四个 tab 改名 用量 / 调用 / 会话 / 分组负载；顶部一行只保留「近 24h 数据 仅内存」，页头按上游卡片显示调用次数、并发、key 数、限额错误和剩余额度（OpenCode 官方剩余额度，New API 显示无官方数据），右侧小卡片为会话分流和实时并发；统计全部只在内存（144 个 10 分钟格、最近 20 条调用、最近 20 个会话），不写硬盘、重启清零；手机排版 ≤ 720 px 单列紧凑、表格和图例容器内横向滚动；会话页压缩列写明 疑似压缩次数 / 平均压缩间隔 / 压缩间隔数。2026-12-16 15:57 起 build 2026-12-16d：新会话判定改成「没有任何 assistant 回合」（之前高峰期新会话一直留在 Flash）；统计落盘（线上已开：persist_file 在 Temp 目录下、persist_interval_s 1800 秒、重启后读回）；调用和会话共用 recent_page_count（线上 30）；页面：实时并发挪进用量图例的「并发」栏，调用 tab 加「会话摘要」并把「中转分组」「组」并成「组 - 中转分组」，会话 tab 行样式与调用 tab 统一，token 两列并成「计费 tokens」。2026-12-16 17:42 起 build 2026-12-16e：key 池组内多了 sticky 策略（key_pick = sticky、key_hold_seconds = 300，线上已配：一个组盯住一个 key 用满 5 分钟才换下一个，被限流马上换）；调用 tab 列序改成 时间 / 会话摘要 / 上游 / 模型 / …，计费 tokens 格子列出 非缓存读 / 缓存读 / 输出；会话 tab 第一列叫「时间」、token 数带 K / M。2026-12-16 19:59 上线的 build 2026-12-16f：「会话」tab 可以给单个会话强制模型（走该模型原本的路由：DeepSeek → OpenCode，glm-5.4 → New API + 兜底 kimi-k3；模型名按上游原文写；强制优先于时段分流；跟着落盘；配置 claude_session_force 可关）。没有单独发布的 build 2026-12-16g：见过的模型名写法跟着落盘（状态文件 models），修 16f 重启后强制成 glm-5.4[1m] 的会话被换成 glm-5.4。2026-12-16 23:44 已上线的 build 2026-12-16h（含 16g；快照 SHA256 前 16 位 3098FC571539B415）：查询页面改名「relay-dashboard 中转看板」（网址、响应头、文件名不变）；默认刷新间隔 10 秒（recent_refresh_s，可设 3 ~ 300）；tab 栏右边加「设置」对话框（刷新间隔、夜间规则、会话分流的开关和空闲分钟、组内选 key 的策略 key_pick / key_hold_seconds、New API 各分组的组间权重 group_weights——只写回 keys.json 的这一项、不重新加载池子、路由配置 JSON：兜底链、熔断、回探、重试、换 key 的次数和耗时、model_upstreams，白名单 + 整份校验，model_upstreams 改了要重启）；保存 = 合并进配置文件现有的内容后立刻热加载，接口 GET / POST /__relay_proxy_recent?settings=1；夜间规则默认开（night_opencode_enabled / night_opencode_from / night_opencode_to，默认 23:00 / 08:59，北京时间）：时段内不调用 New API，发 New API 的请求改发 OpenCode 的 deepseek-v4.1-flash，优先于会话分流和强制模型，凭证不在许可名单里的和不是 Anthropic 格式的请求回 503——发布当天 23:00 起就生效；会话备注（会话摘要后面的 ✎，POST ?note=1，跟着落盘）；额度标签「旧数据」拆成「更新中…」和「更新失败，显示上次数据」。本机验证：十一个套件（新增 test_settings.mjs 124 项，run_all.ps1 一次跑完）、部署模板 26 项、verify_page.mjs 46 项和 test_live.mjs 8 项对本地镜像（scripts\\mirror_local.mjs）全过。历史版本 10e ~ 16g 在 builds。"
+    },
+    {
+      "name": "relay-retry-proxy-keys",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\relay-retry\\keys.json",
+      "purpose": "relay-retry-proxy 的 key 池：参与按权重分担的中转 key 及权重，以及客户端凭证白名单（allow）。经 Syncthing 同步到 AnZhi-PC，入口代理 2 秒内热加载",
+      "installedBy": "agent",
+      "installedAt": "2026-12-08",
+      "notes": "只记路径，不记 key。2026-12-08 入池 6 个中转 key，2026-12-09 起分组（组内随机）：上午 a（1 个 key）: b（5 个）= 70:30，17:14 起三组 2:4:4，17:37 定为 a（5 个 key）: b（1 个）: c（1 个），22:54 b 组加到 2 个，12-10 10:04 新增 d 组 1 个 key、权重 4（最初的权重 5/4/4/8/3/3 已废止；另有 3 个未入池：1 个无效，2 个只有 MiniMax 系模型、不能用 glm-5.4）。2026-12-11 18:48 加 group_notes（组的备注：a rocky、b hxj、c mse、d zy；只用于显示，不参与选 key）。2026-12-14 中午新增 e 组（#10 …o0DB，权重 4，备注 czc，中转分组 huyi）：12-11 和 12-14 上午因令牌限定了模型范围全是 403 没入池，中转站放开后复测 12 个模型（glm-5.4 / kimi-k3 / glm-5.3-flash 全 200，minimax-m4 全池 503 下线），征得用户同意后按现状入池（现共 10 个 key，a:b:c:d:e = 2:4:4:4:4，a 占 11.1%、b/c/d/e 各 22.2%，未入池的剩 3 个）。只有出示池内或 allow 里的凭证的请求才由池子接管。改权重 / 加减 key 直接改这个文件即可（加 key 可用 scripts\\add_pool_key.mjs），格式见 D:\\relay-dashboard\\README.md。新 key 的验证和入池做法见 D:\\projs\\ai-agents\\.ai-agents\\relay-dashboard\\新key与key池.md"
+    },
+    {
+      "name": "gj-ssh-xw",
+      "type": "env-key",
+      "purpose": "测试服1 xiaomingwang@172.23.36.48 的 SSH 登录凭据（gj.json 里的 ssh.xw：host / user / password）；小王游戏的测试在这台机器的 D:\\.runtime\\star\\xw 上跑，软件装在 D:\\Program Files",
+      "path": "D:\\home\\.envKeys\\gj.json",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-12-08",
+      "notes": "只在原文件里新增了 ssh.xw 一项（原来的 apollo / kibana / api / grafana / ipaas 没动）。脚本里读文件取用，不写进命令行，不打印。"
+    },
+    {
+      "name": "xw-test-machine-vc-redist",
+      "host": "172.23.36.48",
+      "type": "app",
+      "installPath": "D:\\Program Files\\VCRedist",
+      "purpose": "小王测试机上的 Visual C++ 2015-2022 x64 运行库：Piper 的 onnxruntime 要用它；目录里留着重分发包 vc_redist.x64.exe 和 install.log",
+      "source": "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+      "installedBy": "agent",
+      "installedAt": "2026-12-09",
+      "verifyCommand": "(Get-Item $env:SystemRoot\\System32\\msvcp140.dll).VersionInfo.FileVersion",
+      "version": "14.44.35211",
+      "notes": "管理员权限静默安装（/install /quiet /norestart），退出码 0；安装包 SHA256 cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b，微软签名有效。这是系统级安装，用户 2026-12-09 授权（测试机缺什么就装什么）"
+    },
+    {
+      "name": "xw-test-machine-uv-python",
+      "host": "172.23.36.48",
+      "type": "python-venv",
+      "installPath": "D:\\Program Files\\uv\\python",
+      "binPath": "D:\\Program Files\\uv\\python\\cpython-3.13-windows-x86_64-none",
+      "purpose": "小王测试机上由 uv 管理的 Python：Piper 语音合成（piper-tts，经 uvx）在测试机上用 CPU 生成声音",
+      "installedBy": "agent",
+      "installedAt": "2026-12-09",
+      "verifyCommand": "uv python find --no-project",
+      "version": "3.13.18",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "UV_PYTHON_INSTALL_DIR",
+            "value": "D:\\Program Files\\uv\\python",
+            "action": "set"
+          },
+          {
+            "name": "UV_PYTHON_INSTALL_MIRROR",
+            "value": "https://registry.npmmirror.com/-/binary/python-build-standalone",
+            "action": "set"
+          },
+          {
+            "name": "UV_DEFAULT_INDEX",
+            "value": "https://mirrors.aliyun.com/pypi/simple",
+            "action": "set"
+          }
+        ]
+      },
+      "notes": "只改了测试机上用户 xiaomingwang 的这三个用户级环境变量，没改系统级，也没加 PATH。Piper 模型 en_GB-cori-high.onnx(.json) 拷到了 D:\\.runtime\\xw\\game\\.cache\\piper\\（测试机连不上 huggingface.co；这个目录不进 Git）。实测 CPU 合成 2 段共 4.8 秒（含加载模型）；核显 DirectML 不可用，用户决定不用显卡"
+    },
+    {
+      "name": "xw-test-server-2-nodejs24-upgrade",
+      "host": "AnZhi-PC（测试服2，经 FRP cloud.f-li.cn:6014）",
+      "type": "shell",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\nodejs24\\24.22.2",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\nodejs24\\current",
+      "purpose": "测试服2 机器自带的 Node（scoop 的 nodejs24），2026-12-10 从 24.22.0 升到 24.22.2，和测试服1、本机一致；relay 代理等服务和新起的验证都用它",
+      "source": "scoop versions bucket 的 nodejs24（官方包 node-v24.22.2-win-x64.7z，scoop 校验了哈希）",
+      "installedBy": "agent",
+      "installedAt": "2026-12-10",
+      "verifyCommand": "node --version",
+      "version": "24.22.2",
+      "notes": "用户 2026-12-10 要求升级（“anzhi server 的 node 升级下，正好都保持一致”）。做法是 scoop install nodejs24@24.22.2：PATH 没有变化、没有重复项，系统级环境变量没动。scoop 目录里原有一份 2026-11-02 没装完的 24.22.2（16 个文件、没有 npm），挡住了安装，已挪到 D:\\.runtime\\star\\bootstrap\\scoop-nodejs24-24.22.2-partial-20261102 留作备查。旧的 24.22.0 目录 scoop 还留着（升级前起着的 relay-retry-proxy 还在用它，没有替它重启，也没做 scoop cleanup）。scoop 在这次命令里顺带自己更新了自己和 bucket"
+    },
+    {
+      "name": "fastsh",
+      "type": "app",
+      "installPath": "D:\\home\\.app\\ai\\fastsh",
+      "purpose": "Claude Code CLI 与 Antigravity Desktop 共用的用户级 stdio MCP 命令加速。未加入 PATH，未注册 Codex。",
+      "version": "1.4.2",
+      "installedAt": "2026-12-10",
+      "verifyCommand": "& \"D:\\home\\.app\\ai\\fastsh\\fastsh.exe\" --version",
+      "notes": "EXE 为官方 v1.4.2，SHA256 与 SHA256SUMS.txt 中 fastsh-windows-x86_64.exe 一致。Claude 用户级 MCP 名 fastsh；Antigravity 写在 ~/.gemini/config/mcp_config.json。环境变量 FASTSH_MAX_OUTPUT_BYTES=0、FASTSH_DISABLE_HOOK=1。未运行 fastsh install，未改系统 PATH。"
+    },
+    {
+      "name": "relay-retry-proxy-recent-page",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\relay-retry\\recent-page-password.txt",
+      "purpose": "relay-retry-proxy 查询页面（https://cloud.f-li.cn:6015/__relay_proxy_recent）经入口访问时用的用户名和口令；只记路径，不记口令",
+      "installedBy": "agent",
+      "installedAt": "2026-12-10",
+      "notes": "配置里只存 sha256(\"用户名:口令\")（D:\\relay-dashboard\\relay-proxy.config.json 的 recent_page_user / recent_page_pass_sha256）。清空这两项，页面就只在 AnZhi-PC 本机可用。换口令的方法见该目录 README.md。口令 2026-12-10 15:50 由用户更换（只改配置、热加载，代理没重启）"
+    },
+    {
+      "name": "xiaofan-hub-accounts",
+      "type": "env-key",
+      "purpose": "xiaofan-home-hub 的各项目接入账号（services.json：服务 → defaults/projects → 键值）；xiaowang 服务端用它登录中枢做居民聊天",
+      "path": "D:\\home\\.envKeys\\services.json",
+      "source": "agent-generated",
+      "installedBy": "agent",
+      "installedAt": "2026-12-10",
+      "notes": "账号由中枢管理员接口创建；口令只存在这个文件里，不写进仓库、日志或本登记。"
     }
   ]
 }

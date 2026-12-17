@@ -110,25 +110,26 @@ def bounded_http(s,timeout,pipeline_dir):
         if p is not None and (not w.WINDOWS or p.poll() is None): w.terminate(p)
 
 def execute(s,rid,pipeline_dir):
-    run=w.run_path(rid); run.mkdir(parents=True,mode=0o700,exist_ok=False)
-    start=time.monotonic(); end=start+s['timeout']; consecutive=0; attempts=0; status='TIMEOUT'; detail='deadline expired'
-    def save(status,phase):
-        w.atomic(run/'status.json',json.dumps(dict(runId=rid,status=status,phase=phase,attempts=attempts,durationSeconds=round(time.monotonic()-start,3),detail=detail))+'\n')
-    save('RUNNING','probe')
-    try:
-        with (run/'output.log').open('w',encoding='utf-8') as f:
-            while time.monotonic()<end:
-                remaining=end-time.monotonic(); attempts+=1
-                ok,detail=(bounded_http if s['type']=='readiness' else job_probe)(s,min(s['probeTimeout'],max(.01,remaining)),pipeline_dir)
-                f.write(f'{attempts}: {detail}\n'); f.flush()
-                consecutive=consecutive+1 if ok else 0
-                if detail=='job terminal failure': status='FAIL'; break
-                if consecutive>=s['consecutive'] and time.monotonic()<=end: status='PASS'; break
-                time.sleep(max(0,min(s['interval'],end-time.monotonic())))
-    except KeyboardInterrupt: status='CANCELLED'; detail='interrupted'
-    except Exception: status='ERROR'; detail='probe execution error'
-    w.atomic(run/'report.txt',f'STATUS: {status}\nDETAIL: {detail}\nATTEMPTS: {attempts}\n')
-    save(status,'done')
+    run=w.create_run(rid)
+    with w.run_activity(run):
+        start=time.monotonic(); end=start+s['timeout']; consecutive=0; attempts=0; status='TIMEOUT'; detail='deadline expired'
+        def save(status,phase):
+            w.atomic(run/'status.json',json.dumps(dict(runId=rid,status=status,phase=phase,attempts=attempts,durationSeconds=round(time.monotonic()-start,3),detail=detail))+'\n')
+        save('RUNNING','probe')
+        try:
+            with (run/'output.log').open('w',encoding='utf-8') as f:
+                while time.monotonic()<end:
+                    remaining=end-time.monotonic(); attempts+=1
+                    ok,detail=(bounded_http if s['type']=='readiness' else job_probe)(s,min(s['probeTimeout'],max(.01,remaining)),pipeline_dir)
+                    f.write(f'{attempts}: {detail}\n'); f.flush()
+                    consecutive=consecutive+1 if ok else 0
+                    if detail=='job terminal failure': status='FAIL'; break
+                    if consecutive>=s['consecutive'] and time.monotonic()<=end: status='PASS'; break
+                    time.sleep(max(0,min(s['interval'],end-time.monotonic())))
+        except KeyboardInterrupt: status='CANCELLED'; detail='interrupted'
+        except Exception: status='ERROR'; detail='probe execution error'
+        w.atomic(run/'report.txt',f'STATUS: {status}\nDETAIL: {detail}\nATTEMPTS: {attempts}\n')
+        save(status,'done')
 
 if __name__=="__main__":
     if len(sys.argv)==4 and sys.argv[1]=="http-probe": print(json.dumps(http_probe(json.loads(sys.argv[2]),float(sys.argv[3]))))

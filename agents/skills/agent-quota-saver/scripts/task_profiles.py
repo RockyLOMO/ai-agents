@@ -8,13 +8,17 @@ ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z')
 
 def task_path(task_id):
     if not isinstance(task_id,str) or not ID.fullmatch(task_id): raise ValueError('invalid task ID')
-    p=w.STATE/'tasks'/task_id
-    if any(x.is_symlink() for x in (w.STATE,p.parent,p)): raise ValueError('symlink task state')
-    return p
+    return w.checked_state_path(w.STATE/'tasks'/task_id)
+
+def task_file(task_id, name):
+    path = w.checked_state_path(task_path(task_id) / name)
+    if path.exists():
+        return path
+    return w.checked_state_path(w.LEGACY_STATE / 'tasks' / task_id / name)
 
 def state(task_id):
     if not task_id: return {}
-    p=task_path(task_id)/'profile.json'
+    p=task_file(task_id,'profile.json')
     if p.is_symlink(): raise ValueError('symlink profile state')
     if not p.exists(): return {}
     s=json.loads(p.read_text(encoding='utf-8'))
@@ -63,7 +67,7 @@ def from_args(a,persist=False,default=None):
 
 def compact_history(task_id):
     if not task_id: return None
-    p=task_path(task_id)/'compact.json'
+    p=task_file(task_id,'compact.json')
     if p.is_symlink(): raise ValueError('symlink compact state')
     return json.loads(p.read_text(encoding='utf-8')) if p.exists() else None
 
