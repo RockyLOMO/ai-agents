@@ -1,0 +1,2 @@
+# Codex Desktop
+默认 semi-auto。普通任务优先宿主原生完成事件；整条 pipeline 只通知一次。`host-capabilities --host codex` 检查本机 CLI queue 帮助语法，不证明 Desktop 连接或消息执行。只有真实 Thread ID、受管理 owner、已验证投递路径且用户授权，才 `resume-host RUN --host codex --session THREAD --generation N --confirm-idle`；可选 `pipeline --detach --queue-on-complete --confirm-idle` 一次自动尝试，必须带 owner 参数及权威交接输入。成功退出也仅 SUBMITTED_UNVERIFIED，不自动重试，不同时登记原生完成事件；不使用外部 CLI 强行 --resume 活跃 Desktop 线程。冷启动 `resume RUN --host codex --clipboard` 人工新窗口。显式 full-auto 可在宿主支持时自适应 Compact，未知数据不猜。

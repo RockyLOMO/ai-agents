@@ -1,0 +1,77 @@
+{
+  "haiku": {
+    "enabled": true,
+    "shareLogs": false,
+    "model": "haiku",
+    "scoutTimeoutSeconds": 90,
+    "summaryTimeoutSeconds": 30,
+    "maxInputBytes": 32768,
+    "maxOutputBytes": 4096,
+    "maxScoutBytes": 8192
+  },
+  "test": {
+    "quickTimeoutSeconds": 120,
+    "longTimeoutSeconds": 1800,
+    "keepQuickPassLog": false,
+    "keepLongPassLog": true,
+    "rawTailLines": 40,
+    "reportBytes": 8192,
+    "reportLines": 40,
+    "briefBytes": 2400
+  },
+  "claude": {
+    "enabled": true,
+    "haikuTimeoutSeconds": 180,
+    "sonnetTimeoutSeconds": 600,
+    "maxInputBytes": 262144,
+    "maxArtifactBytes": 131072,
+    "maxBriefBytes": 2400
+  },
+  "context": {
+    "prepareTokens": 262144,
+    "candidateTokens": 393216,
+    "preferredTokens": 524288,
+    "hardUsagePercent": 85
+  },
+  "handoff": {
+    "target": 1,
+    "softMax": 2,
+    "minIntervalSeconds": 5400,
+    "minGrowthTokens": 131072,
+    "longTaskSeconds": 900,
+    "resumeBytes": 24000
+  },
+  "fullAuto": {
+    "cooldownSeconds": 1800,
+    "minGrowthTokens": 65536
+  },
+  "batch": {
+    "maxStages": 64
+  },
+  "profile_bugfix": {
+    "prepareTokens": 65536,
+    "candidateTokens": 131072,
+    "preferredTokens": 196608,
+    "target": 0,
+    "softMax": 1,
+    "minIntervalSeconds": 3600,
+    "minGrowthTokens": 32768,
+    "longTaskSeconds": 900,
+    "resumeBytes": 8000,
+    "cooldownSeconds": 1200,
+    "compactMinGrowthTokens": 32768
+  },
+  "profile_deep_debug": {
+    "prepareTokens": 131072,
+    "candidateTokens": 262144,
+    "preferredTokens": 393216,
+    "target": 1,
+    "softMax": 2,
+    "minIntervalSeconds": 5400,
+    "minGrowthTokens": 65536,
+    "longTaskSeconds": 900,
+    "resumeBytes": 16000,
+    "cooldownSeconds": 1800,
+    "compactMinGrowthTokens": 65536
+  }
+}

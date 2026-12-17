@@ -1,0 +1,7 @@
+{
+  "title": "商品热点缓存的并发代码审查（Spring Boot：本地缓存 + 异步刷新 + 限流 + 批量任务）",
+  "kind": "review",
+  "lang": "java",
+  "difficulty": "难",
+  "about": "18 处彼此独立的并发缺陷，全部有 Javadoc / 背景约定兜底（不是「可能有问题」）：静态 SimpleDateFormat、双重检查锁定缺 volatile、停止标志不可见、无界队列、loading 先 get 再 put（应 putIfAbsent）、Future.get() 不带超时、volatile 的 ++、ConcurrentHashMap 放 null、computeIfAbsent 里做远程调用、AtomicLong 先 get 再 set、两把锁顺序相反、unlock 不在 finally、对装箱的 Long 加 synchronized、ThreadLocal 不 remove、CompletableFuture 默认公共池跑阻塞调用、每次新建线程池不 shutdown、join 的异常被 catch 后只打日志、parallelStream 写 ArrayList。draft.java + keys.json 是源文件，改完要重新跑 tools/gen_review.py。范围靠「背景约定」（远程调用最多 10 秒、同一商品回源结果相同、库存 / 价格由上游失效、@Scheduled 周期任务抛异常默认只记日志）和「不要报」（锁粒度、返回值检查、跨实例一致性）卡死。出题过程：glm-5.4 试测第一次 0.919，唯一的「误报」是真的漏埋缺陷（get() 回源结果没写进缓存），已改代码；第二次 0.973（18 中、0 误报），当时漏的那处是「@Scheduled 抛异常后任务被取消」——后来核对 Spring 行为（周期任务默认抑制异常、继续调度），那处不算确定缺陷，已删掉，现在共 18 处。代码 298 行，比 180 行的目标长：每个缺陷都要有独立场景和 Javadoc 兜底。"
+}

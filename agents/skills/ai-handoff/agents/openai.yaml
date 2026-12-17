@@ -1,0 +1,3 @@
+interface:
+  display_name: "AI Handoff"
+  short_description: "Summarize coding work for a new agent session."

@@ -1,0 +1,7 @@
+{
+  "context": {"scenario": "demo", "rtt_ms": 150, "loss_pct": 5, "baseline_id": "demo-base", "samples": 1000},
+  "gates": [
+    {"metric": "weak.p99_ms", "op": "max_increase_pct", "baseline": 100, "limit": 5},
+    {"metric": "weak.throughput_ops_s", "op": "max_decrease_pct", "baseline": 1000, "limit": 3}
+  ]
+}

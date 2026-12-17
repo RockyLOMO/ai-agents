@@ -1,0 +1,8 @@
+{
+  "title": "结算工具类 Settlement（按权重分摊 / 价税分离 / 按月切段）",
+  "kind": "spec",
+  "difficulty": "中偏难",
+  "file_name": "Settlement.java",
+  "class_name": "Settlement",
+  "about": "业务后端最常见的三件事：金额按权重分摊（整数、精确、余数规则）、价税分离（BigDecimal + HALF_UP）、日期区间按自然月切分。埋的坑：total × weights[i] 溢出 long、过 double 丢精度、HALF_UP 与 HALF_EVEN、闰年与世纪年、参数校验。"
+}

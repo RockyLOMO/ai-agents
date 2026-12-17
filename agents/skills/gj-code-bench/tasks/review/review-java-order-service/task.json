@@ -1,0 +1,7 @@
+{
+  "title": "订单服务代码审查（Spring / MyBatis-Plus）",
+  "kind": "review",
+  "lang": "java",
+  "difficulty": "中偏难",
+  "about": "199 行代码、19 处确定的缺陷：BigDecimal 不可变、金额精度、缺 @Transactional、@Async 自调用、静态 SimpleDateFormat、Integer ==、BigDecimal.equals、遍历中删除、divide 没指定精度、均摊尾差、吞异常返回成功、缺 rollbackFor、Long 拆箱 NPE、字符串 ==、int 溢出、toMap 重复 key、Arrays.asList、switch 贯穿、线程池泄漏。源文件是 draft.java + keys.json，改完要重新跑 tools/gen_review.py 生成 code.java 和 bugs.json。"
+}

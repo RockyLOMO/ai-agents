@@ -1,0 +1,42 @@
+{
+  "taskId": "example-large-project",
+  "purpose": "Synthetic example only: replace commands with real project tests",
+  "stages": [
+    {
+      "id": "compile",
+      "cmd": "echo compile; true",
+      "blocking": true,
+      "shell": "bash"
+    },
+    {
+      "id": "plain",
+      "cmd": "echo plain; true",
+      "dependsOn": [
+        "compile"
+      ],
+      "long": true,
+      "shell": "bash"
+    },
+    {
+      "id": "weak",
+      "cmd": "echo weak-failure; false",
+      "dependsOn": [
+        "compile"
+      ],
+      "long": true,
+      "shell": "bash",
+      "difficulty": "complex"
+    },
+    {
+      "id": "game",
+      "cmd": "echo game; true",
+      "dependsOn": [
+        "compile"
+      ],
+      "long": true,
+      "shell": "bash"
+    }
+  ],
+  "handoffInputs": [],
+  "profile": "feature"
+}

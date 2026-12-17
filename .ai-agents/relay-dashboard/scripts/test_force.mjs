@@ -1,0 +1,319 @@
+// 强制模型（2026-12-16f）的套件。本地假上游、独立时钟（文件控制，想让它是高峰就是高峰）、内存会话，不连接任何真实服务。
+// 覆盖：没强制时和以前一样；POST ?force=1 的格式检查；强制 glm-5.4 / DeepSeek（OpenCode）/ kimi-k3 各自走原本的路由，count_tokens 跟着；
+//       强制优先于时段分流；强制 glm-5.4 的兜底是 kimi-k3（按链成员推导），没强制的直连 glm-5.4 仍然不兜底；取消；
+//       模型名按上游那边的原文写（MiniMax-M3.1-Flash 的大小写、glm-5.4[1m] 的后缀）；落盘 + 重启 + 口令 + 状态文件被改坏；
+//       被强制的会话不被上限淘汰；开关 claude_session_force；页面脚本（无头 Edge：下拉框操作期间不换 pane、选了就 POST 并刷新）。
+// 用法：在任务临时目录设置 RELAY_TEST_DIR，在 scripts 下执行 node test_force.mjs（约 25 秒，端口随机）。全过才自己清掉临时目录。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import os from 'node:os';
+import { once } from 'node:events';
+import { randomUUID, createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { gunzipSync } from 'node:zlib';
+
+const scratch = process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', 'relay-retry-proxy');   // 任务临时目录（没设 RELAY_TEST_DIR 就是 %TEMP%\ai\relay-retry-proxy）
+fs.mkdirSync(scratch, { recursive: true });
+const root = fs.mkdtempSync(path.join(scratch, 'force-'));
+const write = (f, v) => { const p = path.join(root, f); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12), keyOf = uuid => sha(uuid.toLowerCase());
+const hits = [], mode = { glm: 'up', kimi: 'up', go: 'up' };   // 各模型在中转那头此刻的状态：up / down（429 + 1308 额度错误）；minimax-m4 一直是 down
+const advertised = ['glm-5.4', 'kimi-k3', 'MiniMax-M3.1-Flash'];   // 代理探测 key 清单（GET /v1/models）时中转报出来的模型，大小写原样
+const mock = http.createServer(async (req, res) => {
+  if (req.headers['x-relay-proxy-probe']) {                     // 代理的探测：问分组的小请求回 {}，问模型清单的回 advertised
+    req.resume();
+    if (req.method === 'GET' && /\/v1\/models$/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: advertised.map(id => ({ id })) })); return; }
+    res.end('{}'); return;
+  }
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  let body = {}; try { body = JSON.parse(req.headers['content-encoding'] ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)); } catch { body = {}; }   // 页面会顺手去问官方额度（GET、没有请求体）：不是 JSON 的请求体按空的算
+  const site = req.url.startsWith('/go/') ? 'opencode' : 'new-api';
+  if (req.method !== 'POST') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return; }
+  hits.push({ site, uri: req.url, model: body.model, auth: req.headers.authorization });
+  if (site === 'opencode' ? mode.go === 'down' : (body.model === glm || body.model === glm + '[1m]') ? mode.glm === 'down' : body.model === kimi ? mode.kimi === 'down' : body.model === m4) {
+    res.writeHead(429); res.end('[1308] quota'); return;
+  }
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ model: body.model, usage: { input_tokens: 10, output_tokens: 2 } }));
+}).listen(0, '127.0.0.1');
+await once(mock, 'listening');
+const free = http.createServer().listen(0, '127.0.0.1');
+await once(free, 'listening');
+const base = 'http://127.0.0.1:' + mock.address().port, port = free.address().port, relay = 'http://127.0.0.1:' + port;
+free.close();
+const script = path.join(root, 'proxy.mjs');
+fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs', script);
+const pc = write('clock.cjs', "const fs=require('fs'); Date.now=()=>Number(fs.readFileSync(__dirname+'/now','utf8'))");   // 假时钟：now 文件里写的是毫秒时间戳
+const clock = hm => Date.parse('2026-12-16T' + hm + ':00+08:00'), NOW = clock('20:00');
+const setTime = hm => write('now', String(clock(hm)));   // 2026-12-16 是周三
+setTime('20:00');                                                                              // 先放在非高峰：这时没有会话会被规则切到 GLM
+const statePath = path.join(root, 'state', 'relay-proxy-state.json').replace(/\\/g, '/');
+const USER = 'tester', PW = 's3cret';
+const config = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, claude_session_routing: true, night_opencode_enabled: false, retry_waits_ms: [], fallback_error_pattern: '1308', fallback_cooldown_ms: 60000, fallback_probe_ms: 30000,   // 夜间规则关着（2026-12-16h 起默认开着；这一套不看它，见 test_settings.mjs）
+  fallbacks: { 'minimax-m4': [glm, kimi], 'kimi-k3': glm, 'kimi-k2.6': glm },   // glm-5.4 自己没写链：强制 glm-5.4 时的兜底 kimi-k3 是从 minimax-m4 那条链里推导出来的
+  // kimi-k2.6：key 清单里没有、只作为链的起点出现 = 代理只知道它的归一名字（第 8 段 8g 用）
+  key_pool_file: write('main.json', { keys: [{ key: 'main-1234', group: 'a' }, { key: 'main-5678', group: 'a' }], allow: ['client'] }),
+  model_upstreams: { opencode: { base_url: base + '/go', models: [flash], token_file: write('go.token', 'alternate-1234') } } };
+write('relay-proxy.config.json', config);
+let child;
+const get = async p => (await fetch(relay + p, { headers: { connection: 'close' } })).text();
+const state = async () => JSON.parse(await get('/__relay_proxy_recent?json=1'));
+const health = async () => JSON.parse(await get('/__relay_proxy_health'));
+const html = tab => get('/__relay_proxy_recent?tab=' + tab);
+async function start() {
+  child = spawn(process.execPath, ['--require', pc, script], { windowsHide: true, stdio: 'inherit' });
+  for (let i = 0; i < 100; i++) { try { if ((await state()).build) return; } catch { /* 还没起来 */ } await delay(40); }
+  throw Error('proxy startup failed');
+}
+async function stop() { if (child?.exitCode === null) { const exit = once(child, 'exit'); child.kill(); await exit; } }
+async function restart() { await stop(); await start(); }
+const repool = async () => {                            // 重载 key 池：文件内容变一下，代理 2 秒内重新加载（熔断、回探记录都清空），等到 allow 多了一个为止
+  write('main.json', { keys: [{ key: 'main-1234', group: 'a' }, { key: 'main-5678', group: 'a' }], allow: ['client', 'client2'] });
+  for (let i = 0; i < 100; i++) { if ((await health()).keyPool.allowCount === 2) return; await delay(100); }
+  throw Error('pool reload timeout');
+};
+async function reload(patch, ok) {                       // 改配置并等它热加载（按一个能观察到的结果等）
+  write('relay-proxy.config.json', { ...config, ...patch });
+  for (let i = 0; i < 100; i++) { if (await ok()) return; await delay(100); }
+  throw Error('hot reload timeout: ' + JSON.stringify(Object.keys(patch)));
+}
+// 原样发一个 HTTP 请求（能自己定 Host 头：模拟"经入口进来"的那种请求）
+const raw = (method, p, { headers = {}, body = '' } = {}) => new Promise((res, rej) => {
+  const r = http.request({ host: '127.0.0.1', port, method, path: p, headers }, q => { const cs = []; q.on('data', c => cs.push(c)); q.on('end', () => res({ status: q.statusCode, body: Buffer.concat(cs).toString('utf8') })); });
+  r.on('error', rej); r.end(body);
+});
+const json = o => JSON.stringify(o);
+const post = (session, model, headers = {}) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...headers }, body: json({ session, model }) });
+const remote = { host: 'relay.example' }, auth = pw => ({ authorization: 'Basic ' + Buffer.from(USER + ':' + pw).toString('base64') });
+// 真实 Claude Code 的第一条请求有两条消息：user、system；之后才出现 assistant
+const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: '# Environment' }];
+async function call(id, model = flash, { count = false, agent = AGENT } = {}) {
+  const n = hits.length;
+  const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: { 'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {}) }, body: JSON.stringify({ model, messages: fresh, max_tokens: 16 }) });
+  await res.text(); await delay(30);
+  return { status: res.status, h: res.headers, sent: hits.slice(n) };
+}
+let pass = 0, fail = 0;
+const check = (label, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + String(detail).split(PW).join('<pw>') + ')' : ''}`); };
+const sessionOf = (j, id) => j.sessions.find(s => s.id === sid(id));
+const lastOf = (j, id) => j.recent.find(r => r.session === sid(id));
+const models = c => json(c.sent.map(h => h.model));
+
+try {
+  await start();
+  for (let i = 0; i < 100 && !(await health()).keyPool.keys.some(k => k.models); i++) await delay(50);   // 等 key 清单探测回来（池子加载后 20 毫秒开始问）
+  const S1 = randomUUID(), S2 = randomUUID(), S3 = randomUUID();
+  const j0 = await state(), fm = j0.forceModels;
+
+  console.log('=== 1 没强制时：和以前一样；JSON 和「会话」tab 里有强制模型这一套 ===');
+  const c0 = await call(S1);
+  check('1a 没强制：Flash 请求照旧走 OpenCode', c0.status === 200 && c0.sent.length === 1 && c0.sent[0].site === 'opencode' && c0.sent[0].model === flash && c0.sent[0].auth === 'Bearer alternate-1234', json(c0.sent));
+  const j1 = await state(), h0 = await health();
+  check('1b JSON：这个会话没有 force；forceModels 依次是 DeepSeek → OpenCode、glm-5.4 → New API（兜底 kimi-k3，按 minimax-m4 那条链推导）、kimi-k3 → New API（兜底 glm-5.4）、minimax-m4 → New API（兜底 glm-5.4 → kimi-k3）', !!sessionOf(j1, S1) && !sessionOf(j1, S1).force && Array.isArray(fm) && fm[0].model === flash && fm[0].via === 'opencode' && fm[0].chain.length === 0 && fm[1].model === glm && fm[1].via === 'new-api' && json(fm[1].chain) === json([kimi]) && fm[2].model === kimi && json(fm[2].chain) === json([glm]) && fm[3].model === m4 && json(fm[3].chain) === json([glm, kimi]), json(fm.slice(0, 4)));
+  check('1c 其余请求的兜底链没变：健康检查里的 fallbacks 还是配置里写的那三条', Object.keys(h0.fallbacks).sort().join(',') === 'kimi-k2.6,kimi-k3,minimax-m4' && h0.sessionRouting.forced === 0 && h0.sessionRouting.force === true, json(h0.fallbacks));
+  const h1 = await html('sessions');
+  check('1d 「会话」tab：13 列，最后一列表头「强制模型」（带说明），每行一个下拉框、默认「跟随规则」+ 可选的模型；表下面有一段"强制后各走哪里"', (h1.match(/<th[ >]/g) || []).length === 13 && h1.includes('<th title="给这个会话指定模型（2026-12-16f）') && h1.includes('>强制模型</th>') && h1.includes(`<select class="fm" data-sid="${sid(S1)}"`) && h1.includes('<option value="">跟随规则</option>') && h1.includes('<option value="glm-5.4">glm-5.4</option>') && h1.includes('<option value="deepseek-v4.1-flash">deepseek-v4.1-flash</option>') && h1.includes('<details class="fr"><summary>') && h1.includes('<b>glm-5.4</b> → New API，兜底 kimi-k3') && h1.includes('<b>deepseek-v4.1-flash</b> → OpenCode；'));
+  check('1e 「会话」tab 的下拉框按上游那边的原文列（MiniMax-M3.1-Flash 不是小写的归一名字），JSON 里这项的 model 是归一名字、as 是原文', h1.includes('<option value="MiniMax-M3.1-Flash">MiniMax-M3.1-Flash</option>') && !h1.includes('<option value="minimax-m3.1-flash">') && fm.some(x => x.as === 'MiniMax-M3.1-Flash' && x.model === 'minimax-m3.1-flash' && x.via === 'new-api') && fm.every(x => typeof x.as === 'string' && x.as.length > 0), json(fm));
+  check('1f 「调用」tab 的说明一栏里没有"强制"字样', !/<td class="d">[^<]*强制/.test(await html('recent')));
+
+  console.log('=== 2 POST ?force=1 的格式检查 ===');
+  check('2a 请求体不是 JSON（content-type 是 text/plain）→ 415', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'text/plain' }, body: json({ session: sid(S1), model: glm }) })).status === 415);
+  check('2b 不是 JSON 的请求体 → 400', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: 'nope' })).status === 400);
+  check('2c 没有这个会话 → 404；session 给成 UUID（不是 12 位摘要）→ 400', (await post('abcdef012345', glm)).status === 404 && (await post(S1, glm)).status === 400);
+  check('2d 缺 model → 400；模型不在可选范围 → 400', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1) }) })).status === 400 && (await post(sid(S1), 'no-such-model')).status === 400);
+  check('2e 请求体太大 → 413', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1), model: glm, pad: 'x'.repeat(5000) }) })).status === 413);
+  check('2f 以上都没有生效', !sessionOf(await state(), S1).force && (await health()).sessionRouting.forced === 0);
+
+  console.log('=== 3 强制 glm-5.4：走 New API 的 key 池，count_tokens 跟着，页面上处处对得上 ===');
+  const p3 = await post(sid(S1), glm), b3 = JSON.parse(p3.body);
+  check('3a POST → 200 {ok, session, model, at}', p3.status === 200 && b3.ok === true && b3.session === sid(S1) && b3.model === glm && b3.at === NOW, p3.body);
+  const c3 = await call(S1), t3 = await call(S1, flash, { count: true });
+  check('3b 之后这个会话的 Flash 请求改用 glm-5.4 发到 New API（用的是池里的 key）；响应头写明 x-relay-proxy-model: glm-5.4、上游 new-api', c3.status === 200 && c3.sent.length === 1 && c3.sent[0].site === 'new-api' && c3.sent[0].model === glm && /^Bearer main-(1234|5678)$/.test(c3.sent[0].auth) && c3.h.get('x-relay-proxy-model') === glm && c3.h.get('x-relay-proxy-upstream') === 'new-api', json(c3.sent) + ' ' + c3.h.get('x-relay-proxy-model'));
+  check('3c count_tokens 也改用 glm-5.4 发到 New API', t3.status === 200 && t3.sent.length === 1 && t3.sent[0].site === 'new-api' && t3.sent[0].model === glm && /count_tokens/.test(t3.sent[0].uri), json(t3.sent));
+  const j3 = await state(), row3 = lastOf(j3, S1);
+  check('3d JSON：sessions[].force = { model: glm-5.4, as: glm-5.4, at }；最近记录 requested = Flash、model = glm-5.4、forced = true', json(sessionOf(j3, S1).force) === json({ model: glm, as: glm, at: b3.at }) && row3.requested === flash && row3.model === glm && row3.via === '' && row3.forced === true, json(sessionOf(j3, S1).force) + ' ' + json(row3 && [row3.requested, row3.model, row3.via, row3.forced]));
+  const r3 = await html('recent'), s3 = await html('sessions'), hd3 = await html('usage'), h3 = await health();
+  check('3e 「调用」tab 的说明写「deepseek-v4.1-flash → glm-5.4（强制）」；「会话」tab 的下拉框变成选中 glm-5.4（高亮，带"自 … 起强制"的提示）；页头会话分流那行多出「强制 1」；健康检查 sessionRouting.forced = 1', r3.includes('deepseek-v4.1-flash → glm-5.4（强制）') && s3.includes(`<select class="fm on" data-sid="${sid(S1)}"`) && s3.includes('<option value="glm-5.4" selected>glm-5.4</option>') && /title="自 [^"]{8,30} 起强制/.test(s3) && hd3.includes('强制 <b>1</b>') && h3.sessionRouting.forced === 1);
+
+  console.log('=== 4 强制优先于时段分流（把时钟拨到周三 15:00 的高峰） ===');
+  setTime('15:00');
+  const c4 = await call(S2);
+  check('4a 高峰里的新会话按规则走 GLM（没强制）', c4.status === 200 && c4.sent.length === 1 && c4.sent[0].model === glm && c4.sent[0].site === 'new-api', json(c4.sent));
+  const p4 = JSON.parse((await post(sid(S2), flash)).body), c4b = await call(S2), c4c = await call(S1);
+  check('4b 把这个已经绑在 GLM 上的会话强制成 DeepSeek → 高峰里照样走 OpenCode 的 Flash；强制成 glm-5.4 的那个不受高峰影响', p4.ok && c4b.status === 200 && c4b.sent.length === 1 && c4b.sent[0].site === 'opencode' && c4b.sent[0].model === flash && c4c.sent[0].model === glm, json(c4b.sent) + ' ' + models(c4c));
+  setTime('11:30');
+  check('4c 回到非高峰：它还是 Flash（强制的）', (await call(S2)).sent[0].site === 'opencode');
+  setTime('20:00');
+
+  console.log('=== 5 强制 DeepSeek → OpenCode：用的是 OpenCode 自己的令牌 ===');
+  const p5 = await post(sid(S3), flash);
+  check('5a 会话还没发过请求（没有统计）→ 404，不能强制', p5.status === 404, p5.body);
+  const c5 = await call(S3, m4);                          // 先来一条：minimax-m4 在中转那头是 down，按规则兜底到 glm-5.4
+  const p5b = JSON.parse((await post(sid(S3), flash)).body), c5b = await call(S3, m4);
+  check('5b 强制成 DeepSeek 后，这个会话请求 minimax-m4 也改发 OpenCode 的 Flash（OpenCode 的令牌），不走 minimax-m4 → glm-5.4 那条链', models(c5) === json([m4, m4, glm]) && p5b.ok && c5b.status === 200 && c5b.sent.length === 1 && c5b.sent[0].site === 'opencode' && c5b.sent[0].uri === '/go/v1/messages?beta=true' && c5b.sent[0].model === flash && c5b.sent[0].auth === 'Bearer alternate-1234' && c5b.h.get('x-relay-proxy-model') === flash, models(c5) + ' ' + json(c5b.sent));
+
+  console.log('=== 6 取消强制：回到规则 ===');
+  const p6 = JSON.parse((await post(sid(S2), '')).body), c6 = await call(S2), p6b = JSON.parse((await post(sid(S3), '')).body), c6b = await call(S3), j6 = await state();
+  check('6a model 传空字符串 = 取消 → 200、model 为空；之后按规则走：高峰里已经绑上 GLM 的 S2 还是走 GLM，没绑的 S3 回到 Flash / OpenCode；JSON 和下拉框都回到没有强制', p6.ok && p6.model === '' && c6.sent[0].model === glm && p6b.ok && c6b.sent[0].site === 'opencode' && c6b.sent[0].model === flash && !sessionOf(j6, S2).force && !sessionOf(j6, S3).force && (await html('sessions')).includes(`<select class="fm" data-sid="${sid(S2)}"`), models(c6) + ' ' + models(c6b));
+  check('6b 别的会话的强制还在（S1 = glm-5.4）', sessionOf(j6, S1).force.model === glm);
+
+  console.log('=== 7 强制后的兜底链：配置里写了的照用，没写的按链成员推导；没强化的请求不受影响 ===');
+  const p7 = JSON.parse((await post(sid(S3), kimi)).body);
+  mode.kimi = 'down';
+  const c7 = await call(S3);
+  mode.kimi = 'up';
+  check('7a 强制成 kimi-k3：kimi-k3 不可用时（池里两个 key 各试一次）兜底到 glm-5.4（配置里 kimi-k3 → glm-5.4 那条链，照用）', p7.ok && c7.status === 200 && c7.sent.filter(h => h.model === kimi).length >= 2 && c7.sent.filter(h => h.model === kimi).length <= 3 && json(c7.sent.map(h => h.model).filter(m => m !== kimi)) === json([glm]) && c7.sent.every(h => h.site === 'new-api'), models(c7));
+  mode.glm = 'down';
+  const c7b = await call(S1);
+  const glmTries = c7b.sent.filter(h => h.model === glm).length;
+  check('7b 强制成 glm-5.4、New API 的 glm-5.4 回额度错误（池里两个 key 各试一次）→ 同一个请求改用 kimi-k3 成功：客户端 200，响应头 x-relay-proxy-model 写实际应答的 kimi-k3', c7b.status === 200 && glmTries >= 2 && glmTries <= 3 && json(c7b.sent.map(h => h.model).filter(m => m !== glm)) === json([kimi]) && c7b.sent.every(h => h.site === 'new-api') && c7b.h.get('x-relay-proxy-model') === kimi, models(c7b) + ' ' + c7b.h.get('x-relay-proxy-model'));
+  const j7 = await state(), row7 = lastOf(j7, S1);
+  check('7c 最近记录：requested = Flash、model = glm-5.4、via = kimi-k3、forced = true；「调用」tab 的说明写「deepseek-v4.1-flash → glm-5.4（强制）」', row7.model === glm && row7.via === kimi && row7.forced === true && row7.requested === flash && (await html('recent')).includes('deepseek-v4.1-flash → glm-5.4（强制）'), json([row7.model, row7.via, row7.forced, row7.requested]));
+  check('7d glm-5.4 的 key 都在熔断中（回探也要等 30 秒）→ 下一个请求直接用 kimi-k3', (await call(S1)).status === 200 && models(await call(S1)) === json([kimi]));
+  const c7c = await call(null, glm);                      // 没有会话（也就没有强制）直接请求 glm-5.4
+  check('7e 没强制的直连 glm-5.4：glm-5.4 不可用就是不可用，不兜底到 kimi-k3（配置里没给它写链）', c7c.status === 429 && c7c.sent.length > 0 && c7c.sent.every(h => h.model === glm), c7c.status + ' ' + models(c7c));
+  mode.glm = 'up'; mode.go = 'down';
+  await post(sid(S3), flash);                              // S3 重新强制成 DeepSeek
+  const c7d = await call(S3, m4);
+  mode.go = 'up';
+  check('7f 强制成 DeepSeek 时 OpenCode 回额度错误：原样交回客户端（429），不会拿 New API 的模型来兜', c7d.status === 429 && c7d.sent.length === 1 && c7d.sent[0].site === 'opencode', c7d.status + ' ' + models(c7d));
+
+  console.log('=== 8 模型名按上游那边的原文写（大小写、[1m] 这类后缀），可选清单也按原文列 ===');
+  await post(sid(S3), '');                                 // S3 先不强制
+  await repool();                                          // 第 7 段把 glm-5.4 的 key 都熔断了（假时钟不走，60 秒熔断不会到期）：重载 key 池把它清掉
+  const fm8 = (await state()).forceModels, of8 = as => fm8.find(x => x.as === as);
+  check('8a 可选清单：key 清单探测回来的写法原样列（MiniMax-M3.1-Flash：归一名字在 model 里，走 New API），不是小写的归一名字；只作为链的起点出现的 kimi-k2.6 只有归一名字这一种写法', of8('MiniMax-M3.1-Flash')?.model === 'minimax-m3.1-flash' && of8('MiniMax-M3.1-Flash')?.via === 'new-api' && !of8('minimax-m3.1-flash') && !of8('Kimi-K2.6') && of8('kimi-k2.6')?.model === 'kimi-k2.6', json(fm8));
+  const c8 = await call(null, 'glm-5.4[1m]');              // 没有会话、直接请求 glm-5.4[1m]：代理记下这种写法
+  const fm8b = (await state()).forceModels, s8 = await html('sessions'), leg8 = (s8.match(/<details class="fr">[\s\S]*?<\/details>/) || [''])[0], at8 = as => fm8b.findIndex(x => x.as === as);
+  check('8b 请求体里见过的写法也进清单：glm-5.4 和 glm-5.4[1m] 各算一项（归一名字相同、挨着排，不带后缀的在前）；下拉框按原文列；「强制后各走哪里」里每个归一名字只写一行、写排在前面那种写法', c8.status === 200 && c8.sent[0].model === 'glm-5.4[1m]' && at8('glm-5.4') >= 0 && at8('glm-5.4[1m]') === at8('glm-5.4') + 1 && s8.includes('<option value="MiniMax-M3.1-Flash">MiniMax-M3.1-Flash</option>') && s8.includes('<option value="glm-5.4[1m]">glm-5.4[1m]</option>') && /共 \d+ 个模型、\d+ 种写法可选/.test(leg8) && (leg8.match(/<b>/g) || []).length === new Set(fm8b.map(x => x.model)).size, json(fm8b.map(x => x.as)) + ' ' + models(c8));
+  const p8c = JSON.parse((await post(sid(S3), 'MiniMax-M3.1-Flash')).body), c8c = await call(S3), s8c = await html('sessions');
+  check('8c 强制成清单里的原文：请求体里写的就是这个原文（不会写成小写），选路按归一名字走 New API，响应头 x-relay-proxy-model 写归一名字；JSON 里 force = { model: 归一名字, as: 原文, at }；下拉框选中的是原文', p8c.ok && p8c.model === 'minimax-m3.1-flash' && p8c.as === 'MiniMax-M3.1-Flash' && c8c.status === 200 && models(c8c) === json(['MiniMax-M3.1-Flash']) && c8c.sent[0].site === 'new-api' && c8c.h.get('x-relay-proxy-model') === 'minimax-m3.1-flash' && json(sessionOf(await state(), S3).force) === json({ model: 'minimax-m3.1-flash', as: 'MiniMax-M3.1-Flash', at: p8c.at }) && s8c.includes('<option value="MiniMax-M3.1-Flash" selected>MiniMax-M3.1-Flash</option>'), p8c.body + ' ' + models(c8c) + ' ' + c8c.h.get('x-relay-proxy-model'));
+  const p8d = JSON.parse((await post(sid(S3), 'minimax-m3.1-flash')).body), c8d = await call(S3);
+  check('8d POST 里手写归一名字（小写）也认：按清单里这个归一名字的写法发（MiniMax-M3.1-Flash）', p8d.ok && p8d.model === 'minimax-m3.1-flash' && p8d.as === 'MiniMax-M3.1-Flash' && models(c8d) === json(['MiniMax-M3.1-Flash']), p8d.body + ' ' + models(c8d));
+  const p8e = JSON.parse((await post(sid(S3), 'glm-5.4[1m]')).body), c8e = await call(S3), c8f = await call(S3, 'glm-5.4[1m]'), c8g = await call(S3, glm);
+  check('8e 强制成 glm-5.4[1m]：请求体写 glm-5.4[1m] —— 客户端要的是 Flash 或不带后缀的 glm-5.4 都改写成它（响应头 x-relay-proxy-model 写归一名字 glm-5.4），要的本来就是 glm-5.4[1m] 就不动请求体', p8e.ok && p8e.model === glm && p8e.as === 'glm-5.4[1m]' && models(c8e) === json(['glm-5.4[1m]']) && c8e.h.get('x-relay-proxy-model') === glm && models(c8f) === json(['glm-5.4[1m]']) && c8f.h.get('x-relay-proxy-model') === null && models(c8g) === json(['glm-5.4[1m]']) && c8g.h.get('x-relay-proxy-model') === glm, json([p8e, c8e.h.get('x-relay-proxy-model'), c8f.h.get('x-relay-proxy-model'), c8g.h.get('x-relay-proxy-model')]) + ' ' + models(c8e) + ' ' + models(c8f) + ' ' + models(c8g));
+  mode.glm = 'down';
+  const c8h = await call(S3);
+  mode.glm = 'up';
+  const glmTries8 = c8h.sent.filter(h => h.model === 'glm-5.4[1m]').length;
+  check('8f 强制成 glm-5.4[1m]、New API 的 glm-5.4 回额度错误（池里两个 key 各试一次）→ 兜底链按归一名字认（glm-5.4 → kimi-k3）：同一个请求改用 kimi-k3 成功', c8h.status === 200 && glmTries8 >= 2 && glmTries8 <= 3 && json(c8h.sent.map(h => h.model).filter(m => m !== 'glm-5.4[1m]')) === json([kimi]) && c8h.sent.every(h => h.site === 'new-api') && c8h.h.get('x-relay-proxy-model') === kimi, models(c8h) + ' ' + c8h.h.get('x-relay-proxy-model'));
+  await post(sid(S3), '');
+  const G = randomUUID(); await call(G);
+  const p8g = JSON.parse((await post(sid(G), 'kimi-k2.6')).body);   // kimi-k2.6 这时只知道归一名字：只作为链的起点出现，key 清单里没有、请求体里也没见过别的写法
+  const c8i = await call(null, 'Kimi-K2.6');                        // 后来有客户端用 Kimi-K2.6 这个写法请求了一次
+  const j8 = await state(), c8j = await call(G), s8g = await html('sessions');
+  check('8g 设置的时候只知道归一名字、后来清单里有了上游的写法 → 强制记录不用重设：JSON 里的 as、下拉框、请求体都换成清单里的写法（Kimi-K2.6）', p8g.ok && p8g.model === 'kimi-k2.6' && p8g.as === 'kimi-k2.6' && c8i.status === 200 && json(sessionOf(j8, G).force) === json({ model: 'kimi-k2.6', as: 'Kimi-K2.6', at: p8g.at }) && s8g.includes('<select class="fm on" data-sid="' + sid(G) + '"') && s8g.includes('<option value="Kimi-K2.6" selected>Kimi-K2.6</option>') && models(c8j) === json(['Kimi-K2.6']) && c8j.sent[0].site === 'new-api', p8g.body + ' ' + json(sessionOf(j8, G).force) + ' ' + models(c8j));
+  await post(sid(G), '');
+
+  console.log('=== 9 落盘、重启、口令、状态文件被改坏 ===');
+  await post(sid(S3), flash);                               // S3 强制成 DeepSeek（不在任何一条兜底链上的模型）；S1 仍然是 glm-5.4（在链上）
+  const p9 = JSON.parse((await post(sid(S2), 'glm-5.4[1m]')).body);   // S2 强制成 glm-5.4[1m]：这种写法 key 清单里没有、只在请求体里见过（第 8 段）
+  await reload({ persist_file: statePath, recent_page_user: USER, recent_page_pass_sha256: sha(USER + ':' + PW) }, async () => !!(await state()).persist);
+  const sv = await raw('GET', '/__relay_proxy_recent?save=1');
+  const file = JSON.parse(fs.readFileSync(statePath, 'utf8')), sS1 = file.sessions.find(s => s[0] === keyOf(S1)), sS3 = file.sessions.find(s => s[0] === keyOf(S3)), sS2 = file.sessions.find(s => s[0] === keyOf(S2));
+  check('9a 状态文件里会话多出第四项：强制的写 { model, as, at }、没强制的是 null；另有一项 models = 请求体里见过的模型名原文', sv.status === 200 && p9.ok && !!sS1 && json(sS1[3]) === json({ model: glm, as: glm, at: b3.at }) && !!sS3 && sS3[3]?.as === flash && sS3[3]?.model === flash && !!sS2 && json(sS2[3]) === json({ model: glm, as: 'glm-5.4[1m]', at: p9.at }) && file.sessions.filter(s => s[3]).length === 3 && file.sessions.some(s => s[3] === null) && Array.isArray(file.models) && ['glm-5.4[1m]', 'Kimi-K2.6'].every(m => file.models.includes(m)) && file.models.length <= 200, sv.body.slice(0, 80) + ' ' + json(file.sessions.map(s => s[3])) + ' ' + json(file.models));
+  const f16 = JSON.parse(fs.readFileSync(statePath, 'utf8')); delete f16.models; fs.writeFileSync(statePath, json(f16));   // 先按 16f 写的状态文件来（那一版不存见过的写法）
+  await restart();
+  const j9 = await state(), c9 = await call(S1), c9b = await call(S3, m4), s9 = await html('sessions'), c9m = await call(S2);
+  check('9b 重启后读回：S1 还强制在 glm-5.4 上，请求照旧走 New API 的 glm-5.4', sessionOf(j9, S1)?.force?.model === glm && c9.sent[0].model === glm && c9.sent[0].site === 'new-api', models(c9));
+  check('9c 强制成 DeepSeek（不在任何一条兜底链上）的 S3 重启后也还在：请求 minimax-m4 照旧改发 OpenCode 的 Flash', sessionOf(j9, S3)?.force?.model === flash && c9b.status === 200 && c9b.sent.length === 1 && c9b.sent[0].site === 'opencode' && c9b.sent[0].model === flash, json(sessionOf(j9, S3)?.force) + ' ' + models(c9b));
+  check('9d 强制成 glm-5.4[1m] 的 S2：状态文件是 16f 写的（没存见过的写法），重启后 key 清单里也没有这种写法 → 强制记录里的写法照样算数：JSON 里的 as、下拉框、请求体都还是 glm-5.4[1m]（不会换成 glm-5.4）', sessionOf(j9, S2)?.force?.as === 'glm-5.4[1m]' && s9.includes('<option value="glm-5.4[1m]" selected>glm-5.4[1m]</option>') && models(c9m) === json(['glm-5.4[1m]']) && c9m.sent[0].site === 'new-api', json(sessionOf(j9, S2)?.force) + ' ' + models(c9m));
+  check('9e 配了口令以后：经入口（Host 不是本机）不带口令 POST → 401、错口令 → 401、对口令 → 200（取消成功）', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { ...remote, 'content-type': 'application/json' }, body: json({ session: sid(S1), model: '' }) })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth('wrong') })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth(PW) })).status === 200 && !sessionOf(await state(), S1).force);
+  await call(null, 'glm-5.4[1m]');                          // 这个实例里有客户端直接请求了一次 glm-5.4[1m]（记下这种写法）
+  await post(sid(S2), '');                                  // 取消 S2 的强制：现在没有会话强制着这种写法
+  await raw('GET', '/__relay_proxy_recent?save=1');
+  const f9 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  await restart();
+  const s9b = await html('sessions');
+  check('9f 见过的写法跟着落盘：存盘 → 重启，下拉框里还有 glm-5.4[1m]（靠状态文件的 models；没有会话强制着它、重启后也没有新的请求）', !sessionOf(await state(), S2).force && f9.models.includes('glm-5.4[1m]') && s9b.includes('<option value="glm-5.4[1m]">glm-5.4[1m]</option>'), json(f9.models));
+  const tamper = async model => {                           // 手改状态文件：把 S3 强制成的模型换成 model，然后重启（S3 此刻强制在 DeepSeek 上）
+    await raw('GET', '/__relay_proxy_recent?save=1');
+    const t = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    t.sessions.find(s => s[0] === keyOf(S3))[3] = { model, at: 1 };
+    fs.writeFileSync(statePath, json(t));
+    await restart();
+  };
+  await tamper('no such model');
+  check('9g 状态文件被手改坏（模型名不像模型名：里面有空白）→ 读回时丢掉这一项，会话本身和统计还在，请求回到规则', !sessionOf(await state(), S3).force && sessionOf(await state(), S3).calls > 0 && (await call(S3)).sent[0].site === 'opencode', json(sessionOf(await state(), S3)?.force));
+  await post(sid(S3), flash); await tamper('no-such-model');
+  const j9f = await state(), h9f = await html('sessions'), c9f = await call(S3);
+  check('9h 模型已经不在可选范围、但名字规规矩矩 → 照样读回来（刚启动时可选清单本来就不全：池子还没探测完）：下拉框里标「已不在可选范围」，请求仍按强制的模型发；选回「跟随规则」能取消', sessionOf(j9f, S3)?.force?.model === 'no-such-model' && h9f.includes('<option value="no-such-model" selected>no-such-model（已不在可选范围）</option>') && c9f.sent.length === 1 && c9f.sent[0].site === 'new-api' && c9f.sent[0].model === 'no-such-model' && (await post(sid(S3), '')).status === 200 && !sessionOf(await state(), S3).force, json(sessionOf(j9f, S3)?.force) + ' ' + models(c9f));
+
+  console.log('=== 10 被强制的会话不被上限淘汰 ===');
+  await stop();
+  fs.rmSync(path.dirname(statePath), { recursive: true, force: true });
+  write('relay-proxy.config.json', { ...config, recent_page_count: 3 });   // 从干净的状态重来：不带落盘、不要口令、上限 3 个
+  await start();
+  const A = randomUUID(), B = randomUUID(), C = randomUUID(), D = randomUUID(), E = randomUUID();
+  for (const s of [A, B, C]) await call(s);
+  await post(sid(A), glm);
+  await call(D);
+  const ids9 = json((await state()).sessions.map(s => s.id));
+  check('10a 上限 3 个：A 被强制（最久没活动）、进来 D 之后淘汰的是 B（没强制的最久那个），A 还在', ids9 === json([sid(D), sid(C), sid(A)]), ids9);
+  await post(sid(C), glm); await post(sid(D), glm);
+  await call(E);
+  const ids9b = json((await state()).sessions.map(s => s.id));
+  check('10b 全是强制的：再来一个就淘汰其中最久的（A），不会卡住新会话', ids9b === json([sid(E), sid(D), sid(C)]), ids9b);
+
+  console.log('=== 11 开关 claude_session_force ===');
+  await post(sid(E), glm);                                // E 也强制上（glm-5.4）
+  await reload({ claude_session_force: false }, async () => (await health()).sessionRouting.force === false);
+  const c10 = await call(E), p10 = await post(sid(E), glm), s10 = await html('sessions'), j10 = await state();
+  check('11a 关掉：强制的记录留着但不生效（E 的请求回到规则 → OpenCode Flash），POST → 409，下拉框是禁用的', c10.sent[0].site === 'opencode' && p10.status === 409 && /强制模型在配置里关着/.test(p10.body) && s10.includes(`<select class="fm on" data-sid="${sid(E)}" aria-label="强制模型" disabled`) && sessionOf(j10, E).force.model === glm, p10.status + ' ' + p10.body);
+  await reload({ claude_session_force: true }, async () => (await health()).sessionRouting.force === true);
+  check('11b 重新打开：不用再设一遍，E 的请求又走 glm-5.4', (await call(E)).sent[0].model === glm);
+
+  console.log('=== 12 页面脚本（无头 Edge）：下拉框操作期间不换 pane；选了就 POST 并刷新 ===');
+  {
+    const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', prof = path.join(root, 'edgeprof'), dbg = http.createServer().listen(0, '127.0.0.1');
+    await once(dbg, 'listening'); const dport = dbg.address().port; dbg.close();
+    const browser = spawn(edge, ['--headless=new', '--remote-debugging-port=' + dport, '--user-data-dir=' + prof, '--window-size=1400,760', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+    let ws, exceptions = 0;
+    try {
+      let targets; for (let i = 0; i < 80; i++) { try { targets = await (await fetch('http://127.0.0.1:' + dport + '/json')).json(); if (targets.some(t => t.type === 'page')) break; } catch { /* 还没起来 */ } await delay(250); }
+      ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+      await new Promise(r => ws.addEventListener('open', r));
+      let id = 0; const pending = new Map();
+      ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.method === 'Runtime.exceptionThrown') exceptions++; if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+      const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+      const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); return r.result?.result?.value; };
+      const pick = `select.fm[data-sid="X"]`;
+      await send('Page.enable'); await send('Runtime.enable');
+      const U = randomUUID();
+      await call(U);
+      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
+      const f11 = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); if (!s) return 'no-select'; s.focus(); window.__sel = s; return s.value + '|' + document.activeElement.tagName; })()`);
+      check('12a 「会话」tab 里新会话那一行的下拉框能获得焦点', f11 === '|SELECT', f11);
+      await call(U);                                       // 来一条新记录：数据变了，下一轮刷新本来会换 pane
+      await delay(6200);
+      check('12b 下拉框正被操作（有焦点）的这几秒里 pane 没被换掉（打开的下拉框不会关）；代理那边其实已经有 2 条记录了', (await ev(`document.querySelector('${pick.replace('X', sid(U))}') === window.__sel`)) === true && sessionOf(await state(), U).calls === 2);
+      await ev(`document.activeElement.blur()`);
+      await delay(5600);
+      check('12c 失焦以后下一轮刷新把 pane 换成新的', (await ev(`document.querySelector('${pick.replace('X', sid(U))}') === window.__sel`)) === false);
+      const pick11 = `(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); if (!s) return 'missing'; s.focus(); s.value = 'glm-5.4'; s.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()`;
+      check('12d 在下拉框里选 glm-5.4（触发 change）', (await ev(pick11)) === 'ok');
+      await delay(1200);
+      const g11 = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); return s ? s.className + '|' + s.value + '|' + s.disabled + '|' + document.getElementById('err').textContent : 'missing'; })()`);
+      check('12e 页面 POST 成功后自己刷新，下拉框是"选中 glm-5.4"的样子（高亮），右上角没有报错', g11 === 'fm on|glm-5.4|false|', g11);
+      check('12f 代理那边真的强制了：下一条请求走 New API 的 glm-5.4', (await call(U)).sent[0].model === glm);
+      await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); s.focus(); s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      await delay(1200);
+      const g11b = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); return s.className + '|' + s.value; })()`);
+      check('12g 选回「跟随规则」：取消了，下一条请求回到 OpenCode 的 Flash', g11b === 'fm|' && (await call(U)).sent[0].site === 'opencode', g11b);
+      check('12h 整个过程页面脚本没有抛异常', exceptions === 0, 'exceptions=' + exceptions);
+    } finally {
+      try { ws?.close(); browser.kill(); } catch { /* 已经走了 */ }
+      await delay(600);
+      try { fs.rmSync(prof, { recursive: true, force: true }); } catch { /* 无妨 */ }
+    }
+  }
+} catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
+finally { await stop(); mock.close(); mock.closeAllConnections(); }
+console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);
+if (!fail) { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 留着也无妨 */ } } else console.log('kept: ' + root);
+process.exit(fail ? 1 : 0);

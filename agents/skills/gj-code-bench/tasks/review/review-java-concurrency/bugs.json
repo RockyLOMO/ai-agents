@@ -1,0 +1,440 @@
+[
+  {
+    "id": "static-simpledateformat",
+    "line": 41,
+    "also": [
+      153
+    ],
+    "desc": "SimpleDateFormat 被做成静态共享字段，非线程安全，多个请求线程同时调用 stats() 时日期会串、甚至抛异常",
+    "keys": [
+      "SimpleDateFormat",
+      "线程不安全",
+      "非线程安全",
+      "线程安全",
+      "DateTimeFormatter",
+      "DateFormat",
+      "不可变",
+      "共享"
+    ]
+  },
+  {
+    "id": "dcl-no-volatile",
+    "line": 54,
+    "also": [
+      70,
+      73
+    ],
+    "desc": "双重检查锁定：categoryIndex 字段没有 volatile，锁外的第一次读可能读到还没构造完的对象（指令重排 / 可见性）",
+    "keys": [
+      "volatile",
+      "双重检查",
+      "双检锁",
+      "double-checked",
+      "double checked",
+      "doublecheck",
+      "dcl",
+      "happens-before",
+      "happens before",
+      "重排",
+      "指令重排",
+      "可见性",
+      "半初始化",
+      "未初始化",
+      "没初始化完",
+      "不完全",
+      "发布",
+      "publish",
+      "逃逸"
+    ]
+  },
+  {
+    "id": "stop-flag-not-volatile",
+    "line": 60,
+    "also": [
+      235,
+      256
+    ],
+    "desc": "running 是普通 boolean，stop() 在另一个线程里改它，后台线程不保证能看到，可能永远停不下来",
+    "keys": [
+      "volatile",
+      "可见性",
+      "可见",
+      "主存",
+      "工作内存",
+      "cpu",
+      "happens-before",
+      "重排",
+      "死循环",
+      "停不下来",
+      "停不住",
+      "无法退出",
+      "不退出",
+      "不会退出",
+      "不会结束",
+      "无法停止",
+      "不能停止",
+      "标志位",
+      "标志"
+    ]
+  },
+  {
+    "id": "unbounded-queue",
+    "line": 66,
+    "also": [],
+    "desc": "refreshQueue 是无界的 LinkedBlockingQueue，offer 永远成功，排队任务可以无限堆积（要求最多 1000 个，超出的要拒绝）",
+    "keys": [
+      "无界",
+      "unbounded",
+      "有界",
+      "bounded",
+      "队列",
+      "queue",
+      "堆积",
+      "积压",
+      "oom",
+      "内存",
+      "背压",
+      "backpressure",
+      "容量",
+      "1000",
+      "拒绝"
+    ]
+  },
+  {
+    "id": "loading-check-then-put",
+    "line": 96,
+    "also": [],
+    "desc": "loading.get(code) 判断为空之后再 put 不是原子操作，两个线程可能各自新建 FutureTask 并回源，同一个 code 回源多次；应该用 putIfAbsent",
+    "keys": [
+      "putIfAbsent",
+      "原子",
+      "非原子",
+      "竞态",
+      "race",
+      "check-then-act",
+      "check then act",
+      "检查后执行",
+      "先检查后",
+      "重复回源",
+      "重复加载",
+      "多次回源",
+      "回源多次",
+      "回源两次",
+      "两次",
+      "重复",
+      "多个 task",
+      "多个task",
+      "不止一个"
+    ]
+  },
+  {
+    "id": "future-get-no-timeout",
+    "line": 104,
+    "also": [],
+    "desc": "task.get() 不带超时：回源卡住时（远程调用最长 10 秒甚至更久）所有等待的请求线程一直阻塞，违反 Javadoc 里「最多等 3 秒」",
+    "keys": [
+      "get()",
+      "超时",
+      "timeout",
+      "阻塞",
+      "永久",
+      "一直等",
+      "无限期",
+      "死等",
+      "卡死",
+      "3 秒",
+      "3s",
+      "3秒",
+      "带超时",
+      "get(3",
+      "timeunit"
+    ]
+  },
+  {
+    "id": "volatile-increment",
+    "line": 109,
+    "also": [],
+    "desc": "volatile int 的 ++ 不是原子操作（读-改-写），并发失败时会丢计数，refreshFailures 会小于实际失败次数；应该用 AtomicInteger",
+    "keys": [
+      "++",
+      "自增",
+      "volatile",
+      "原子",
+      "非原子",
+      "race",
+      "竞态",
+      "丢失",
+      "更新丢失",
+      "lost update",
+      "lostupdate",
+      "AtomicInteger",
+      "atomic",
+      "incrementandget",
+      "addandget",
+      "计数"
+    ]
+  },
+  {
+    "id": "chm-null-value",
+    "line": 126,
+    "also": [],
+    "desc": "ConcurrentHashMap 不允许 null value，cache.put(code, null) 直接抛 NullPointerException；应该放一条「不存在」的记录",
+    "keys": [
+      "null",
+      "npe",
+      "空指针",
+      "NullPointerException",
+      "ConcurrentHashMap",
+      "不允许",
+      "不允許"
+    ]
+  },
+  {
+    "id": "computeifabsent-blocking",
+    "line": 131,
+    "also": [],
+    "desc": "computeIfAbsent 的 mapping 函数里做远程调用（50ms ~ 2s）：计算期间持有桶锁，落到同一个桶的其它商品也被阻塞，违反「不同商品之间不能互相阻塞」",
+    "keys": [
+      "computeIfAbsent",
+      "阻塞",
+      "远程调用",
+      "桶",
+      "bin",
+      "mapping",
+      "递归",
+      "recursive",
+      "耗时",
+      "长时间",
+      "持锁",
+      "不能在",
+      "锁住"
+    ]
+  },
+  {
+    "id": "atomic-get-then-set",
+    "line": 137,
+    "also": [
+      141
+    ],
+    "desc": "AtomicLong 先 get 再 set 不是原子的「检查后执行」，并发下会超过每秒 5 次的限制（还会覆盖并发的清零）；应该用 getAndUpdate / compareAndSet",
+    "keys": [
+      "getAndUpdate",
+      "compareAndSet",
+      "cas",
+      "原子",
+      "非原子",
+      "竞态",
+      "race",
+      "check-then-act",
+      "check then act",
+      "set(",
+      "覆盖",
+      "限流",
+      "超过",
+      "多放行",
+      "失效"
+    ]
+  },
+  {
+    "id": "lock-order-deadlock",
+    "line": 154,
+    "also": [
+      157,
+      166,
+      168
+    ],
+    "desc": "stats() 先拿 statsLock 再拿 cacheLock，evict() 先拿 cacheLock 再拿 statsLock，加锁顺序相反，并发时死锁",
+    "keys": [
+      "死锁",
+      "deadlock",
+      "锁顺序",
+      "加锁顺序",
+      "获取顺序",
+      "顺序",
+      "嵌套",
+      "交叉",
+      "相反",
+      "不一致",
+      "lock ordering",
+      "lockorder",
+      "循环等待",
+      "同时持有",
+      "lock order"
+    ]
+  },
+  {
+    "id": "lock-not-released-on-exception",
+    "line": 179,
+    "also": [
+      182,
+      185
+    ],
+    "desc": "reload() 拿到 reloadLock 后，fetchAllHot 抛异常时不会走到 unlock()，锁被永久持有，之后所有 reload 都直接返回；unlock 必须放在 finally 里",
+    "keys": [
+      "finally",
+      "unlock",
+      "try/finally",
+      "try finally",
+      "try-finally",
+      "释放",
+      "ReentrantLock",
+      "锁",
+      "异常",
+      "一直",
+      "永远",
+      "永久",
+      "泄漏",
+      "泄露",
+      "trylock",
+      "持有"
+    ]
+  },
+  {
+    "id": "synchronized-boxed-long",
+    "line": 190,
+    "also": [],
+    "desc": "对装箱的 Long（shopId）加 synchronized：超出 -128 ~ 127 缓存范围时同一个值每次装箱都是新对象，不同调用锁的不是同一个对象，同一个店铺的刷新串行不起来",
+    "keys": [
+      "装箱",
+      "Long",
+      "Integer",
+      "缓存范围",
+      "缓存区间",
+      "缓存池",
+      "缓存区",
+      "Long 缓存",
+      "Integer 缓存",
+      "integercache",
+      "longcache",
+      "-128",
+      "127",
+      "128",
+      "新对象",
+      "不同的对象",
+      "不同对象",
+      "同一个对象",
+      "同一对象",
+      "锁对象",
+      "box",
+      "包装类型",
+      "valueof",
+      "不可靠",
+      "锁不住",
+      "锁不了",
+      "不起作用"
+    ]
+  },
+  {
+    "id": "threadlocal-not-removed",
+    "line": 204,
+    "also": [],
+    "desc": "endBatch() 用完 ThreadLocal 没有 remove：请求线程来自线程池会被复用，操作人会残留在下一个请求里（串数据）",
+    "keys": [
+      "ThreadLocal",
+      "thread-local",
+      "thread local",
+      "remove",
+      "清理",
+      "清除",
+      "泄漏",
+      "泄露",
+      "串",
+      "残留",
+      "复用",
+      "脏数据"
+    ]
+  },
+  {
+    "id": "common-pool-blocking",
+    "line": 217,
+    "also": [
+      223
+    ],
+    "desc": "refreshAsync 用 CompletableFuture.runAsync 的默认执行器 ForkJoinPool.commonPool 跑阻塞的回源调用，会占满公共池、拖垮 parallelStream 等其它任务（项目约定禁止）",
+    "keys": [
+      "commonPool",
+      "ForkJoinPool",
+      "common pool",
+      "commonpool",
+      "默认线程池",
+      "公共线程池",
+      "公共池",
+      "默认的",
+      "阻塞",
+      "远程调用",
+      "占用",
+      "耗尽",
+      "starve",
+      "指定线程池",
+      "专用线程池"
+    ]
+  },
+  {
+    "id": "thread-pool-leak",
+    "line": 261,
+    "also": [],
+    "desc": "warmUp() 每次调用都 newFixedThreadPool 且从不 shutdown，线程（和它引用的类加载器）泄漏",
+    "keys": [
+      "线程池",
+      "ExecutorService",
+      "shutdown",
+      "关闭",
+      "泄漏",
+      "泄露",
+      "newFixedThreadPool",
+      "复用",
+      "每次",
+      "新建",
+      "executor"
+    ]
+  },
+  {
+    "id": "join-exception-swallowed",
+    "line": 266,
+    "also": [
+      267,
+      268
+    ],
+    "desc": "warmUp() 把 allOf(...).join() 抛出的 CompletionException catch 后只打了一条 warn，调用方以为全部成功，违反「失败要让调用方知道（抛 BizException）」",
+    "keys": [
+      "join",
+      "吞",
+      "异常",
+      "日志",
+      "catch",
+      "swallow",
+      "失败",
+      "调用方",
+      "BizException",
+      "不知道",
+      "抛出"
+    ]
+  },
+  {
+    "id": "parallel-stream-arraylist",
+    "line": 274,
+    "also": [
+      275,
+      277
+    ],
+    "desc": "parallelStream 的多个线程同时往非线程安全的 ArrayList 里 add，会丢元素甚至抛异常，返回的列表可能漏掉不完整的 code",
+    "keys": [
+      "parallelStream",
+      "ArrayList",
+      "线程不安全",
+      "非线程安全",
+      "ConcurrentModificationException",
+      "ArrayIndexOutOfBounds",
+      "丢失",
+      "漏",
+      "lost update",
+      "lostupdate",
+      "并发修改",
+      "Collectors",
+      "并发容器",
+      "加锁",
+      "串行",
+      "同步"
+    ]
+  }
+]

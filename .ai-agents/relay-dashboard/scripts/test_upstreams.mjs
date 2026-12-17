@@ -1,0 +1,109 @@
+// 隔离双上游，全部使用假凭据，不依赖生产配置或外网。
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
+import zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const dir = fs.mkdtempSync(path.join(process.env.RELAY_TEST_DIR || os.tmpdir(), 'dual-'));
+const flash = 'deepseek-v4.1-flash', requests = [], held = [];
+async function listen(fn) {
+  const server = http.createServer(fn).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return server;
+}
+const mock = name => listen(async (req,res) => {
+  const buffers = [];
+  for await (const c of req) buffers.push(c);
+  if (req.headers['x-relay-proxy-probe']) return res.end('{}');
+  const raw = Buffer.concat(buffers), gz = !!req.headers['content-encoding'];
+  const data = JSON.parse(gz ? zlib.gunzipSync(raw) : raw);
+  requests.push({name, url:req.url, headers:req.headers, model:data.model, gz});
+  if (data.hold) return held.push(res);
+  if (data.retry && requests.at(-2)?.model !== flash) { res.writeHead(403); return res.end('concurrent'); }
+  if (data.fail) { res.writeHead(503); return res.end('down'); }
+  if (data.reject && gz) { res.writeHead(400); return res.end('json request body'); }
+  res.end('{"ok":true}');
+});
+const main = await mock('main'), go = await mock('go'), free = await listen();
+const url = s => 'http://127.0.0.1:' + s.address().port;
+const base = url(free), port = free.address().port;
+free.close();
+const write = (file, data) => {
+  const target = path.join(dir,file);
+  fs.writeFileSync(target, typeof data === 'string' ? data : JSON.stringify(data));
+  return target;
+};
+write('relay-proxy.config.json',{ upstream:url(main), port, max_concurrent:2, night_opencode_enabled:false, retry_waits_ms:[20],   // 夜间规则关着（2026-12-16h 起默认开着；开着的话夜里会把发 New API 的请求改发 OpenCode）
+  key_pool_file:write('keys.json',{keys:[{key:'company-1234',group:'a'}],allow:['client']}),
+  model_upstreams:{opencode:{base_url:url(go)+'/inference/go/anthropic/',models:[flash],token_file:write('mock.token','go-secret')}} });
+const script = path.join(dir,'proxy.mjs');
+fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs',script);
+const child = spawn(process.execPath,[script],{windowsHide:true});
+const page = '/__relay_proxy_recent';
+const state = async () => (await fetch(base+page+'?json=1')).json();
+const wait = async f => { for(let i=0;i<150;i++) { if(await f()) return; await delay(25); } throw Error('timeout'); };
+const send = async (body, suffix='', key='client', signal) => {
+  const r = await fetch(base+'/v1/messages'+suffix+'?beta=true',{method:'POST',headers:{
+    'content-type':'application/json','x-api-key':key,authorization:'Bearer '+key,'x-claude-code-session-id':'test-session'
+  },body:JSON.stringify(body),signal});
+  await r.text(); return r.status;
+};
+try {
+  await wait(()=>state().catch(()=>false));
+  assert.equal(await send({model:flash},'','stranger'),401);
+  assert.equal(requests.length,0);
+  const big = 'text'.repeat(40000);
+  assert.equal(await send({model:flash,retry:true,big}),200);
+  assert.equal(requests.length,2);
+  for(const r of requests) {
+    assert.equal(r.name,'go');assert.equal(r.url,'/inference/go/anthropic/v1/messages?beta=true');
+    assert.equal(r.headers.authorization,'Bearer go-secret');assert.equal(r.headers['x-api-key'],undefined);
+    assert.equal(r.headers['x-claude-code-session-id'],'test-session');assert.ok(r.gz);
+  }
+  assert.equal(await send({big,model:flash,fail:true}),503);
+  assert.equal(requests.length,3);
+  assert.equal(await send({model:flash},'/count_tokens'),200);
+  assert.equal(requests.at(-1).url,'/inference/go/anthropic/v1/messages/count_tokens?beta=true');
+  assert.equal(await send({model:flash,reject:true,big}),200);
+  assert.equal(requests.at(-1).gz,false);
+  assert.equal(await send({model:'glm-5.4',big}),200);
+  assert.equal(requests.at(-1).name,'main');assert.ok(requests.at(-1).gz);
+  assert.equal(requests.at(-1).headers.authorization,'Bearer company-1234');
+  const ac = new AbortController();
+  const a = send({model:flash,hold:true},'','client',ac.signal).catch(e=>e.name);
+  await wait(()=>held.length===1);
+  const b = send({model:'glm-5.4',hold:true,big});
+  await wait(()=>held.length===2);
+  const d = await state();
+  assert.deepEqual(d.concurrency.models,{[flash]:1,'glm-5.4':1});
+  assert.deepEqual(d.concurrency.keys,{'#1(*1234)':1,'opencode/#1(*cret)':1});
+  assert.deepEqual(d.concurrency.upstreams,{'new-api':1,opencode:1});
+  assert.deepEqual(d.usage.upstreams.map(x=>x.calls),[1,2]);
+  const html = await (await fetch(base+page+'?tab=recent')).text();
+  for(const s of ['官方剩余额度','限额错误','<th>上游</th>','OpenCode','New API']) assert.ok(html.includes(s),s);
+  assert.doesNotMatch(html+JSON.stringify(d),/company-1234|go-secret/);
+  // 2026-12-16d：页头的"实时并发"一行挪进了用量页两张图例的"并发"一栏（按模型 = 在途请求数；按组 = 正在用的 key × 在途数；合计 = 全部）
+  const usage = await (await fetch(base+page)).text(), tables = [...usage.matchAll(/<table class="ut">[\s\S]*?<\/table>/g)].map(m => m[0]);
+  const cells = t => [...t.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map(m => [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1].replace(/<[^>]+>/g, ''))).filter(r => r.length);   // 每一行的格子（纯文字），表头那行不要
+  assert.ok(!html.includes('实时并发') && !html.includes('<span class="sk">会话分流</span>') && html.includes('<section class="side"><div class="srow" title="夜间规则') && html.includes('<span class="sk">夜间规则</span><span class="sv">关</span>') && tables.length === 2);   // 这个测试没开 会话分流：页头右侧那一块只剩"夜间规则"一行（2026-12-16h：有 opencode 上游就有这一行；这个测试把它关着，所以写"关"）
+  assert.ok(tables[1].includes('<th class="n" title="当前并发：此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计">并发</th><th class="n">其中兜底</th>'));
+  assert.ok(tables[0].includes('<th class="n">占比</th><th title="当前并发：这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计">并发</th><th class="n">峰值 / 10 分钟</th>'));
+  assert.deepEqual(cells(tables[0]).map(r => r.slice(1, 6)), [['opencode/a', '2', '$0.02', '66.7%', '#1(…cret)×1'], ['a', '1', '$0.01', '33.3%', '#1(…1234)×1'], ['合计', '3', '$0.03', '100%', '2']]);   // 行的顺序 = 第一次出现的顺序（先成功的是 OpenCode 上的 Flash）
+  assert.match(tables[0], /<td class="lv"><span class="lk"><span class="k" style="border-color:#[0-9a-f]{6};color:#[0-9a-f]{6}">#1\(…1234\)<\/span><span class="kn" title="当前并发">×1<\/span><\/span><\/td>/);   // key 标签（key 池里的固定颜色）+ 它的在途数，一对不拆开
+  assert.deepEqual(cells(tables[1]).map(r => [r[1].replace(/(熔断中|503 暂不请求)$/, ''), r[4], r[5]]), [['deepseek-v4.1-flash', '66.7%', '1'], ['glm-5.4', '33.3%', '1'], ['合计', '100%', '2']]);   // 模型名后面可能跟着当前状态的标记（熔断中），去掉再比
+  ac.abort();assert.equal(await a,'AbortError');
+  await wait(()=>held[0].destroyed);
+  held[1].end('{}');assert.equal(await b,200);
+  await wait(async()=>!(await state()).inFlight);
+  assert.deepEqual((await state()).concurrency,{keys:{},models:{},upstreams:{}});
+  const idle = [...(await (await fetch(base+page)).text()).matchAll(/<table class="ut">[\s\S]*?<\/table>/g)].map(m => cells(m[0]));
+  assert.deepEqual([idle[0].map(r => r[5]), idle[1].map(r => r[5])], [['', '', '0'], ['', '', '0']]);   // 没有在途请求：各行留空，两张表的合计都是 0
+  console.log('PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI');
+} finally {
+  child.kill(); main.close();go.close();main.closeAllConnections();go.closeAllConnections();
+}

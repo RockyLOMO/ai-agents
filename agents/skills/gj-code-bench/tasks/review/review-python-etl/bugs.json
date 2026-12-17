@@ -1,0 +1,432 @@
+[
+  {
+    "id": "float-money",
+    "line": 15,
+    "also": [
+      139
+    ],
+    "desc": "用 float 计算金额：float(amount) * 100 有二进制浮点误差，19.99 会得到 1998 而不是 1999；应该用 Decimal(amount) 或按小数点拆分字符串",
+    "keys": [
+      "浮点",
+      "float",
+      "精度",
+      "二进制",
+      "decimal",
+      "误差",
+      "19.99",
+      "丢失",
+      "精确",
+      "int(float",
+      "round"
+    ]
+  },
+  {
+    "id": "bankers-rounding",
+    "line": 20,
+    "also": [],
+    "desc": "round() 是银行家舍入（四舍六入五成双）：1250 分的手续费 2.5 会被舍成 2 而不是 3，不符合「恰好半分时进位」；应该用 Decimal 的 ROUND_HALF_UP 或整数运算 (n * 2 + 500) // 1000",
+    "keys": [
+      "银行家",
+      "banker",
+      "half even",
+      "half-even",
+      "half_even",
+      "halfeven",
+      "half-up",
+      "halfup",
+      "half up",
+      "to even",
+      "ties to even",
+      "round half",
+      "round_half_up",
+      "四舍六入",
+      "五成双",
+      "成双",
+      "偶数",
+      "四舍五入",
+      "0.5",
+      "舍入",
+      "进位"
+    ]
+  },
+  {
+    "id": "strip-charset",
+    "line": 25,
+    "also": [],
+    "desc": "str.strip(\"ORDER-\") 的参数是字符集合而不是前缀：会把开头连续出现的 O、R、D、E、- 都删掉，商户号以 D2026、E001 开头时首字母被误删；应该用 removeprefix(\"ORDER-\")",
+    "keys": [
+      "字符集",
+      "字符集合",
+      "字符的集合",
+      "集合",
+      "strip",
+      "前缀",
+      "prefix",
+      "removeprefix",
+      "startswith",
+      "逐字符",
+      "逐个",
+      "误删",
+      "charset",
+      "character set",
+      "lstrip"
+    ]
+  },
+  {
+    "id": "is-string",
+    "line": 36,
+    "also": [],
+    "desc": "用 is 比较字符串：is 比较的是对象身份（标识），json.loads 解析出来的字符串不保证和字面量是同一个对象，结果恒为 False；应该用 ==",
+    "keys": [
+      "is 比较",
+      "用 is",
+      "is 运算",
+      "is 判断",
+      "instead of is",
+      "而非 is",
+      " is ",
+      "标识",
+      "identity",
+      "同一对象",
+      "同一个对象",
+      "驻留",
+      "intern",
+      "对象身份",
+      "引用",
+      "使用 ==",
+      "用 ==",
+      "改为 =="
+    ]
+  },
+  {
+    "id": "decimal-vs-float",
+    "line": 42,
+    "also": [],
+    "desc": "Decimal 和 float 比较是按精确值比的：Decimal(\"0.0006\") 与 float 0.0006 不相等，条件永远为 False；应该和 Decimal(\"0.0006\") 比较",
+    "keys": [
+      "decimal",
+      "float",
+      "混用",
+      "精确值",
+      "精确",
+      "不相等",
+      "永远",
+      "恒为",
+      "浮点",
+      "二进制",
+      "0.0006"
+    ]
+  },
+  {
+    "id": "naive-datetime-tz",
+    "line": 47,
+    "also": [
+      169
+    ],
+    "desc": "datetime.fromtimestamp 不带 tz 时用的是容器的本地时区（UTC），不是北京时间，北京时间 0 点到 8 点的流水会算到前一天；应该传 tz=timezone(timedelta(hours=8)) 或 ZoneInfo(\"Asia/Shanghai\")",
+    "keys": [
+      "时区",
+      "timezone",
+      "utc",
+      "fromtimestamp",
+      "本地时区",
+      "本地时间",
+      "容器",
+      "北京时间",
+      "zoneinfo",
+      "tz",
+      "naive",
+      "东八区",
+      "八小时",
+      "8 小时",
+      "+8",
+      "时差"
+    ]
+  },
+  {
+    "id": "range-off-by-one",
+    "line": 53,
+    "also": [],
+    "desc": "range 的终点写成了 len(keys) - BATCH_SIZE：最后不足一批（或恰好一批）的订单号没有落到任何一批里，条数不超过 BATCH_SIZE 时一批都没有；应该是 range(0, len(keys), BATCH_SIZE)",
+    "keys": [
+      "差一",
+      "off-by-one",
+      "off by one",
+      "offbyone",
+      "最后一批",
+      "最后不足",
+      "尾部",
+      "批次",
+      "分批",
+      "遗漏",
+      "漏掉",
+      "丢失",
+      "range",
+      "没有覆盖",
+      "截断",
+      "batch_size",
+      "终点",
+      "空列表",
+      "一批都没有"
+    ]
+  },
+  {
+    "id": "sql-concatenation",
+    "line": 61,
+    "also": [
+      63
+    ],
+    "desc": "用字符串拼接构造 SQL：订单号里带单引号就会破坏语句（SQL 注入），应该用参数化查询 / 占位符，由调用方绑定参数",
+    "keys": [
+      "注入",
+      "injection",
+      "拼接",
+      "参数化",
+      "参数化查询",
+      "占位符",
+      "预编译",
+      "预处理",
+      "转义",
+      "sql",
+      "绑定参数",
+      "placeholder",
+      "单引号",
+      "引号",
+      "恶意"
+    ]
+  },
+  {
+    "id": "divmod-negative",
+    "line": 68,
+    "also": [],
+    "desc": "divmod 对负数是向下取整：divmod(-250, 100) = (-3, 50)，-250 分会被格式化成 -3.50 而不是 -2.50；应该先取绝对值再拆分",
+    "keys": [
+      "负数",
+      "负值",
+      "divmod",
+      "向下取整",
+      "向下",
+      "floor",
+      "向零",
+      "取整方向",
+      "符号",
+      "绝对值",
+      "abs",
+      "-2.50",
+      "-3.50",
+      "取模",
+      "整除",
+      "余数"
+    ]
+  },
+  {
+    "id": "shallow-copy-shared-list",
+    "line": 74,
+    "also": [
+      75
+    ],
+    "desc": "dict(order) 是浅拷贝：merged[\"tags\"] 和 order[\"tags\"] 是同一个列表，extend 会把原订单的标签也改掉；应该用 copy.deepcopy(order)，或者 merged[\"tags\"] = order[\"tags\"] + patch[\"tags\"]",
+    "keys": [
+      "浅拷贝",
+      "浅复制",
+      "shallow",
+      "deepcopy",
+      "深拷贝",
+      "深复制",
+      "嵌套",
+      "同一个列表",
+      "同一个对象",
+      "共享",
+      "引用",
+      "copy.copy",
+      "副本",
+      "extend",
+      "原字典",
+      "原对象",
+      "原订单"
+    ]
+  },
+  {
+    "id": "class-attribute-mutable",
+    "line": 82,
+    "also": [
+      84
+    ],
+    "desc": "diffs = [] 写成了类属性：所有 DailyReport 实例共用同一个列表，不同对账日的差异行会串到一起；应该在 __init__ 里写 self.diffs = []",
+    "keys": [
+      "类属性",
+      "class attribute",
+      "class-level",
+      "classlevel",
+      "类级别",
+      "定义在类上",
+      "共享",
+      "共用",
+      "所有实例",
+      "实例之间",
+      "多个实例",
+      "实例变量",
+      "__init__",
+      "self.diffs",
+      "实例属性",
+      "串到"
+    ]
+  },
+  {
+    "id": "bare-except",
+    "line": 101,
+    "also": [],
+    "desc": "裸 except 会捕获所有异常（包括 KeyError、KeyboardInterrupt），把 docstring 要求抛给调用方的异常也吞掉了；应该只捕获 ValueError",
+    "keys": [
+      "裸 except",
+      "裸except",
+      "bare except",
+      "bare",
+      "except:",
+      "baseexception",
+      "捕获所有",
+      "所有异常",
+      "过宽",
+      "太宽",
+      "范围过大",
+      "范围太宽",
+      "keyboardinterrupt",
+      "systemexit",
+      "异常被吞",
+      "吞掉",
+      "valueerror",
+      "exception",
+      "只捕获",
+      "具体的异常"
+    ]
+  },
+  {
+    "id": "return-in-finally",
+    "line": 113,
+    "also": [],
+    "desc": "finally 里的 return 会把 try 块里抛出的异常直接丢掉：调用方拿到半截索引却以为成功了（Python 3.14 起还是语法错误）；应该删掉 finally 里的 return",
+    "keys": [
+      "finally",
+      "吞",
+      "丢弃",
+      "抑制",
+      "掩盖",
+      "覆盖",
+      "syntaxwarning",
+      "语法警告",
+      "语法错误",
+      "syntaxerror",
+      "半截",
+      "return in"
+    ]
+  },
+  {
+    "id": "generator-exhausted",
+    "line": 119,
+    "also": [
+      120,
+      122
+    ],
+    "desc": "生成器只能迭代一次：sum(1 for _ in paid) 已经把它耗尽，后面的 for tx in paid 一条也取不到，结果永远是空字典；应该先用 list() 物化",
+    "keys": [
+      "生成器",
+      "generator",
+      "耗尽",
+      "耗空",
+      "消耗",
+      "只能迭代一次",
+      "只能遍历一次",
+      "遍历一次",
+      "迭代一次",
+      "一次性",
+      "迭代器",
+      "iterator",
+      "exhaust",
+      "消费",
+      "惰性",
+      "空字典",
+      "用列表",
+      "list(",
+      "取不到",
+      "为空",
+      "已经遍历",
+      "第二次"
+    ]
+  },
+  {
+    "id": "zip-truncation",
+    "line": 130,
+    "also": [
+      136
+    ],
+    "desc": "zip 按最短的序列截断：两边条数不同时多出来的订单 / 流水被静默丢掉，也没有按 docstring 抛 ValueError；应该先比较长度，或用 zip(..., strict=True)",
+    "keys": [
+      "zip",
+      "截断",
+      "strict",
+      "长度",
+      "最短",
+      "较短",
+      "不等",
+      "不一致",
+      "条数",
+      "条数不同",
+      "多出来",
+      "丢弃",
+      "丢掉",
+      "valueerror",
+      "没有抛",
+      "未抛",
+      "静默"
+    ]
+  },
+  {
+    "id": "late-binding-closure",
+    "line": 147,
+    "also": [],
+    "desc": "列表推导式里的 lambda 是晚绑定的：所有校验函数都引用循环结束后的 limit（最后一个值）；应该用默认参数 limit=limit 或 functools.partial",
+    "keys": [
+      "闭包",
+      "closure",
+      "晚绑定",
+      "延迟绑定",
+      "late binding",
+      "late-binding",
+      "latebinding",
+      "自由变量",
+      "循环变量",
+      "循环结束后",
+      "最后一个",
+      "最后一次",
+      "lambda",
+      "绑定",
+      "partial",
+      "捕获"
+    ]
+  },
+  {
+    "id": "mutable-default-argument",
+    "line": 155,
+    "also": [],
+    "desc": "seen=set() 是可变默认参数：默认值只在函数定义时创建一次，多次调用之间共用同一个集合，后一批流水会被误判为「已处理过」；应该写 seen=None，函数体里再创建",
+    "keys": [
+      "可变默认参数",
+      "可变对象",
+      "默认参数",
+      "默认值",
+      "mutable",
+      "default argument",
+      "default parameter",
+      "调用之间",
+      "多次调用",
+      "共用",
+      "共享",
+      "共享同一个",
+      "同一个集合",
+      "残留",
+      "只创建一次",
+      "定义时",
+      "none"
+    ]
+  }
+]

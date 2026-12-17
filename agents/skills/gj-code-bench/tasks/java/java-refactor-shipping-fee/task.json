@@ -1,0 +1,17 @@
+{
+  "title": "重构：运费计算 ShippingFee（行为不变）",
+  "kind": "refactor",
+  "difficulty": "中偏难",
+  "file_name": "ShippingFee.java",
+  "class_name": "ShippingFee",
+  "rules": {
+    "max_method_lines": 25,
+    "max_nesting": 3,
+    "max_complexity": 10,
+    "no_dup_blocks": true,
+    "must_not_contain": ["85", "18", "2.5", "12", "8", "25"],
+    "banned_patterns": ["new\\s+BigDecimal\\(\\s*\\d"],
+    "min_methods": 5
+  },
+  "about": "起始代码是一个 139 行的静态方法：嵌套 5 层、圈复杂度 43、3 处复制粘贴、到处是魔数。行为规则见题面（地区运价表 × 续重向上取整 × 两档超重附加费 × 大件费 × 四档会员权益），题面的示例表和回归用例的期望值都是用重构前的实现跑出来的。隐藏用例 = 把重构前的实现原样抄进 Tests.java 当对照（2 万组固定种子的随机输入 + 4 地区 × 14 种重量 × 大件 × 等级的全组合网格，含抛异常的输入和 scale 必须为 2）+ 12 条结构规则用例（每个方法 ≤ 25 行、嵌套 ≤ 3、圈复杂度 ≤ 10、无重复块、6 个魔数不得以数值字面量出现、禁止 new BigDecimal(数字)、方法数 ≥ 5）。坑：must_not_contain 连常量定义里的字面量也算，所以金额必须用字符串构造；续重是向上取整；金卡 / 黑卡只对「首重费 + 超重附加费」打折；黑卡在偏远 / 海外、或者是大件时并不免运费。glm-5.4 不开思考试测 1.000（用了 437 秒）。"
+}

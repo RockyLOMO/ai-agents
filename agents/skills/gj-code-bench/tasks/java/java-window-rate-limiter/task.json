@@ -1,0 +1,8 @@
+{
+  "title": "按 key 的滑动窗口限流器 SlidingWindowRateLimiter",
+  "kind": "spec",
+  "difficulty": "中偏难",
+  "file_name": "SlidingWindowRateLimiter.java",
+  "class_name": "SlidingWindowRateLimiter",
+  "about": "滑动窗口日志（sliding window log）：左开右闭 (now - windowMillis, now]、permits 累加、permits > limit 直接拒绝不记账、被拒绝的不记账、remainingPermits 不改状态、可注入时钟。坑：边界差一（恰好 now - windowMillis 的记录已滑出）、固定窗口代替滑动窗口、用了 ConcurrentHashMap 但「检查 + 记账」没加锁导致并发多放行、记录不清理导致 20 万次调用超时。18 个用例：随机对照（保留全部记录从头扫）+ 任意窗口内放行总数不超过 limit 的硬保证检查；并发用例用 CyclicBarrier 让 16 个线程同时申请、断言放行次数恰好等于 limit。错误答案：不加锁、固定窗口、边界包含旧请求、记录不清理（性能）。"
+}

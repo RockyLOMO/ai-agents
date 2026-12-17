@@ -1,0 +1,19 @@
+# .ai-agents 索引
+
+给后续 agent 复用的资料：排障方法、验证脚本、决策背景、交接说明。动手前先看这张表，再按关键词搜项目；同一主题更新原文件，不另起一篇。
+一次性的草稿、探测脚本、原始日志放 `%TEMP%\ai\YYYYMMDD\任务名\`，不进这里。本目录里的脚本和文档**不含任何 key / 口令**（凭据只在 `D:\home\.envKeys\`）。
+
+| 主题 | 什么时候看 | 资料 |
+|---|---|---|
+| 当前交接状态 | 新会话接续或查看最新里程碑、约束与已改文件 | [handoff.md](handoff.md) |
+| relay-dashboard：部署与回滚 | 要改代理脚本或配置、换 build 上线、回滚、SSH 到 AnZhi-PC、线上出问题时先看什么 | [relay-dashboard/部署与回滚.md](relay-dashboard/部署与回滚.md) |
+| relay-dashboard：测试 | 改了脚本之后要跑哪些套件、怎么跑、各套件测什么、应该多少项通过 | [relay-dashboard/测试套件.md](relay-dashboard/测试套件.md) |
+| relay-dashboard：新 key 与 key 池 | 用户给了新 key / 新分组 / 新备注，要验证、入池、改 `keys.json` | [relay-dashboard/新key与key池.md](relay-dashboard/新key与key池.md) |
+
+脚本在 [relay-dashboard/scripts/](relay-dashboard/scripts/)，历史版本（回滚用）在 [relay-dashboard/builds/](relay-dashboard/builds/)。开发母本在 `D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs`。AnZhi-PC 运行目录是 `D:\relay-dashboard`（与 `D:\rx-mimic` 同级，不走 Syncthing）。
+
+已有的项目文档（不重复写，只链接）：
+
+- `D:\projs\ai-agents\relay-dashboard\README.md`：代理的用法、配置、查询页面、性能实测。线上那份是发布时拷过去的副本。
+- `D:\projs\ai-agents\relay-dashboard\private\relay-retry-key-pool.md`：key 池汇总、每个 key 的情况、演进时间线（**含明文 key**，只在本机；不要贴到聊天 / 日志，不要外发）。
+- `D:\home\.app\AGENTS.md`：`.app` 目录的约定（同步、忽略规则、跨设备重放）。代理运行目录已经不在这里。

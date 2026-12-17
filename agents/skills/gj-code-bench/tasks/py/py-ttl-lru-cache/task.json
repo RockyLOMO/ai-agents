@@ -1,0 +1,6 @@
+{
+  "title": "带过期时间的线程安全 LRU 缓存 TtlLruCache",
+  "kind": "spec",
+  "difficulty": "中偏难",
+  "about": "TTL + LRU + 并发加载合并（single flight）。规则多且互相牵连：过期边界（clock() >= expire 即过期）、get 只刷新最近使用不延长过期、先淘汰过期项再淘汰 LRU、in / len / 未命中不算使用、stats 口径、get_or_load 同 key 只加载一次且异常原样传给所有等待者、不同 key 不阻塞、性能上不能全量扫描。22 个用例：随机对照（朴素模型）、5 个并发用例用 Barrier / Event / 慢 hash key 控制时序，不靠 sleep 猜。错误答案：完全不加锁、不合并并发加载、FIFO、get 不刷新最近使用、过期边界差一、不优先淘汰过期项、每次淘汰都全量扫描找过期项（性能）。glm-5.4 不开思考的试测 1.000，题面没有歧义。"
+}

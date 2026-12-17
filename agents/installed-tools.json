@@ -1,0 +1,1366 @@
+﻿{
+  "tools": [
+    {
+      "name": "kibana-test-sid",
+      "type": "env-key",
+      "purpose": "???? Kibana ???? sid ????.claude/skills/gj-kibana-query??",
+      "path": ".claude/skills/gj-kibana-query/kibana-cookies-test.txt",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-07-16",
+      "notes": "test(log-test, 7.5.0)?? --env test --seed ??/???Set-Cookie ??????????(401/403)?????? sid?????????????"
+    },
+    {
+      "name": "kibana-prod-sid",
+      "type": "env-key",
+      "purpose": "???? Kibana ???? sid ????.claude/skills/gj-kibana-query??",
+      "path": ".claude/skills/gj-kibana-query/kibana-cookies-prod.txt",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-07-31",
+      "notes": "prod(log, 7.14.2)?? --env prod --seed ??/???prod ???? sid????????? /internal/bsearch?????????????"
+    },
+    {
+      "name": "kibana-stage-sid",
+      "type": "env-key",
+      "purpose": "???? Kibana ???? sid ????.claude/skills/gj-kibana-query??",
+      "path": ".claude/skills/gj-kibana-query/kibana-cookies-stage.txt",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-08-10",
+      "notes": "stage(log-stage, 7.5.0)?? --env stage --seed ??/???? test ?? esearch ??(timeout 60s)?Set-Cookie ??????????(401/403)?????? sid?????????????"
+    },
+    {
+      "name": "kibana-login",
+      "type": "env-key",
+      "purpose": "Kibana ?????gj-kibana-query --login ?? / stage Basic ??????????",
+      "path": "D:\\home\\.envKeys\\gj.json",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-09-11",
+      "notes": "gj.json ?? \"kibana\" ??{env: \"user:pass\"}?? apollo ????????2026-10-09 ?????? --login ????????????stage 7.5 ?? /api/security/v1/login ????+ stage Basic ??????????????? kibana-test-login.txt ????????????????????"
+    },
+    {
+      "name": "dotnet-sdk-8",
+      "type": "shell",
+      "purpose": "?? .NET 8 SDK?????? scrollshot ?? C# ??",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\dotnet8-sdk\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\dotnet8-sdk\\current\\dotnet.exe",
+      "version": "8.0.427",
+      "source": "Scoop versions/dotnet8-sdk",
+      "installedBy": "agent",
+      "installedAt": "2026-11-04",
+      "verifyCommand": "dotnet --version",
+      "userEnv": {
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\dotnet8-sdk\\current",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "DOTNET_ROOT",
+            "value": "D:\\home\\.app\\scoop\\apps\\dotnet8-sdk\\current",
+            "action": "set"
+          }
+        ],
+        "modified": true
+      },
+      "notes": "?????????????????? PATH??????????????????????"
+    },
+    {
+      "name": "libredwg",
+      "type": "shell",
+      "purpose": "DWG/DXF ?????dwg2dxf?dwg2SVG?dwglayers?dwggrep ??",
+      "installPath": "D:\\home\\.app\\libredwg",
+      "binPath": "D:\\home\\.app\\libredwg\\dwg2dxf.exe",
+      "version": "0.14.8464",
+      "source": "github LibreDWG/libredwg releases",
+      "installedBy": "agent",
+      "installedAt": "2026-07-23",
+      "verifyCommand": "dwg2dxf --version",
+      "userEnv": {
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\libredwg",
+            "action": "append-if-missing"
+          }
+        ],
+        "modified": true
+      },
+      "notes": "?????????????????? PATH??????????????????????"
+    },
+    {
+      "name": "rclone",
+      "type": "shell",
+      "purpose": "???? union + ????????/????",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\rclone\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\rclone\\current\\rclone.exe",
+      "version": "1.76.0",
+      "source": "Scoop main/rclone",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "rclone version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\shims",
+            "action": "existing"
+          },
+          {
+            "name": "RCLONE_CONFIG",
+            "value": "C:\\Users\\Youfan-PC\\AppData\\Roaming\\rclone\\rclone.conf",
+            "action": "set"
+          }
+        ]
+      },
+      "notes": "Active Scoop rclone 1.76.0; authoritative config remains %APPDATA%\\rclone\\rclone.conf via user RCLONE_CONFIG; VFS caches in D:\\home\\.app\\scoop\\persist\\rclone; old installation sent to Recycle Bin on 2026-10-19",
+      "updatedAt": "2026-11-17",
+      "lastValidation": "2026-11-17: Scoop targeted update; executable version verified; existing private config retained."
+    },
+    {
+      "name": "openlist",
+      "type": "app",
+      "purpose": "?????? WebDAV???? cookie ????/??/????",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\openlist\\current",
+      "source": "Scoop main/openlist",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\openlist\\current\\openlist.exe",
+      "version": "4.2.7",
+      "verifyCommand": "openlist version",
+      "notes": "Active Scoop OpenList 4.2.7; data/logs in D:\\home\\.app\\scoop\\persist\\openlist; custom scripts in D:\\home\\.app\\tools\\vdisk-autostart; old installation sent to Recycle Bin on 2026-10-19",
+      "updatedAt": "2026-11-17",
+      "lastValidation": "2026-11-17: 4.2.9 failed runtime checks with SQLite lock/transaction errors; reset to retained 4.2.7, health and working-backend reads verified."
+    },
+    {
+      "name": "vdisk-accounts",
+      "type": "env-key",
+      "purpose": "???????? token ?????OpenList/Drime/Koofr/??/??/??/139??",
+      "path": "D:\\home\\.envKeys\\vdisk-accounts.json",
+      "source": "user-provided",
+      "installedBy": "agent",
+      "installedAt": "2026-08-21",
+      "notes": "????????????? stub ????????OneDrive ?? rclone.conf OAuth????/139 ?? H:/Z:?? openlist-admin.txt / baidu-tokens.json / aliyun-tokens.json ??????"
+    },
+    {
+      "name": "mm-ai-hm-prod-apikeys-backup",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\mm-ai-hm-prod-apikeys-20260915.json",
+      "purpose": "mm-ai-hm ???? ai_model_key ???????api_key ??????????????",
+      "installedAt": "2026-09-15"
+    },
+    {
+      "name": "libreoffice",
+      "type": "app",
+      "purpose": "pptx/pdf headless ?????tech-pitch skill PNG ????????",
+      "installPath": "D:\\home\\.app-dev\\libreoffice",
+      "version": "26.2.6.3",
+      "source": "official",
+      "installedBy": "agent",
+      "installedAt": "2026-09-19",
+      "verifyCommand": "D:\\home\\.app-dev\\libreoffice\\program\\soffice.com --version",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "Official LibreOffice deployment in D:\\home\\.app-dev; PDF tools use Scoop-managed Poppler through the Scoop shims."
+    },
+    {
+      "name": "android-sdk-wow-build-components",
+      "type": "shell",
+      "installPath": "D:\\home\\.app-dev\\android-sdk",
+      "purpose": "WoW Mobile Android ?????NDK 24.0.8215888?CMake 3.22.1?Platform 34?Build Tools 30.0.3 ?? 34.0.0",
+      "version": "NDK 24.0.8215888 / CMake 3.22.1",
+      "source": "Android SDK Manager",
+      "installedBy": "agent",
+      "installedAt": "2026-10-03",
+      "binPath": "D:\\home\\.app-dev\\android-sdk\\platform-tools",
+      "verifyCommand": "adb version",
+      "notes": "SDK moved 2026-10-14; adb platform-tools 37.0.0-14910828; existing NDK/CMake version field retained."
+    },
+    {
+      "binPath": "/srv/wow/web/venv/bin",
+      "type": "python-venv",
+      "host": "192.168.31.4",
+      "installedAt": "2026-10-04",
+      "purpose": "???? Flask/Gunicorn ??????",
+      "installPath": "/srv/wow/web/venv",
+      "installedBy": "agent",
+      "source": "PyPI",
+      "version": "Python 3.12.3; Flask 3.1.3; Gunicorn 26.2.0",
+      "name": "old-dream-web-venv"
+    },
+    {
+      "installedAt": "2026-10-04",
+      "installedBy": "agent",
+      "type": "env-key",
+      "purpose": "???????? OWNER ????",
+      "name": "old-dream-website-owner",
+      "source": "local-generated",
+      "path": "D:\\home\\.envKeys\\wow\\old-dream-website-owner.txt"
+    },
+    {
+      "name": "certbot-rssServer",
+      "type": "shell",
+      "host": "202.91.34.9",
+      "purpose": "?????? Let's Encrypt ?????????? (wow.1gh.net)",
+      "installPath": "/usr/bin/certbot",
+      "binPath": "/usr/bin/certbot",
+      "version": "3.1.0",
+      "source": "official EPEL (Rocky Linux 9)",
+      "installedBy": "agent",
+      "installedAt": "2026-10-06",
+      "verifyCommand": "certbot --version",
+      "notes": "Rocky Linux 9.7 EPEL ???????? certbot-renew.timer ???????? pre_hook ?? post_hook"
+    },
+    {
+      "name": "diagnostic-upload-web-tests",
+      "type": "project-temp",
+      "installPath": "T:\\TEMP\\ai\\20261011\\diagnostic-upload-web\\venv",
+      "purpose": "???????? pytest ????????????",
+      "installedAt": "2026-10-11",
+      "installedBy": "agent",
+      "source": "PyPI requirements-dev.txt",
+      "notes": "Temporary test venv retained: cleanup rejected by automatic approval policy; no PATH or system environment changes"
+    },
+    {
+      "name": "wow-network-diagnostic-upload",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\wow\\network-diagnostic-upload.json",
+      "purpose": "Reproducible diagnostic client build input; upload-only capability, no administrator access",
+      "installedAt": "2026-10-12"
+    },
+    {
+      "name": "old-dream-launcher-query",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\wow\\launcher-endpoint.json",
+      "purpose": "????????????????",
+      "installedBy": "agent",
+      "installedAt": "2026-10-12"
+    },
+    {
+      "name": "caddy-wow-endpoint-gateway",
+      "type": "app",
+      "host": "202.91.34.9",
+      "installPath": "/opt/wow-endpoint-gateway",
+      "purpose": "OldDream fixed RSS endpoint HTTPS gateway on TCP 9443; exact query path only",
+      "version": "2.11.7",
+      "source": "official github caddyserver/caddy release; asset SHA256 and release SHA512 verified",
+      "installedBy": "agent",
+      "installedAt": "2026-10-12",
+      "verifyCommand": "/opt/wow-endpoint-gateway/caddy version",
+      "notes": "DynamicUser service, dedicated certificate-read group, no PATH changes; reused f-li.cn certificate requires secure resync after house renewal"
+    },
+    {
+      "name": "rufus",
+      "type": "app",
+      "purpose": "?? ISO ????????SystemRescue ?????? Windows ????",
+      "installPath": "D:\\home\\.app\\rufus",
+      "version": "4.15",
+      "source": "official github pbatard/rufus release",
+      "installedBy": "agent",
+      "installedAt": "2026-10-12",
+      "verifyCommand": "Get-AuthenticodeSignature D:\\home\\.app\\rufus\\rufus-4.15p.exe",
+      "notes": "?????? PATH?SHA256 84c8a437f8af89257524478489e5c85f1edf25f761d299e2bcde46ac0afbe106???? Akeo Consulting ??"
+    },
+    {
+      "name": "huawei-battery-control",
+      "type": "app",
+      "purpose": "??/????????????????????????? EC ????",
+      "installPath": "D:\\home\\.app\\tools\\HuaweiBatteryControl",
+      "version": "1.1",
+      "source": "github AceDroidX/HuaweiBatteryControl releases",
+      "installedBy": "agent",
+      "installedAt": "2026-10-13",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "???????? D:\\home\\.app\\tools???? PATH??????????"
+    },
+    {
+      "name": "honor-pc-helper",
+      "type": "app",
+      "purpose": "???? MagicBook ??????????????/????/????/??????????????",
+      "installPath": "D:\\home\\.app\\tools\\Honor-PC-Helper",
+      "version": "1.13.5",
+      "source": "github Wintego/Honor-PC-Helper releases",
+      "installedBy": "agent",
+      "installedAt": "2026-10-16",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "?????GUI???????????? BIOS WMI?????????????????????? PATH"
+    },
+    {
+      "name": "bitvise-certificate-sync-credential",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\bitvise-certificate-sync.json",
+      "purpose": "rssClient??Bitvise??Windows Nginx????????",
+      "installedBy": "agent",
+      "installedAt": "2026-10-14"
+    },
+    {
+      "name": "frp",
+      "type": "app",
+      "purpose": "frpc/frps 内网穿透核心程序与客户端配置守护（各端开机计划任务）",
+      "installPath": "D:\\home\\.envKeys\\frp",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "notes": "各主机配置统一收敛至 D:\\home\\.envKeys\\frp\\<计算机名>（如 021-JA-MP24GGE5 / wtg、Xsy-PC、Youfan-PC、AnZhi-PC 等）；各机分别通过计划任务开机启动对应脚本，日志重定向至临时目录 %TEMP%\\frp。"
+    },
+    {
+      "name": "psutil-ffmpeg-link-check-temp",
+      "type": "project-temp",
+      "installPath": "T:\\TEMP\\ai\\20261014\\ffmpeg-link-cleanup\\deps",
+      "purpose": "Read current Home Hub process PATH before retiring compatibility link",
+      "installedAt": "2026-10-14"
+    },
+    {
+      "name": "lenovo-battery-control",
+      "type": "app",
+      "purpose": "ThinkPad X270 ???????????????65%-70%??????100%??????",
+      "installPath": "D:\\home\\.app\\tools\\LenovoBatteryControl",
+      "binPath": "D:\\home\\.app\\tools\\LenovoBatteryControl\\LenovoBatteryControl.bat",
+      "version": "1.0.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-10-15",
+      "verifyCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\home\\.app\\tools\\LenovoBatteryControl\\ShowStatus.ps1",
+      "notes": "???????? D:\\home\\.app\\tools???? PATH???? Lenovo PM Service (IBMPMSVC)"
+    },
+    {
+      "name": "cjk-console",
+      "type": "app",
+      "purpose": "Windows ??????CMD & PowerShell?CJK ???? UTF-8 ????????",
+      "installPath": "D:\\home\\.app\\tools\\cjk-console",
+      "version": "1.0.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-10-15",
+      "verifyCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\home\\.app\\tools\\cjk-console\\setup-cjk-console.ps1",
+      "notes": "?????????? MS Gothic???? 65001?CMD AutoRun?PowerShell Profile ?? GDI FontLink"
+    },
+    {
+      "name": "display-switch",
+      "type": "app",
+      "purpose": "????????????????????/??/????",
+      "installPath": "D:\\home\\.app\\tools\\DisplaySwitch.bat",
+      "version": "1.0.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-10-16",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "???????? D:\\home\\.app\\tools???? PATH???????? DisplaySwitch.exe"
+    },
+    {
+      "name": "claude-cli-sync",
+      "type": "app",
+      "purpose": "Claude CLI ?? CloudCLI Web ???????????????? Web ??",
+      "installPath": "D:\\home\\.app\\ai\\claude",
+      "binPath": "D:\\home\\.app\\claude\\ClaudeWeb.bat",
+      "version": "1.0.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-10-16",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "位于 D:\\home\\.app\\ai\\claude；包含 ClaudeWeb.bat、setup.bat、settings.json 模板及相关脚本与技能同步"
+    },
+    {
+      "name": "wow-network-transport-build-runtime",
+      "type": "app",
+      "installPath": "D:\\home\\.app\\wow-network-transport\\hy2-2.13.0-sing-1.14.3",
+      "purpose": "????????????????Hysteria2 2.13.0?sing-box 1.14.3???Wintun0.14.1??PATH??",
+      "source": "official GitHub releases and wintun.net",
+      "version": "Hysteria2 2.13.0; sing-box 1.14.3; Wintun 0.14.1",
+      "installedBy": "agent",
+      "installedAt": "2026-10-16"
+    },
+    {
+      "name": "install-chinese-lang-calendar",
+      "type": "app",
+      "purpose": "Win10 简体中文/新加坡语言基础包(Language.Basic)安装、时间格式(yyyy-MM-dd HH:mm)与任务栏简体农历一键配置脚本",
+      "installPath": "D:\\home\\.app\\tools\\安装中文基础包(以管理员身份运行).bat",
+      "version": "1.0.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "userEnv": {
+        "modified": false
+      },
+      "notes": "位于 D:\\home\\.app\\tools；未加入 PATH；运行需管理员权限"
+    },
+    {
+      "name": "claude",
+      "type": "shell",
+      "purpose": "Claude CLI (Claude Code) 命令行终端 AI 辅助编程套件",
+      "installPath": "C:\\Users\\Rxf\\.local\\bin",
+      "binPath": "C:\\Users\\Rxf\\.local\\bin\\claude.exe",
+      "version": "2.1.332",
+      "source": "official (claude.ai/install.cmd)",
+      "installedBy": "agent",
+      "installedAt": "2026-11-28",
+      "verifyCommand": "claude --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "C:\\Users\\Rxf\\.local\\bin",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "已安装至 ~/.local/bin 并加入用户级 PATH；配置位于 ~/.claude",
+      "updatedAt": "2026-10-19",
+      "configPath": "C:\\Users\\Xsy\\.claude\\settings.json"
+    },
+    {
+      "name": "scoop",
+      "type": "shell",
+      "purpose": "Windows 命令行包管理工具",
+      "installPath": "D:\\home\\.app\\scoop",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\scoop.cmd",
+      "version": "0.6.0",
+      "source": "official (get.scoop.sh)",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "scoop --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "SCOOP",
+            "value": "D:\\home\\.app\\scoop",
+            "action": "set"
+          },
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\shims",
+            "action": "replace old root with new root"
+          }
+        ]
+      },
+      "notes": "Scoop 根目录迁移至 D:\\home\\.app\\scoop；用户级 SCOOP 与 PATH 已更新"
+    },
+    {
+      "name": "7zip",
+      "type": "shell",
+      "purpose": "7-Zip 文件压缩、解压和文件管理器",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\7zip\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\7z.exe",
+      "version": "26.04",
+      "source": "Scoop main bucket (official 7-Zip release)",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "7z i",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Scoop 管理；HKCU 右键菜单 DLL 路径已更新到新根目录"
+    },
+    {
+      "name": "putty",
+      "type": "app",
+      "purpose": "SSH/Telnet 客户端及 PuTTY Key Generator",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\putty\\current",
+      "version": "0.85",
+      "source": "Scoop extras bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "D:\\home\\.app\\scoop\\apps\\putty\\current\\putty.exe -V",
+      "notes": "Scoop 管理；PuTTY 会话注册表由当前用户保留"
+    },
+    {
+      "name": "imageglass",
+      "type": "app",
+      "purpose": "图片查看器",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\imageglass\\current",
+      "version": "10.0.6.906",
+      "source": "Scoop extras bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "D:\\home\\.app\\scoop\\apps\\imageglass\\current\\ImageGlass.exe",
+      "notes": "Scoop 管理；持久化 _themes 与 igconfig.json"
+    },
+    {
+      "name": "zettlr",
+      "type": "app",
+      "purpose": "Markdown 编辑器",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\zettlr\\current",
+      "version": "4.9.0",
+      "source": "Scoop extras bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-31",
+      "updatedAt": "2026-11-01",
+      "verifyCommand": "D:\\home\\.app\\scoop\\apps\\zettlr\\current\\Zettlr.exe",
+      "notes": "Scoop app; Markdown file associations registered (.md, .markdown, .mdown, .mkd, .rmd, .qmd)"
+    },
+    {
+      "name": "cc-switch",
+      "type": "app",
+      "purpose": "CC-Switch 桌面应用",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\cc-switch\\current",
+      "version": "4.0.15",
+      "source": "Scoop extras bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "D:\\home\\.app\\scoop\\apps\\cc-switch\\current\\cc-switch.exe",
+      "notes": "Scoop 管理版本 4.0.15；旧 portable 程序目录已移入回收站，用户数据库和设置仍在 C:\\Users\\Youfan-PC\\.cc-switch。"
+    },
+    {
+      "name": "ripgrep",
+      "type": "shell",
+      "purpose": "高性能文本搜索工具",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\ripgrep\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\rg.exe",
+      "version": "15.2.0",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "rg --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Scoop-managed command through the Scoop shims; the old D:\\home\\.shell\\ripgrep directory is in the Recycle Bin and its PATH entry was removed."
+    },
+    {
+      "name": "poppler",
+      "type": "shell",
+      "purpose": "PDF 转换与文本提取工具",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\poppler\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\pdftoppm.exe",
+      "version": "26.09.0-0",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "pdftoppm -v",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Scoop-managed Poppler commands through the Scoop shims; the old D:\\home\\.shell\\poppler directory is in the Recycle Bin and its PATH entry was removed."
+    },
+    {
+      "name": "maven",
+      "type": "shell",
+      "purpose": "Apache Maven 构建工具",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\maven\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\maven\\current\\bin\\mvn.cmd",
+      "version": "3.10.0",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "mvn --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\maven\\current\\bin",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Scoop-managed Maven; the old D:\\home\\.shell\\apache-maven directory is in the Recycle Bin and its PATH entry was removed."
+    },
+    {
+      "name": "cmder",
+      "type": "app",
+      "purpose": "Cmder 终端模拟器",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\cmder\\current",
+      "version": "1.3.25",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "CMDER_ROOT",
+            "value": "D:\\home\\.app\\scoop\\apps\\cmder\\current",
+            "action": "set"
+          },
+          {
+            "name": "ConEmuDir",
+            "value": "D:\\home\\.app\\scoop\\apps\\cmder\\current\\vendor\\conemu-maximus5",
+            "action": "set"
+          }
+        ]
+      },
+      "notes": "桌面快捷方式已创建；旧 config/history/ConEmu 配置和 node_modules 已迁入 Scoop persist，旧程序目录已送入回收站。"
+    },
+    {
+      "name": "notepadplusplus",
+      "type": "app",
+      "purpose": "Notepad++ 文本编辑器",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\notepadplusplus\\current",
+      "version": "8.9.8.1",
+      "source": "Scoop extras bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "桌面快捷方式已创建；原 AppData 配置、会话、快捷键、样式、插件已复制到 Scoop persist；用户级打开命令已指向 Scoop。Program Files 中 NppShell.dll 当前被 Explorer 加载，暂留。"
+    },
+    {
+      "name": "fd",
+      "type": "shell",
+      "purpose": "快速文件名搜索工具",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\fd\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\fd.exe",
+      "version": "10.5.0",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "fd --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "通过 Scoop shims PATH 调用，无额外 PATH 项"
+    },
+    {
+      "name": "pwsh",
+      "type": "shell",
+      "purpose": "PowerShell 7 命令行与脚本环境",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\pwsh\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\pwsh.exe",
+      "version": "7.6.7",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "pwsh -NoLogo -NoProfile -Command \"$PSVersionTable.PSVersion.ToString()\"",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "通过 Scoop shims PATH 调用；Scoop 为 pwsh.exe 创建了开始菜单快捷方式，无额外 PATH 项"
+    },
+    {
+      "name": "python312",
+      "type": "shell",
+      "purpose": "Python 3.12 interpreter and py launcher managed by Scoop",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\python312\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\python312\\current\\python.exe",
+      "version": "3.12.10",
+      "source": "Scoop versions/python312",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "python --version; py --version; py -0p",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\python312\\current\\Scripts",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\python312\\current",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Retained as a secondary global fallback from the earlier Scoop setup; not the default. Existing Python 3.11/3.12 virtual environments are separate and unchanged."
+    },
+    {
+      "name": "nodejs24",
+      "type": "shell",
+      "purpose": "Node.js 24.x LTS managed by Scoop within the 24 major line",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\nodejs24\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\nodejs24\\current\\node.exe",
+      "version": "24.22.2",
+      "source": "Scoop versions/nodejs24",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "node --version; npm --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\nodejs24\\current\\bin",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\nodejs24\\current",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Uses nodejs24 manifest with latest-v24.x checkver so future Scoop updates stay on major 24."
+    },
+    {
+      "name": "uv",
+      "type": "shell",
+      "purpose": "Python package/environment manager, installed by Scoop",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\uv\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\uv.exe",
+      "version": "0.13.10",
+      "source": "Scoop main/uv",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "uv --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\python\\shims",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\tools\\shims",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "UV_CACHE_DIR",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\cache",
+            "action": "set-user"
+          },
+          {
+            "name": "UV_PYTHON_BIN_DIR",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\python\\shims",
+            "action": "set-user"
+          },
+          {
+            "name": "UV_PYTHON_INSTALL_DIR",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\python\\versions",
+            "action": "set-user"
+          },
+          {
+            "name": "UV_TOOL_BIN_DIR",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\tools\\shims",
+            "action": "set-user"
+          },
+          {
+            "name": "UV_TOOL_DIR",
+            "value": "D:\\home\\.app\\scoop\\persist\\uv\\tools\\versions",
+            "action": "set-user"
+          }
+        ]
+      },
+      "notes": "UV data, tools and managed Python runtimes use D:\\home\\.app\\scoop\\persist\\uv; uv python find 3.13 resolves to the default Scoop Python 3.13.16. New environments should explicitly select 3.13."
+    },
+    {
+      "name": "dark",
+      "type": "app",
+      "purpose": "Scoop dependency installed automatically by the python312 manifest",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\dark\\current",
+      "version": "3.14.1",
+      "source": "Scoop main dependency",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "notes": "Installed automatically during the Scoop Python package setup."
+    },
+    {
+      "name": "python313",
+      "type": "shell",
+      "purpose": "Default Python 3.13 interpreter and py launcher managed by Scoop",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\python313\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\python313\\current\\python.exe",
+      "version": "3.13.17",
+      "source": "Scoop versions/python313",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "python --version; py --version; py -0p",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\python313\\current\\Scripts",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\python313\\current",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Default CPython 3.13.x managed by Scoop; existing Python 3.11/3.12 virtual environments remain unchanged. WOW-MySQL-Backup-E-rxdev now uses this interpreter directly; paramiko 5.0.0 and cryptography 48.0.0 are installed globally and import-checked."
+    },
+    {
+      "name": "temurin8-jdk",
+      "type": "shell",
+      "purpose": "Eclipse Temurin JDK 8.0.504",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\temurin8-jdk\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\temurin8-jdk\\current\\bin\\java.exe",
+      "version": "8.0.504",
+      "source": "Scoop Java bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "\"D:\\home\\.app\\scoop\\apps\\temurin8-jdk\\current\\bin\\java.exe\" -version; \"D:\\home\\.app\\scoop\\apps\\temurin8-jdk\\current\\bin\\javac.exe\" -version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\temurin8-jdk\\current\\bin",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Temurin JDK 8 LTS. Available from its bin directory; default Java remains Temurin 21."
+    },
+    {
+      "name": "temurin21-jdk",
+      "type": "shell",
+      "purpose": "Eclipse Temurin JDK 21.0.12.1",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current\\bin\\java.exe",
+      "version": "21.0.12.1",
+      "source": "Scoop Java bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "\"D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current\\bin\\java.exe\" -version; \"D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current\\bin\\javac.exe\" -version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current\\bin",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "JAVA_HOME",
+            "value": "D:\\home\\.app\\scoop\\apps\\temurin21-jdk\\current",
+            "action": "set-user"
+          }
+        ]
+      },
+      "notes": "Temurin JDK 21 LTS. Default Java; JAVA_HOME points here."
+    },
+    {
+      "name": "git",
+      "type": "shell",
+      "purpose": "Git for Windows version control",
+      "installPath": "C:\\Program Files\\Git",
+      "binPath": "C:\\Program Files\\Git\\bin\\git.exe",
+      "version": "2.56.1",
+      "source": "D:\\home\\.app\\system-essentials\\Git-2.56.1-64-bit.exe",
+      "installedBy": "agent",
+      "installedAt": "2026-11-03",
+      "verifyCommand": "git --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "C:\\Program Files\\Git\\bin",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "统一使用官方 Git.exe 安装至系统 Program Files；卸载原 Scoop 版 Git。Git bin 置于用户 PATH 以确保 bash 优先于 WSL System32 解析。"
+    },
+    {
+      "name": "gh",
+      "type": "shell",
+      "purpose": "GitHub CLI",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\gh\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\gh.exe",
+      "version": "2.102.0",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-18",
+      "verifyCommand": "gh --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Command exposed by existing Scoop shims PATH."
+    },
+    {
+      "name": "ffmpeg",
+      "type": "shell",
+      "purpose": "Full FFmpeg toolchain, maintained on major version 8",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\ffmpeg\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\ffmpeg.exe",
+      "version": "8.1.2",
+      "source": "Scoop local manifest: D:\\home\\.app\\scoop-manifests\\ffmpeg.json",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "ffmpeg -version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.shell-big\\ffmpeg-full\\bin",
+            "action": "remove"
+          }
+        ]
+      },
+      "notes": "Gyan full build; local Scoop manifest pins 8.x; FFmpeg/ffprobe/ffplay shims in Scoop. Old directory sent to Recycle Bin; user PATH legacy entry removed; machine PATH stale entry points to absent D:\\home\\.shell\\ffmpeg-full\\bin."
+    },
+    {
+      "name": "winfsp-np",
+      "type": "app",
+      "purpose": "WinFsp system filesystem driver for Scoop rclone mounts",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\winfsp-np\\current",
+      "systemInstallPath": "C:\\Program Files (x86)\\WinFsp",
+      "version": "2.1.25156",
+      "source": "Scoop nonportable/winfsp-np",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "sc.exe query WinFsp.Launcher",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Installed with administrator permission through Scoop MSI manifest; driver DLL file version 2.1.25156.ddca7bd; replaces two historical WinFsp metadata entries"
+    },
+    {
+      "name": "pandoc",
+      "type": "shell",
+      "purpose": "Markdown/document conversion",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\pandoc\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\pandoc.exe",
+      "version": "3.12.1",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "pandoc --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Command exposed through the existing Scoop shims PATH."
+    },
+    {
+      "name": "imagemagick",
+      "type": "shell",
+      "purpose": "Image conversion and processing CLI managed by Scoop",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current\\magick.exe",
+      "version": "7.1.2-36",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "magick -version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current",
+            "action": "append-if-missing"
+          },
+          {
+            "name": "MAGICK_HOME",
+            "value": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current",
+            "action": "set-user"
+          },
+          {
+            "name": "MAGICK_CONFIGURE_PATH",
+            "value": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current",
+            "action": "set-user"
+          },
+          {
+            "name": "MAGICK_CODER_MODULE_PATH",
+            "value": "D:\\home\\.app\\scoop\\apps\\imagemagick\\current\\modules\\coders",
+            "action": "set-user"
+          }
+        ]
+      },
+      "notes": "Scoop main package. PDF support requires Ghostscript. Scoop manifest changes are user-scoped; no machine environment variables were changed."
+    },
+    {
+      "name": "exiftool",
+      "type": "shell",
+      "purpose": "Read and edit image and media metadata",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\exiftool\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\exiftool.exe",
+      "version": "13.59",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "verifyCommand": "exiftool -ver",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Command exposed through the existing Scoop shims PATH; no additional environment variables were added."
+    },
+    {
+      "name": "innounp",
+      "type": "app",
+      "purpose": "Scoop dependency used to extract the ImageMagick installer",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\innounp\\current",
+      "version": "2.71.2",
+      "source": "Scoop main bucket",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Installed automatically by Scoop as an ImageMagick setup dependency."
+    },
+    {
+      "name": "sysinternals",
+      "type": "app",
+      "purpose": "Microsoft Sysinternals Suite for Windows diagnostics and administration",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\sysinternals\\current",
+      "source": "Scoop extras/sysinternals",
+      "installedBy": "agent",
+      "installedAt": "2026-10-19",
+      "version": "20261015",
+      "notes": "Portable suite; launch individual utilities from installPath (for example procexp64.exe, procmon64.exe, autoruns64.exe, tcpview.exe). No additional user PATH entry."
+    },
+    {
+      "name": "windows-service-permissions-repair",
+      "type": "app",
+      "installPath": "D:\\home\\.app\\tools\\Repair-WindowsServicePermissions.ps1",
+      "purpose": "合并网络/诊断服务与 sppsvc 的应急权限修复，支持检查、ACL 备份和还原。",
+      "version": "1.0.0",
+      "installedAt": "2026-10-20",
+      "installedBy": "Codex",
+      "notes": "默认 Audit；Repair/Restore 需管理员。未修改 PATH 或其他环境变量。"
+    },
+    {
+      "name": "win32-openssh",
+      "type": "shell",
+      "purpose": "GitHub Win32-OpenSSH，本机 SSH 服务端",
+      "installPath": "D:\\home\\.app\\Win32-OpenSSH",
+      "binPath": "D:\\home\\.app\\Win32-OpenSSH\\ssh.exe",
+      "version": "10.0p2",
+      "source": "https://github.com/PowerShell/Win32-OpenSSH/releases/tag/10.0.0.0p2-Preview",
+      "installedBy": "agent",
+      "installedAt": "2026-10-20",
+      "verifyCommand": "D:\\home\\.app\\Win32-OpenSSH\\ssh.exe -V",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\Win32-OpenSSH",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "GitHub Win32-OpenSSH 10.0p2 Preview。未改系统 PATH，已追加至用户级 PATH。sshd 自动启动并监听 TCP 22。安全策略：纯证书登录（PasswordAuthentication no、KbdInteractiveAuthentication no、PubkeyAuthentication yes、PermitEmptyPasswords no）。登录密钥对位于 D:\\home\\.envKeys\\ssh\\<计算机名>\\。"
+    },
+    {
+      "name": "bulk-crap-uninstaller",
+      "type": "app",
+      "purpose": "Bulk Crap Uninstaller (BCUninstaller) 批量软件卸载与残留清理工具",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\bulk-crap-uninstaller\\current",
+      "binPath": "D:\\home\\.app\\scoop\\shims\\bcuninstaller.exe",
+      "version": "6.3.0",
+      "source": "Scoop extras/bulk-crap-uninstaller",
+      "installedBy": "agent",
+      "installedAt": "2026-10-20",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "通过 Scoop extras 安装；主程序为 BCUninstaller.exe，并通过 Scoop shims (bcuninstaller.exe) 暴露；未修改用户环境变量。"
+    },
+    {
+      "name": "rx-mimic-access",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\rx-mimic-access.json",
+      "purpose": "AnZhi rx-mimic caller/admin/STCP credentials; values remain outside source and documentation",
+      "installedAt": "2026-10-20",
+      "installedBy": "Codex",
+      "notes": "Remote root D:\\rx-mimic; remote AnZhi user env name RX_MIMIC_ADMIN_KEY. No local PATH changes."
+    },
+    {
+      "name": "rx-mimic-github-anzhi-ssh",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\rx-mimic-github-anzhi-ssh.json",
+      "purpose": "Prepared JSON for GitHub environment Secret ANZHI_SSH; values stay outside repository",
+      "installedAt": "2026-10-21",
+      "installedBy": "Codex"
+    },
+    {
+      "name": "ai-companion-guide-tests",
+      "type": "project-temp",
+      "installPath": "T:\\TEMP\\ai\\20261022\\ai-companion-guide\\venv",
+      "purpose": "AI 队友网站本地预览与 pytest 验证，Flask/argon2/pytest",
+      "installedAt": "2026-10-22"
+    },
+    {
+      "name": "set-display-resolution",
+      "type": "app",
+      "installPath": "D:\\home\\.app\\tools\\Set-DisplayResolution.ps1",
+      "purpose": "Windows 本机屏幕分辨率设置工具（支持 1600x900 等分辨率切换与列举）",
+      "version": "1.0.0",
+      "installedAt": "2026-10-23",
+      "installedBy": "agent",
+      "notes": "调用 Windows User32 ChangeDisplaySettingsW 接口，支持交互式与多桌面环境，无需外部依赖。"
+    },
+    {
+      "name": "mm-ai-hm-prod-apikeys-backup-20261026",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\mm-ai-hm-prod-apikeys-20261026.json",
+      "purpose": "mm-ai-hm prod ai_model_key 刷密前最终明文快照(11行,与0915版逐字节一致,回滚唯一依赖,prod账号无CREATE权限无法建库内备份表)",
+      "installedAt": "2026-10-26"
+    },
+    {
+      "type": "shell",
+      "name": "apache-maven-3.6.3",
+      "installPath": "D:/home/.shell/apache-maven-3.6.3",
+      "binPath": "D:/home/.shell/apache-maven-3.6.3/bin",
+      "verifyCommand": "mvn -v (JAVA_HOME=jdk8)",
+      "version": "3.6.3",
+      "purpose": "编译存量pom含重复依赖声明的老项目(如online-hospital,3.10严格校验拒读)",
+      "installedAt": "2026-10-27",
+      "source": "apache官方二进制zip",
+      "installedBy": "claude",
+      "notes": "未加PATH,按需绝对路径调用;配temurin8-jdk用"
+    },
+    {
+      "name": "temurin17-jdk",
+      "type": "shell",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\temurin17-jdk\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\temurin17-jdk\\current\\bin\\java.exe",
+      "verifyCommand": "scoop prefix temurin17-jdk; java -version (with task JAVA_HOME)",
+      "version": "17.0.20.1+1",
+      "purpose": "Build WoW Mobile Gradle 7.3.3 with compatible JDK 17",
+      "source": "Scoop java / Eclipse Temurin",
+      "installedBy": "agent",
+      "installedAt": "2026-10-28",
+      "userEnv": {
+        "vars": [],
+        "modified": false,
+        "scope": "user"
+      },
+      "notes": "Installed through Scoop. Original user JAVA_HOME and Path restored after installation; select JDK 17 per build command, default JDK 21 unchanged."
+    },
+    {
+      "type": "env-key",
+      "name": "rx-linux-mysql-credentials",
+      "path": "D:\\home\\.envKeys\\mysql\\rx-linux-mysql.json",
+      "purpose": "MySQL account metadata and credentials for migrated databases; no secret values in registry",
+      "installedAt": "2026-10-29",
+      "installedBy": "Codex"
+    },
+    {
+      "name": "set-win10-temppath",
+      "type": "app",
+      "installPath": "D:\\home\\.app\\tools\\Set-Win10TempPath.ps1",
+      "purpose": "验证 RAMDisk (T:) 并配置系统/用户 TEMP/TMP 环境变量及 Google Chrome 缓存重定向策略 (T:\\TEMP\\ChromeCache)",
+      "version": "2.0.0",
+      "installedBy": "agent",
+      "installedAt": "2026-11-02",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "合并自 Set-ChromeCachePath；自动识别 RAMDisk 卷标与容量，安全配置 TEMP/TMP 与 Chrome 缓存策略，附带同名 .bat 启动器。"
+    },
+    {
+      "name": "ssh-login-key-xsy-pc",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\ssh\\Xsy-PC\\id_ed25519",
+      "purpose": "SSH server keypair for pure certificate login",
+      "installedAt": "2026-11-04"
+    },
+    {
+      "name": "ssh-login-key-r-wtg",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\ssh\\R-wtg\\id_ed25519",
+      "purpose": "SSH server keypair for pure certificate login on R-wtg (021-JA-MP24GGE5)",
+      "installedAt": "2026-11-04"
+    },
+    {
+      "name": "ssh-login-key-youfan-pc",
+      "type": "env-key",
+      "path": "D:\\home\\.envKeys\\ssh\\Youfan-PC\\id_ed25519",
+      "purpose": "SSH server keypair for pure certificate login on Youfan-PC",
+      "installedAt": "2026-11-04",
+      "installedBy": "agent",
+      "source": "local-generated"
+    },
+    {
+      "name": "mariadb",
+      "type": "shell",
+      "purpose": "Local MariaDB/MySQL server for OpenMir2",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\mariadb\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\mariadb\\current\\bin\\mysqld.exe",
+      "version": "13.0.2",
+      "source": "Scoop main/mariadb",
+      "installedBy": "agent",
+      "installedAt": "2026-11-04",
+      "verifyCommand": "mysqld --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Managed via Scoop shims, data stored in persist/mariadb/data"
+    },
+    {
+      "name": "frpc-anzhi",
+      "type": "env-key",
+      "purpose": "AnZhi-PC frpc 配置及启动脚本（RDP 6017 / SSH 6014 / HTTPS 6015）",
+      "path": "D:\\home\\.envKeys\\frp\\AnZhi-PC\\anzhi-frpc.toml",
+      "installedBy": "agent",
+      "installedAt": "2026-11-04",
+      "notes": "frpc 配置文件已迁移至 D:\\home\\.envKeys\\frp\\AnZhi-PC，日志输出统一重定向至临时目录 C:\\Users\\AnZhi\\AppData\\Local\\Temp\\frp"
+    },
+    {
+      "name": "ssh-login-key-anzhi-pc",
+      "type": "env-key",
+      "purpose": "AnZhi-PC 本机专属 SSH 密钥对（ed25519 纯证书登录）",
+      "path": "D:\\home\\.envKeys\\ssh\\AnZhi-PC\\id_ed25519",
+      "installedBy": "agent",
+      "installedAt": "2026-11-04",
+      "notes": "存放于专属目录 D:\\home\\.envKeys\\ssh\\AnZhi-PC（严格匹配主机名大小写），公钥已注入 administrators_authorized_keys 与 authorized_keys"
+    },
+    {
+      "name": "oda-file-converter",
+      "type": "shell",
+      "purpose": "ODA File Converter：DWG↔DXF 批量转换（命令行 ODAFileConverter.exe <in> <out> ACAD2018 DXF 1 1），配合 ezdxf 提取 CAD 尺寸标注与渲染图纸",
+      "installPath": "D:\\home\\.shell\\ODAFileConverter",
+      "binPath": "D:\\home\\.shell\\ODAFileConverter\\ODAFileConverter.exe",
+      "version": "QT6 vc16 25.x（MSI 管理员解包）",
+      "source": "official opendesign.com guestfiles (ODAFileConverter_QT6_vc16_amd64dll.msi)",
+      "installedBy": "agent",
+      "installedAt": "2026-11-05",
+      "verifyCommand": "D:\\home\\.shell\\ODAFileConverter\\ODAFileConverter.exe",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "msiexec /a 免管理员解包，便携运行；未加 PATH，按需绝对路径调用。与 libredwg(D:\\home\\.app\\libredwg) 并存，ODA 对新版本 DWG 兼容性更好。"
+    },
+    {
+      "name": "wifi-watchdog",
+      "type": "app",
+      "purpose": "Wi-Fi 掉线自动探测与多网络重连守护（WifiWatchdog 计划任务）",
+      "installPath": "D:\\home\\.app\\tools\\wifi-watchdog",
+      "installedBy": "agent",
+      "installedAt": "2026-11-05",
+      "notes": "通过 install-wifi-watchdog-task.ps1 注册计划任务 WifiWatchdog；开机登录及每分钟后台通过 run-hidden.vbs 执行 wifi-watchdog.ps1 进行无弹窗链路巡检与自动重连。"
+    },
+    {
+      "name": "win-temp-cleaner",
+      "type": "shell",
+      "purpose": "Portable Windows TEMP cleanup and daily task",
+      "installPath": "D:\\home\\.app\\win-temp-cleaner",
+      "binPath": "D:\\home\\.app\\win-temp-cleaner\\win-temp-cleaner.cmd",
+      "verifyCommand": "win-temp-cleaner version",
+      "version": "1.2.0",
+      "source": "local",
+      "installedBy": "agent",
+      "installedAt": "2026-11-07",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app\\win-temp-cleaner",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "Copy to another Windows PC; run install after moving. Task requires user logon. -Days is ordinary TEMP retention; -AiDays is TEMP\\ai retention."
+    },
+    {
+      "name": "zstd",
+      "type": "shell",
+      "purpose": "Zstandard fast real-time compression CLI tool for tzst/zstd assets",
+      "installPath": "D:\\home\\.app\\scoop\\apps\\zstd\\current",
+      "binPath": "D:\\home\\.app\\scoop\\apps\\zstd\\current\\zstd.exe",
+      "version": "1.5.7",
+      "source": "Scoop main/zstd",
+      "installedBy": "agent",
+      "installedAt": "2026-11-08",
+      "verifyCommand": "zstd --version",
+      "userEnv": {
+        "modified": false,
+        "scope": "user",
+        "vars": []
+      },
+      "notes": "Managed via Scoop shims at D:\\home\\.app\\scoop\\shims\\zstd.exe"
+    },
+    {
+      "name": "mysql",
+      "type": "shell",
+      "purpose": "MySQL 5.7.44 client and server utilities in .app-dev",
+      "installPath": "D:\\home\\.app-dev\\mysql",
+      "binPath": "D:\\home\\.app-dev\\mysql\\bin",
+      "version": "5.7.44",
+      "source": "official portable",
+      "installedBy": "agent",
+      "installedAt": "2026-11-10",
+      "verifyCommand": "mysql --version",
+      "userEnv": {
+        "modified": true,
+        "scope": "user",
+        "vars": [
+          {
+            "name": "Path",
+            "value": "D:\\home\\.app-dev\\mysql\\bin",
+            "action": "append-if-missing"
+          }
+        ]
+      },
+      "notes": "MySQL 5.7.44 绿色便携版位于 D:\\home\\.app-dev\\mysql，bin 目录已追加至用户级 PATH，由 sync-device.ps1 / install-path.ps1 自动维护。"
+    },
+    {
+      "name": "edge-tts-venv",
+      "type": "python-venv",
+      "installPath": "D:\\home\\.app\\edge-tts-venv",
+      "binPath": "D:\\home\\.app\\edge-tts-venv\\Scripts",
+      "purpose": "edge-tts (Microsoft Edge online neural TTS, Chinese voices) for gj-video skill voiceover; CLI edge-tts.exe and python -m edge_tts",
+      "installedAt": "2026-11-25",
+      "installedBy": "agent",
+      "source": "PyPI edge-tts 7.3.1 via uv, Python 3.13",
+      "version": "Python 3.13.16; edge-tts 7.3.1",
+      "verifyCommand": "D:\\home\\.app\\edge-tts-venv\\Scripts\\edge-tts.exe --version",
+      "notes": "Not added to PATH; gj-video locates it via tools root (env ~~ / fallback D:\\home) or GJ_VIDEO_TTS_PYTHON"
+    }
+  ]
+}

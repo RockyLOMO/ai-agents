@@ -1,0 +1,18 @@
+Agent Quota Saver — current verification
+
+Linux / Python / Git; simulated Claude CLI (not real account).
+Git commit suite: 13/13 passed, including 5 new local-message tests:
+- No Claude invocation or external sharing when using --message.
+- Commit permission and exact staged path checks remain enforced.
+- Empty message and conflicting delegation query rejected.
+- Existing delegated Haiku/Sonnet and failure-protection tests passed.
+Additional regression run: 17 individual tests reported OK (10 batch,
+7 delegation); execution was interrupted by the environment time limit.
+30 distinct tests verified; no completed failure reported. The remaining
+suite is unverified in this package; do not interpret this as a full pass.
+Python compileall and git-commit CLI help: passed.
+Run: python -m unittest discover -s tests -v
+Real Claude CLI, Windows, Desktop activation/resume, Git hooks/signing and
+actual quota savings require local verification. Git checks are cooperative,
+not OS-level isolation against concurrent external writers. Invocation policy
+is guidance for the primary model, not mandatory host enforcement.

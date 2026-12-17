@@ -1,0 +1,7 @@
+{
+  "title": "修 Bug：渠道对账差异汇总",
+  "kind": "debug",
+  "difficulty": "中偏难",
+  "about": "一段 150 行左右、带 docstring 的对账模块，埋了 10 个彼此独立的缺陷。可见测试（11 个）暴露 6 个：str.strip(\"0\") 把结尾的 0 也删了、float 直接比金额、divmod 对负数向下取整（-150 分显示成 -2.50）、日期区间右端开区间、finally 里 return 吞掉 ValueError、sorted 对 None 混排抛 TypeError。只在隐藏用例暴露的 4 个：Decimal.quantize 默认 ROUND_HALF_EVEN（docstring 写的是四舍五入，只有正好一半的金额才看得出）、index_by_ref 的可变默认参数（第二次调用带上第一次的行）、active_bills 遍历字典时 del（且违反「不修改入参」）、make_field_checkers 的闭包晚绑定（所有检查函数都在比最后一个字段）。隐藏用例 = 可见 11 个 + 13 个额外用例（每个隐藏缺陷 1~2 个 + 回归保护 + reconcile 的判断顺序 / 入参不被修改 / VOID 账单）。错误答案：unfixed、visible_only（只修可见的 6 个）、partial_fix、contract_changed（都修了但 active_bills 改了入参）。tests.py 由 gen 脚本用 visible_tests.py 原样拼上隐藏部分，保证可见用例两边一字不差。不开思考的试测：glm-5.4 把 10 个缺陷（含 4 个只在隐藏用例暴露的）全找出来，24/24、综合 1.000，用了 2 万输出 token——对这一档模型偏容易，区分度主要在更弱的模型上（只修可见用例的错误答案是 0.73）。",
+  "visible_tests": {"file": "visible_tests.py", "note": "下面这 11 个用例目前有 6 个失败"}
+}

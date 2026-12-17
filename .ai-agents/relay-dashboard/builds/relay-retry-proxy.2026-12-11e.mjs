@@ -1,0 +1,1324 @@
+#!/usr/bin/env node
+// relay-retry-proxy.mjs — 中转入口守卫 / 重试代理（零依赖，Node 内置模块）
+// 背景：公司中转 new-api 对 kimi 等通道有并发限制，超限返回
+//   403 "You've reached your concurrent request limit"
+// Claude Code 把 403 当鉴权失败直接终止回合，用户得手动"继续"。
+// 本代理挂在客户端与中转之间：
+//   1) 403 且 body 含 concurrent → 按退避序列休眠后自动重试；
+//   2) 重试耗尽 → 改回 429 + Retry-After，交给 Claude Code 原生限流重试循环（不会终止回合）；
+//   3) 本地并发整形（max_concurrent，0 = 不限制）+ FIFO 排队，从源头减少撞限；
+//   4) 其余状态（含真鉴权 403）原样透传；SSE 流式逐块透传，不整包缓冲；
+//   5) 经正向代理到达的"绝对 URL"请求行（http://127.0.0.1:6015/path）先归一成 /path 再比对/转发，
+//      否则原样转给中转会被入口以 421 拒绝（2026-12-05 用 curl -x 实测）；
+//   6) 跨模型兜底链：fallbacks 表里源模型对应的值是一个有序链，如 "minimax-m4": ["glm-5.4", "kimi-k3"]。
+//      某一级返回"兜底错误"（HTTP 429 且 body 命中 fallback_error_pattern，默认含 MiniMax 的 2056 Token Plan
+//      和 glm 的 1308/1310 使用上限等）时，同一请求体只改 model 字段改用链上下一个重发，直到成功或走完整条链
+//      （2026-12-05 实测：这类错误在流开始之前以 429 返回，重发没有副作用）。熔断按"key × 模型"记：命中后冷却
+//      时间内跳过这个组合，到期后先回去试，仍失败再熔断一个周期。优先级是：源模型 > 链上各级，链尾（如 kimi-k3）
+//      只是临时兜底 —— 某一级所有 key 都熔断后，每 fallback_probe_ms 放一个请求回去探，一成功就切回，不会一直停在链尾。
+//      响应体里带"YYYY-MM-DD HH:mm:ss 后可继续使用"时，熔断到那个时刻为止，但单次最长 30 分钟（到期再探）。
+//   7) key 池（按权重分担 + 不可用自动切换）：客户端出示的凭证在 keys.json 的 keys ∪ allow 里时，由池子代为出 key
+//      （改写 Authorization / x-api-key）。两级分担：先在组间按组权重平滑加权轮询（如 a:b = 7:3），再在组内选 key
+//      （组内有带 weight 的按权重分，都没有 weight 就随机）。某个 key 不可用时（401 无效、被封禁、自身额度 /
+//      频率限额、分组下没有这个模型）自动切到其余可用的 key；某个组的 key 对这个模型都不可用时，这个组自动退出，
+//      流量全落到其它组。不写 weight 的 key 只在同组带 weight 的都不可用时才用（备用）。
+//      keys.json：{ "group_weights": { "a": 70, "b": 30 }, "group_notes": { "a": "rocky", "b": "hxj" },
+//                  "keys": [ { "key": "sk-…", "group": "a" }, … ], "allow": ["sk-…", …] }，改完 2 秒内热加载。
+//      group_notes = 组的备注（谁的组），只用来显示：分组表、用量图的图例里跟在组名后面，鼠标停在组徽章上也能看到。
+//      allow = 额外接受的客户端凭证（本身不参与分担）。只接管 keys ∪ allow 里的凭证：入口在公网上，
+//      不能变成"谁来都能用池里的 key"。一次请求在同一个模型上换 key 去试，最多 key_probes_per_level 个、且这些失败
+//      累计耗时不超过 key_probe_budget_ms：失败回得快（key 自己的限额）就多试几个，力争一次请求内找到能用的；
+//      失败回得慢（整条通道被限）就不多试，尽快换下一级模型。
+//      中转的提示语跟着请求的语言走，同一件事有中文也有英文（2026-12-11：「该令牌无权访问模型 X」/「This token has no access to model X」），两样都要认。
+//   7b) 503 也兜底（2026-12-11）：模型在中转那头回 503（"无可用渠道" = 上游通道下线，或只是这个 key 的分组没有这个模型；报文有中文也有英文）
+//      时不再原样交回客户端：先换一个 key 再试（和额度错误共用 key_probes_per_level / key_probe_budget_ms 的额度）；报文里的分组名记下来，
+//      同一分组的 key 一起熔断 30 分钟；短时间内有 2 个不同的分组都回 503（自带凭证的请求 1 次）就按整个模型不可用处理——链上还有下一级时
+//      直接走下一级，这一级每 fallback_probe_ms 放一个请求回去探，一成功就切回。没有下一级可退时照旧换 key。
+// 配置：同目录 relay-proxy.config.json；命令行可覆盖 --port= --upstream= --max-concurrent= --retry-waits=500,1000
+//       --fallback-cooldown-ms=300000 --fallback-force=minimax-m4（仅联调：强制走兜底模型）--key-pool-file=<路径>
+//       fallbacks / fallback_error_pattern / fallback_cooldown_ms / retry_waits_ms / key_* 改完保存 2 秒内热加载，
+//       不用重启；upstream / port / max_concurrent 仍需重启。
+// 自检：GET /__relay_proxy_health（仅限本机直连；build = 代码版本；fallbacks = 当前兜底链；fallbackOpen = 熔断中的级；
+//       keyPool = 各 key 的末 4 位 / 权重 / 状态，不含 key 本身）
+//       每个转发出去的响应都带 x-relay-proxy: <build> 头，用来确认请求经过了代理；由 key 池出 key 时另带
+//       x-relay-proxy-key: <序号(末 4 位)>。
+//   8) 查询页面 GET /__relay_proxy_recent（加 ?json=1 得 JSON）：各分组的权重 / 成员 / 状态，以及最近 recent_page_count 条
+//      /v1/messages 调用（时间、分组、key 的"序号(末 4 位)"、模型、正常 / 兜底 / 错误、耗时、换 key 次数、失败原因）。
+//      记录只放内存，重启即清空。本机直连不用口令；经入口访问要在配置里给 recent_page_user + recent_page_pass_sha256
+//      （sha256("用户名:口令") 的十六进制）并通过 Basic Auth；没配口令 = 不对外提供，请求照常转给中转。
+//      页面上组、key、模型各用写死的固定颜色（PALETTE / GROUP_COLORS / MODEL_COLORS；改了颜色就跑 tools/palette-check.mjs 复核），
+//      同一种里面互不相近，扫一眼就能按颜色归堆。页面分三个 tab（网址里 ?tab=usage|recent|groups，默认 usage）：
+//      ① "近 24 小时用量"（JSON 里是 usage）：走势图，每 10 分钟一个点、每个组一条线；每次调用按 $0.01 估；内存里只有
+//      144 个 10 分钟桶，重启清零。上游用 2xx 开始应答才算一次，记在应答的那个组、请求开始的那个 10 分钟；没成功的只计个数，
+//      不算任何组。2026-12-11 起下面再按模型画一张（JSON 里是 usage.models，每格带 m / fb）：记在实际应答的那个模型上（被兜底的算在兜底模型上，
+//      fb = 其中是别的模型兜底过来的次数）；常用模型用 MODEL_COLORS 的固定颜色，别的模型按名字哈希取主盘里没人用、且色盲模拟下分得开的一个；
+//      一天里超过 8 个模型时剩下的并成 (other)；图例里标出模型当前的状态（因 503 整级不请求 / 熔断中）。
+//      不算任何组。② "最近 N 条"调用。③ "分组与权重"。
+//      两张走势图并排（按组在左、按模型在右），图例各在图的下面；窗口不够宽（< 1040 px）时上下排。图的高度跟着窗口高度走：
+//      脚本量出图例的高度，图最高到"窗口高度减去页头和图例"，窗口矮一点图就矮一点，整页不用滚动（窗口实在太小才滚）。
+//      页面不再整页刷新（会白屏闪）：内联脚本每 5 秒取一次 ?ajax=1（JSON，里面是拼好的 head / tabs / pane 三段 HTML），哪段变了
+//      才换哪段；切 tab 也不整页跳转。没有脚本时退回 <noscript> 里的整页刷新（30 秒）。
+//   9) 不拖慢请求（2026-12-10 实测 AnZhi-PC：到中转的上行只有约 8 Mbps，传 1 MB 要 1 秒；新建连接 205 ms、复用连接 76 ms）：
+//      ① 到中转的连接是 keep-alive 连接池（agent，最多 64 条），用完放回池里复用；
+//      ② 发给中转的 JSON 请求体 ≥ upstream_gzip_min_bytes（默认 2 KB）时先 gzip（upstream_gzip_level，默认 6；0 = 不压缩），
+//         中转前面的 Envoy 会解开；万一没解开（回 400/415，像是"请求体不是 JSON"），同一个请求改不压缩重发，10 分钟内不再压缩；
+//      ③ 兜底改 model 只换请求体开头那一个值（字节拼接），不解析整个请求体；
+//      ④ 查询页面的"最近 N 条"多两列：大小（请求体 → gzip 后）、首字节（中转多久开始应答，从请求到达代理算起），成功日志行里也有。
+//      ⑤ 边收边压边发（2026-12-10 晚加上，upstream_stream，默认开）：要 gzip 的大请求第一次发的时候不等客户端发完，收到多少就压多少、
+//         发多少（不带 Content-Length 的分块上传，中转实测收），收和传两程重叠；请求体仍整份留在内存里，换 key / 换模型重发时用完整的
+//         Buffer 走老路。中转哪天不收分块上传（回 400 / 411 / 415，像是"请求体不是 JSON"、"要求 Content-Length"），同一个请求改回
+//         "收完再发"重发，10 分钟内不再边收边发；成功日志行里带"边收边发"字样。
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');   // 模型名归一：小写、去掉 [1m] 之类后缀
+const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
+const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+const cli = {};                                     // 命令行覆盖项：热加载配置文件后要重新套用
+for (const a of process.argv.slice(2)) {
+  const m = /^--([^=]+)=(.*)$/.exec(a);
+  if (!m) continue;
+  const [, kRaw, v] = m;
+  const k = kRaw.replace(/-/g, '_');
+  const key = k === 'retry_waits' ? 'retry_waits_ms' : k;
+  cli[key] = cfg[key] = (k === 'port' || k === 'max_concurrent' || k === 'fallback_cooldown_ms') ? Number(v)
+    : (k === 'retry_waits' || k === 'retry_waits_ms') ? v.split(',').map(Number)
+    : k === 'fallback_force' ? v.split(',').map(canon)
+    : k === 'fallbacks' ? Object.fromEntries(v.split(',').map(p => { const [k2, ...ts] = p.split(':'); return [k2, ts.length > 1 ? ts : ts[0]]; }))   // a:b,c:d1:d2（多级链）
+    : v;
+}
+
+const PORT = cfg.port ?? 6015;
+const HOST = cfg.host ?? '127.0.0.1';                 // 只绑回环，绝不暴露到外网
+const UP = new URL(cfg.upstream);
+// max_concurrent：同时打到上游的请求数上限（压并发、减少 403）；0 = 不限制。
+// 放在入口上给所有客户端共用时用 0，否则会把所有人的请求卡在同一个上限里。
+const rawMaxC = Number(cfg.max_concurrent);
+const MAXC = cfg.max_concurrent === undefined ? 3 : (Number.isFinite(rawMaxC) && rawMaxC > 0 ? rawMaxC : Infinity);
+const IDLE_MS = cfg.idle_timeout_ms ?? 600000;        // 上游 socket 空闲超时：防挂死请求永久占用并发槽
+const BUILD = '2026-12-11e';
+const START = new Date();
+
+// ---- 可热加载的参数：兜底链、兜底错误匹配、熔断时长、403 退避序列、key 池相关参数 ----
+// 配置文件保存后 2 秒内生效，不用重启代理（代理在关键路径上，重启会打断在途请求）。
+// upstream / port / max_concurrent 仍在启动时读取。任何一项非法都整体放弃，沿用旧配置。
+const HOT_KEYS = ['fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream'];
+const DEFAULT_WAITS = [3000, 6000, 12000, 24000, 30000];
+function computeHot(c) {
+  const waits = c.retry_waits_ms;
+  return {
+    // { "minimax-m4": ["glm-5.4", "kimi-k3"] }：值可写单个模型名，也可写有序链
+    FALLBACKS: Object.fromEntries(Object.entries(c.fallbacks ?? {})
+      .map(([k, v]) => [canon(k), (Array.isArray(v) ? v : [v]).map(x => String(x).trim()).filter(Boolean)])),
+    FB_PATTERN: new RegExp(c.fallback_error_pattern ?? '2056|Token Plan|使用上限|公平使用'),             // 哪种 429 算"额度耗尽、换模型能解决"
+    FB_COOLDOWN_MS: Number(c.fallback_cooldown_ms ?? 300000),                                                  // 熔断周期：到期后先回去试这一级
+    WAITS: Array.isArray(waits) && waits.length && waits.every(n => Number.isFinite(Number(n)) && Number(n) >= 0) ? waits.map(Number) : DEFAULT_WAITS,
+    // 这个 key 自身的问题（中转侧的令牌 / 用户级错误），换一个 key 就能解决。中转自己的提示语跟着请求的语言走：同一件事 2026-12-11 既有中文
+    // 「分组 huyi 下模型 minimax-m4 无可用渠道」也有英文「No available channel for model … under group …」，所以中英文都要认。
+    // 最后那个 no access to model = 令牌没开这个模型（2026-12-11 直连一个只开了几个模型的令牌时见到的，只有英文的）；只是这个 key × 这个模型的事
+    KEY_PATTERN: new RegExp(c.key_error_pattern ?? 'invalid token|无效的令牌|令牌已过期|令牌额度|用户额度|预付费额度|已被封禁|请求数限制|无权访问|无权使用|无可用渠道|token (?:has been |is )?expired|insufficient (?:token|user|pre-?paid) quota|(?:has been |is )banned|no permission|access denied|no available channel|model_not_found|no access to model', 'i'),
+    KEY_PROBES: Math.max(1, Math.floor(Number(c.key_probes_per_level ?? 6)) || 6),                            // 同一个模型上，一次请求最多用几个 key 去试
+    KEY_PROBE_BUDGET_MS: Math.max(0, Number(c.key_probe_budget_ms ?? 8000) || 0),                             // 这些失败累计耗时上限：失败回得慢（整条通道被限）就不再多试，尽快换下一级
+    PROBE_MS: Math.max(1000, Number(c.fallback_probe_ms ?? 30000) || 30000),                                    // 某一级所有 key 都熔断后，隔多久放一个请求回去探
+    // 发给中转的请求体要不要 gzip：AnZhi-PC 的上行只有约 8 Mbps（实测，传 1 MB 要 1 秒）。中转前面是 Envoy，实测收 gzip 的请求体（2026-12-10）。
+    // 级别 0 = 不压缩；小于 upstream_gzip_min_bytes 字节的不值得压。默认 6：实测在这台 i5-7200U 上真实文本压到约 1/5（级别 3 只有 1/3.8），
+    // 7 MB 多花不到 60 ms 的 CPU、少传约 460 KB（在这个上行上就是省半秒），而且 zlib 在线程池里压，不占事件循环。
+    GZIP_LEVEL: Math.min(9, Math.max(0, Math.floor(Number(c.upstream_gzip_level ?? 6)) || 0)),
+    GZIP_MIN: Math.max(0, Number(c.upstream_gzip_min_bytes ?? 2048) || 0),
+    STREAM: c.upstream_stream !== false,             // 要 gzip 的请求体第一次发的时候边收边压边发（见 StreamBody）；false = 关，回到"收完再发"
+  };
+}
+let WAITS, FALLBACKS, FB_PATTERN, FB_COOLDOWN_MS, KEY_PATTERN, KEY_PROBES, KEY_PROBE_BUDGET_MS, PROBE_MS, GZIP_LEVEL, GZIP_MIN, STREAM;
+({ FALLBACKS, FB_PATTERN, FB_COOLDOWN_MS, WAITS, KEY_PATTERN, KEY_PROBES, KEY_PROBE_BUDGET_MS, PROBE_MS, GZIP_LEVEL, GZIP_MIN, STREAM } = computeHot(cfg));
+let cfgMtime = 0;
+try { cfgMtime = fs.statSync(cfgPath).mtimeMs; } catch { /* 配置文件暂时读不到：保持旧配置 */ }
+let keyFilePath = null;
+function hotReload() {
+  let m;
+  try { m = fs.statSync(cfgPath).mtimeMs; } catch { return; }
+  if (m === cfgMtime) return;
+  cfgMtime = m;
+  try {
+    const c = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    for (const k of HOT_KEYS) if (Object.prototype.hasOwnProperty.call(cli, k)) c[k] = cli[k];
+    ({ FALLBACKS, FB_PATTERN, FB_COOLDOWN_MS, WAITS, KEY_PATTERN, KEY_PROBES, KEY_PROBE_BUDGET_MS, PROBE_MS, GZIP_LEVEL, GZIP_MIN, STREAM } = computeHot(c));
+    ({ RECENT_MAX, RECENT_USER, RECENT_HASH } = recentCfg(c));
+    if (RECENT.length > RECENT_MAX) RECENT.splice(0, RECENT.length - RECENT_MAX);
+    pairCool.clear(); knownSources.clear(); probeAt.clear(); skipLogAt.clear(); level503.clear(); levelCool.clear(); pair503.clear();   // 链可能变了，旧的熔断状态作废
+    log(`配置已热加载 fallbacks=${JSON.stringify(FALLBACKS)} cooldown=${FB_COOLDOWN_MS}ms waits=${WAITS.join('/')} keyProbes=${KEY_PROBES}/${KEY_PROBE_BUDGET_MS}ms probe=${PROBE_MS}ms gzip=${GZIP_LEVEL ? `level ${GZIP_LEVEL}（≥ ${GZIP_MIN} 字节）` : 'off'} stream=${STREAM ? 'on' : 'off'}`);
+  } catch (e) { log(`配置热加载失败，沿用旧配置：${e.message}`); }
+}
+
+// ---- 熔断状态：按"key × 源模型 × 链上级"记；不由 key 池接管的请求统一记在虚拟 key NO_KEY 上 ----
+const NO_KEY = -1;
+const keyCool = new Map();                           // key 下标 → 熔断到期(ms)：这个 key 对所有模型都不可用（无效 / 被封 / 自身额度）
+const pairCool = new Map();                          // "key下标|源模型|级" → 熔断到期(ms)：这个 key 请求这个模型报了额度错误
+const knownSources = new Set();                      // 处理过的源模型（健康检查用）
+const probeAt = new Map();                           // "源模型|级" → 上次"回探"的时间(ms)：这一级所有 key 都熔断后，每 PROBE_MS 才放一个请求回去探
+const skipLogAt = new Map();                         // "源模型|级" → 上次记录"整级跳过"日志的时间（限流，避免每个请求刷一条）
+// 503：中转对这个模型回"无可用渠道"（上游通道下线，或这个 key 的分组没有这个模型）或别的 503。除了记 key × 模型（pairCool，30 分钟），
+// 还数"短时间内有几个不同的分组为同一个模型回过 503"（报文里没有分组名就数不同的 key）：池子里的请求有 2 个不同的分组都回 503
+// （自带凭证的请求 1 次），就认为不是哪个 key 的问题，而是这个模型整个不可用 → levelCool：链上还有下一级时，这一级只留给回探（每 PROBE_MS 一个请求），
+// 正常流量直接走下一级；任何一次成功应答都解除。2026-12-11 minimax-m4 上游下线时加的：那时只按 key 熔断，9 个 key 轮着各失败一次、
+// 每 30 分钟到期再来一轮，大请求要多传好几次才兜底。报文里的分组名顺手记在 relayGroups 里（这个 key 在中转那边的分组）。
+const level503 = new Map();                           // "源模型|级" → { at, keys:Set }：最近一次 503 的时间、到那时为止回过 503 的分组（或 key）
+const levelCool = new Map();                          // "源模型|级" → 整级冷却到期(ms)
+const pair503 = new Set();                            // 因为 503 被熔断的 "key下标|源模型|级"（回探成功时一并解除：503 是通道层面的事，恢复也是一起恢复）
+const relayGroups = new Map();                        // key 下标 → 中转那边的分组名（从 503 的报文里学来的）
+const DOWN_WINDOW_MS = 120e3, LEVEL_DOWN_MS = 30 * 60e3;
+function note503(lk, who, need, now) {                // 返回 true = 已经够数，按整个模型不可用处理
+  let s = level503.get(lk);
+  if (!s || now - s.at > DOWN_WINDOW_MS) level503.set(lk, s = { at: now, keys: new Set() });
+  s.at = now; s.keys.add(who);
+  return s.keys.size >= need;
+}
+const level503Down = (lk, now) => now < (levelCool.get(lk) || 0);
+function levelRecovered(lk) {                         // 这一级有请求成功了：解除整级冷却，也解除这一级因 503 被熔断的 key
+  levelCool.delete(lk); level503.delete(lk);
+  for (const pk of pair503) if (pk.endsWith(`|${lk}`)) { pair503.delete(pk); pairCool.delete(pk); }
+}
+const FB_FORCE = new Set(cfg.fallback_force ?? []);  // 仅供联调：强制从第 1 级兜底模型开始
+const pairKey = (k, src, level) => `${k}|${src}|${level}`;
+const pairT = (k, src, level) => pairCool.get(pairKey(k, src, level)) || 0;
+const keyUsable = (i, src, level, now) => now >= (keyCool.get(i) || 0) && now >= pairT(i, src, level);
+const levelKey = (src, level) => `${src}|${level}`;
+// 这一级当前可用的候选：不由池子接管的请求只有"客户端自己的 key"这一个（虚拟 key NO_KEY）
+function candidates(src, level, pooled, now) {
+  if (level503Down(levelKey(src, level), now)) return [];    // 这一级刚被多个 key 报了 503：只留给回探
+  if (!pooled) return now >= pairT(NO_KEY, src, level) ? [NO_KEY] : [];
+  const out = [];
+  KEYS.forEach((k, i) => { if (keyUsable(i, src, level, now)) out.push(i); });
+  return out;
+}
+// 平滑加权轮询的一步：给每个候选加上权重，取当前权重最大者，再把它的当前权重减去总权重（效果：份额被均匀打散）
+function smoothStep(state, items, weightOf) {
+  let total = 0, best = items[0];
+  for (const it of items) {
+    state[it] = (state[it] || 0) + weightOf(it); total += weightOf(it);
+    if (state[it] > state[best]) best = it;
+  }
+  state[best] -= total;
+  return best;
+}
+// 组内选一个：带 weight 的 key 之间平滑加权轮询；都没有 weight 就随机（"组内随机负载"）；都没 weight 但只剩备用的按顺序取第一个
+function pickInGroup(members) {
+  if (members.length === 1) return members[0];
+  const weighted = members.filter(i => KEYS[i].weight > 0);
+  if (!weighted.length) return members[Math.floor(Math.random() * members.length)];
+  return smoothStep(cur, weighted, i => KEYS[i].weight);
+}
+// 两级选择：先在"这一级还有可用 key 的组"之间按组权重平滑加权轮询（如 a:b = 7:3），再在选中的组里选 key。
+// 某个组的 key 对这个模型都不可用时，这个组自动退出选择，流量全部落到其它组；恢复后按权重重新分回来。
+function weightedPick(cands) {
+  if (cands.length === 1) return cands[0];
+  const groups = new Map();
+  for (const i of cands) { const g = KEYS[i].group; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(i); }
+  if (groups.size === 1) return pickInGroup(groups.values().next().value);
+  const g = smoothStep(gcur, [...groups.keys()], n => GROUP_WEIGHTS[n] > 0 ? GROUP_WEIGHTS[n] : 1);
+  return pickInGroup(groups.get(g));
+}
+// 回探 / 强制重试时挑哪个 key：熔断最早到期的那个（≈ 最久没试过的），这样每个回探窗口会轮到不同的 key
+function earliestKey(src, level) {
+  let best = null;
+  KEYS.forEach((k, i) => { if (best === null || Math.max(keyCool.get(i) || 0, pairT(i, src, level)) < Math.max(keyCool.get(best) || 0, pairT(best, src, level))) best = i; });
+  return best;
+}
+// 整条链、所有 key 都不可用时也要挑一个把错误原样带回：优先挑 key 本身没被熔断、只是这个模型在熔断的排最前者
+function pickForced(src, level) {
+  const now = Date.now();
+  let pool = KEYS.map((k, i) => i).filter(i => now >= (keyCool.get(i) || 0));
+  if (!pool.length) pool = KEYS.map((k, i) => i);
+  return pool.length ? pool[0] : null;
+}
+function noteSkip(src, level, pooled) {
+  const now = Date.now(), k = levelKey(src, level);
+  if (now - (skipLogAt.get(k) || 0) < 30000) return;
+  skipLogAt.set(k, now);
+  const down = level503Down(k, now), name = modelAt(src, FALLBACKS[src] || [], level);
+  log(down ? `${name} 回 503，暂不请求，先跳过；每 ${Math.round(PROBE_MS / 1000)}s 放一个请求回去探 [源 ${src}]` : `${name} 上${pooled ? '所有可用 key 都' : ''}在熔断中，先跳过；每 ${Math.round(PROBE_MS / 1000)}s 放一个请求回去探 [源 ${src}]`);
+}
+const modelAt = (src, chain, level) => level === 0 ? src : chain[level - 1];
+// 响应体里写了恢复时间（"2026-12-08 20:17:03 后可继续使用"）就熔断到那时，但单次最长 30 分钟：
+// 中转后面有多个 glm 通道，报文写 20:17 恢复、实际 18:47 就正常了（2026-12-08），按报文跳过几小时会误伤。
+// 没写恢复时间、或时间不合理（已过去 / 超出 12 小时）就用默认冷却。
+const RESET_RE = /(20\d\d-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)\s*后/;
+const FB_RESET_CAP_MS = 30 * 60e3;
+const KEY_INVALID_MS = 60 * 60e3;                    // 401：key 无效 / 过期
+const KEY_BANNED_MS = 30 * 60e3;                     // 用户被封禁
+const KEY_NOMODEL_MS = 30 * 60e3;                    // 这个 key 的分组下没有这个模型
+function coolUntil(errBody) {
+  const now = Date.now();
+  const m = RESET_RE.exec(errBody);
+  if (m) {
+    const t = Date.parse(`${m[1]}T${m[2]}+08:00`);          // 中转报文里的时间是北京时间
+    if (Number.isFinite(t) && t > now + FB_COOLDOWN_MS && t < now + 12 * 3600e3) return Math.min(t, now + FB_RESET_CAP_MS);
+  }
+  return now + FB_COOLDOWN_MS;
+}
+const mins = ms => `${Math.round(ms / 60e3)} 分钟`;
+const fbOpenNow = () => {
+  const now = Date.now(), out = {}, pooled = KEYS.length > 0;
+  for (const src of knownSources) {
+    const chain = FALLBACKS[src] || [];
+    const skip = [], down = []; let until = 0, using = '';
+    for (let L = 0; L <= chain.length; L++) {
+      if (candidates(src, L, pooled, now).length) { if (!using) using = modelAt(src, chain, L); continue; }
+      skip.push(modelAt(src, chain, L));
+      const lc = levelCool.get(levelKey(src, L)) || 0;                 // 整级因 503 被跳过（只留给回探）
+      if (lc > now) { down.push(modelAt(src, chain, L)); if (lc > until) until = lc; }
+      if (pooled) KEYS.forEach((k, i) => { const t = Math.max(keyCool.get(i) || 0, pairT(i, src, L)); if (t > now && t > until) until = t; });
+      else { const t = pairT(NO_KEY, src, L); if (t > now && t > until) until = t; }
+    }
+    if (skip.length) {
+      const last = modelAt(src, chain, chain.length);
+      out[src] = { skip, using: using || `${last}（临时兜底，每 ${Math.round(PROBE_MS / 1000)}s 回探）`, until: until ? new Date(until).toISOString() : null, down503: down };
+    }
+  }
+  return out;
+};
+const keysOpenNow = () => {
+  const now = Date.now();
+  return KEYS.map((k, i) => {
+    const t = keyCool.get(i) || 0;
+    return { label: k.label, group: k.group, relayGroup: relayGroups.get(i) || null, weight: k.weight > 0 ? k.weight : 'unweighted', state: t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active' };
+  });
+};
+const isMessages = req => req.method === 'POST' && /^\/v1\/messages(\?|$)/.test(req.url);
+// 请求体开头的 model（Claude Code 的请求体第一个键就是它）。只看前 256 字节，不必解析几 MB 的 JSON；
+// 括号里是值的原文（可能带转义），值的起点 = 匹配文本长度 - 值的长度 - 1（匹配文本 = 前缀 + 值 + 结尾的引号）。
+const MODEL_HEAD = /^\{\s*"model"\s*:\s*"((?:[^"\\]|\\.)*)"/;
+function bodyModel(body) {
+  const m = MODEL_HEAD.exec(body.subarray(0, 256).toString('utf8'));
+  if (m) return canon(m[1]);
+  try { return canon(JSON.parse(body.toString('utf8')).model); } catch { return ''; }
+}
+function swapModel(body, model) {
+  const m = MODEL_HEAD.exec(body.subarray(0, 256).toString('utf8'));
+  if (m) {                                            // model 在开头：只把这一个值在字节上换掉。比 JSON.parse + stringify 快 20~30 倍
+    const at = m[0].length - m[1].length - 1;         // （实测 AnZhi-PC：5 MB 从 38 ms 降到 1.6 ms），期间也不会占住事件循环、拖慢别人的流式响应
+    return Buffer.concat([body.subarray(0, at), Buffer.from(model), body.subarray(at + m[1].length)]);
+  }
+  const o = JSON.parse(body.toString('utf8'));       // model 不在开头（少见）：退回解析整个请求体
+  o.model = model;
+  return Buffer.from(JSON.stringify(o));
+}
+
+// 日志默认写在脚本目录；如果脚本目录在同步盘上（如 D:\home\.app），用配置里的 log_file 指到同步目录之外
+const logFile = cfg.log_file ? path.resolve(cfg.log_file) : path.join(__dirname, 'relay-proxy.log');
+function log(msg) {
+  const line = `${new Date().toISOString()} ${msg}\n`;
+  try {
+    if (cfg.log_file && !fs.existsSync(path.dirname(logFile))) fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1048576) {
+      try { fs.renameSync(logFile, logFile + '.old'); } catch { fs.truncateSync(logFile, 0); }
+    }
+    fs.appendFileSync(logFile, line);
+  } catch { /* 日志失败不影响转发 */ }
+}
+
+// ---- key 池：组间按权重分担 + 组内随机 / 按权重 + 不可用自动切换 ----
+// keys.json：
+//   { "group_weights": { "a": 70, "b": 30 },
+//     "group_notes": { "a": "rocky", "b": "hxj" },
+//     "keys": [ { "key": "sk-…", "group": "a" }, { "key": "sk-…", "group": "b", "weight": 5 }, … ],
+//     "allow": ["sk-…", …] }
+//   group / group_weights = 两级分担：先在"对这个模型还有可用 key 的组"之间按组权重平滑加权轮询（a:b = 7:3），
+//                       某个组的 key 都不可用时它自动退出，流量全落到其它组。不写 group = 都在 default 组。
+//   weight             = 组内权重：组里有带 weight 的就按平滑加权轮询分；都没有 weight 就组内随机。
+//                        不写 weight 的 key 只在同组带 weight 的都不可用时才用（备用）。
+//   group_notes        = 组的备注（组名 → 文字，最长 20 个字），只用于显示，不参与选 key
+//   allow              = 额外接受的客户端凭证：客户端拿它进来，由池子代为出 key（本身不参与分担）
+// 日志 / 健康检查 / 响应头里只出现"序号(末 4 位)"，不出现 key 本身。
+let KEYS = [];                                       // [{ key, weight, group, label, tag }]
+let ALLOW = [];                                      // [key]
+let GROUP_WEIGHTS = {};                              // 组名 → 组间权重
+let GROUP_NOTES = {};                                // 组名 → 备注
+let keyMtime = 0;                                    // 上次加载时的文件修改时间
+let keyText = null;                                  // 上次读到的 key 文件内容；stat 不可用时退化为按内容比对
+let keyFileMissing = false;                         // key 文件上一次是否读不到（只在状态变化时记日志，避免每 2 秒刷一条）
+let keyStatErr = false;                             // 上一次 stat 是否失败
+const cur = {};                                      // 组内平滑加权轮询的当前权重（下标 = key 下标）
+const gcur = {};                                     // 组间平滑加权轮询的当前权重（键 = 组名）
+function loadKeys(file, reason) {
+  if (!file) {
+    if (KEYS.length || ALLOW.length) { KEYS = []; ALLOW = []; GROUP_WEIGHTS = {}; GROUP_NOTES = {}; keyCool.clear(); pairCool.clear(); probeAt.clear(); level503.clear(); levelCool.clear(); pair503.clear(); relayGroups.clear(); for (const k of Object.keys(cur)) delete cur[k]; for (const k of Object.keys(gcur)) delete gcur[k]; log('key 池配置已移除，池子清空'); }
+    return;
+  }
+  if (file !== keyFilePath) { keyFilePath = file; keyMtime = 0; keyText = null; keyFileMissing = false; keyStatErr = false; }
+  let m = null, statErr = null;
+  try { m = fs.statSync(file).mtimeMs; } catch (e) { statErr = e; }
+  if (keyStatErr !== !!statErr) {
+    keyStatErr = !!statErr;
+    if (statErr) log(`key 池文件读不到修改时间（${statErr.code || statErr.message}），改为按内容比对探测变更：${file}`); else log('key 池文件修改时间恢复可读');
+  }
+  let txt;
+  try { txt = fs.readFileSync(file, 'utf8'); } catch (e) {
+    // 同步盘上的文件可能短暂不可读：沿用现有的 key，等它恢复
+    if (!keyFileMissing) { keyFileMissing = true; log(`key 池文件暂时读不到（${e.code || e.message}），沿用现有的 ${KEYS.length} 个 key，恢复后自动加载：${file}`); }
+    return;
+  }
+  if (keyFileMissing) { keyFileMissing = false; log('key 池文件恢复可读'); }
+  if (statErr ? txt === keyText : m === keyMtime) return;
+  const prevText = keyText, prevMtime = keyMtime;
+  keyText = txt; keyMtime = m;
+  try {
+    const o = JSON.parse(txt);
+    const arr = Array.isArray(o) ? o : (o.keys || []);
+    const keys = arr.map((x, i) => {
+      const k = typeof x === 'string' ? x : (x && x.key);
+      const w = typeof x === 'object' && x !== null ? Number(x.weight) : 0;
+      const g = typeof x === 'object' && x !== null ? String(x.group || '').trim() : '';
+      const key = String(k || '').trim();
+      return { key, weight: Number.isFinite(w) && w > 0 ? w : 0, group: g || 'default', label: `#${i + 1}(…${key.slice(-4)})`, tag: `#${i + 1}(*${key.slice(-4)})` };   // tag 是纯 ASCII，能放进响应头
+    }).filter(x => x.key);
+    const gw = (!Array.isArray(o) && o.group_weights && typeof o.group_weights === 'object') ? o.group_weights : {};
+    const groupWeights = {};
+    for (const [g, w] of Object.entries(gw)) if (Number(w) > 0) groupWeights[String(g).trim()] = Number(w);
+    const gn = (!Array.isArray(o) && o.group_notes && typeof o.group_notes === 'object') ? o.group_notes : {};
+    const groupNotes = {};                            // 只收"非空字符串"，最多 20 个字（它要显示在表格和图例里，不能太长）
+    for (const [g, n] of Object.entries(gn)) if (typeof n === 'string' && n.trim()) groupNotes[String(g).trim()] = n.trim().slice(0, 20);
+    const allow = (Array.isArray(o) ? [] : (o.allow || [])).map(x => String(typeof x === 'string' ? x : (x && x.key) || '').trim()).filter(Boolean);
+    KEYS = keys; ALLOW = allow; GROUP_WEIGHTS = groupWeights; GROUP_NOTES = groupNotes;
+    keyCool.clear(); pairCool.clear(); probeAt.clear(); level503.clear(); levelCool.clear(); pair503.clear(); relayGroups.clear(); for (const k of Object.keys(cur)) delete cur[k]; for (const k of Object.keys(gcur)) delete gcur[k];   // key 的下标变了，旧的熔断状态作废
+    log(`key 池已加载${reason ? `（${reason}）` : ''}：${keys.length} 个 key —— ${keys.map(k => `${k.label}[组 ${k.group}]${k.weight ? ` w=${k.weight}` : ''}`).join('，')}；组权重 ${JSON.stringify(groupWeights)}${Object.keys(groupNotes).length ? `；组备注 ${JSON.stringify(groupNotes)}` : ''}；备用凭证 ${allow.length} 个`);
+  } catch (e) { keyText = prevText; keyMtime = prevMtime; log(`key 池文件解析失败，沿用现有的 ${KEYS.length} 个 key：${e.message}`); }
+}
+loadKeys(cfg.key_pool_file, '启动');
+setInterval(() => { hotReload(); loadKeys(cfg.key_pool_file); }, 2000).unref();
+
+function presentedKey(req) {
+  const x = req.headers['x-api-key'];
+  if (typeof x === 'string' && x) return x.trim();
+  const a = req.headers.authorization;
+  const m = /^Bearer\s+(.+)$/i.exec(typeof a === 'string' ? a : '');
+  return m ? m[1].trim() : '';
+}
+// 常量时间比较，避免按字符逐位短路
+function secretEq(a, b) {
+  const A = Buffer.from(String(a)), B = Buffer.from(String(b));
+  if (A.length !== B.length) return false;
+  let d = 0;
+  for (let i = 0; i < A.length; i++) d |= A[i] ^ B[i];
+  return d === 0;
+}
+// 只有客户端出示的凭证在 keys ∪ allow 里才由池子接管（入口在公网上，不能变成"谁来都能用池里的 key"）
+function clientKeyAllowed(req) {
+  const p = presentedKey(req);
+  if (!p) return false;
+  for (const k of KEYS) if (secretEq(p, k.key)) return true;
+  for (const k of ALLOW) if (secretEq(p, k)) return true;
+  return false;
+}
+
+// ---- 本地并发整形：最多 MAXC 个请求同时打上游，其余 FIFO 排队 ----
+let inFlight = 0;
+const queue = [];
+const acquire = () => new Promise(res => { if (inFlight < MAXC) { inFlight++; res(); } else queue.push(res); });
+const release = () => { const next = queue.shift(); if (next) next(); else inFlight--; };
+
+// 到中转的连接池：keep-alive，最多同时 64 条连接，一条连接用完放回池里给下一个请求复用。
+// 实测 AnZhi-PC（2026-12-10）：新建一条连接（TCP + TLS 握手）205 ms，复用只要 76 ms；中转那一侧闲置 105 秒以上也不会主动断开。
+const agent = (UP.protocol === 'https:' ? https : http).Agent({ keepAlive: true, maxSockets: 64 });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const readAll = s => new Promise(res => { const cs = []; s.on('data', c => cs.push(c)); s.on('end', () => res(Buffer.concat(cs))); s.on('error', () => res(Buffer.concat(cs))); });
+const readReq = readAll;
+
+function filterHeaders(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (['transfer-encoding', 'connection', 'keep-alive', 'content-encoding', 'content-length'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+// 发给中转的请求体 gzip：zlib 在 libuv 的线程池里压（不占事件循环）；同一个请求体（同一个 Buffer，换 key / 换模型重发时还是它）只压一次。
+// 只压 JSON、达到 upstream_gzip_min_bytes 的请求体；客户端自己已经压缩过的不动；中转不收（见 handle）时 10 分钟内不再压。
+let gzCache = new WeakMap(), gzBrokenUntil = 0;
+function gzipFor(clientReq, body) {
+  if (!GZIP_LEVEL || body.length < Math.max(1, GZIP_MIN) || Date.now() < gzBrokenUntil || !/json/i.test(String(clientReq.headers['content-type'] || '')) || clientReq.headers['content-encoding']) return Promise.resolve({ body, gz: false });
+  let p = gzCache.get(body);
+  if (!p) {
+    p = new Promise((res, rej) => zlib.gzip(body, { level: GZIP_LEVEL }, (e, out) => (e ? rej(e) : res(out.length < body.length ? { body: out, gz: true } : { body, gz: false }))))
+      .catch(() => ({ body, gz: false }));            // 压缩出错就按不压缩发，不影响请求
+    gzCache.set(body, p);
+  }
+  return p;
+}
+
+// ---- 边收边压边发 ----
+// 以前是"收完客户端的请求体 → 压缩 → 再发给中转"，两程串着走（AnZhi-PC 上实测收 2 MB 要半秒、6 MB 要两秒多，这段时间白白加在首字节上）。
+// 现在第一次发的时候不等收完：收到多少就压多少、发多少（不带 Content-Length 的分块上传，中转实测收，2026-12-10），收和传同时进行。
+// 请求体仍然整份留在内存里：换 key / 换模型重发时用的是完整的 Buffer（走 sendUpstream 的老路）。中转哪天不收分块上传了（见 handle），
+// 同一个请求改回"收完再发"重发，10 分钟内不再边收边发；upstream_stream = false 可以彻底关掉。
+let streamBrokenUntil = 0;
+const streamable = req => STREAM && GZIP_LEVEL && Date.now() >= streamBrokenUntil && Date.now() >= gzBrokenUntil
+  && isMessages(req) && Number(req.headers['content-length']) >= Math.max(1, GZIP_MIN) && /json/i.test(String(req.headers['content-type'] || ''))
+  && !req.headers['content-encoding'] && !req.headers.expect;      // 只处理"本来就要 gzip 的那种请求"：客户端声明了长度、JSON、自己没压缩过
+const CLIENT_ABORTED = new Error('client aborted during upload');
+class StreamBody {
+  constructor(req) {
+    this.req = req; this.cs = []; this.len = 0; this.tap = null; this.buf = null; this.over = false; this.paused = false; this.headDone = false;
+    let head, done;
+    this.headP = new Promise(r => { head = r; });
+    this.done = new Promise(r => { done = r; });
+    const fin = ok => {                               // 客户端的请求体收完了（ok）或者中途断了（!ok）
+      if (this.over) return;
+      this.over = true;
+      const t = this.tap; this.tap = null;
+      if (this.paused) { this.paused = false; req.resume(); }
+      if (req.trace) { req.trace.readMs = Date.now() - req.trace.t0; req.trace.bytes = this.len; }
+      if (!this.headDone) { this.headDone = true; head(this.headOf()); }
+      if (t) { if (ok) t.fin(); else t.abort(); }
+      done();
+    };
+    req.on('data', c => {
+      this.cs.push(c); this.len += c.length;
+      if (!this.headDone && this.len >= 256) { this.headDone = true; head(this.headOf()); }
+      if (this.tap) {
+        let ok = true;
+        try { ok = this.tap.put(c); } catch { ok = true; }                           // 水龙头那边自己出错会走它的失败处理，这里不再喂就是了
+        if (ok === false && !this.paused) { this.paused = true; req.pause(); }      // 上游收得慢：让客户端也慢下来（内存里不留两份）
+      }
+    });
+    req.on('end', () => fin(true));
+    req.on('error', () => fin(false));
+    req.on('close', () => fin(false));
+  }
+  headOf() { return this.cs.length === 1 ? this.cs[0].subarray(0, 256) : Buffer.concat(this.cs, Math.min(this.len, 256)); }
+  head() { return this.headP; }                       // 开头的 256 字节（读 model 用）；请求体更短就是整份
+  untap() {                                           // 摘掉水龙头（之后的块只留在内存里）；被暂停的客户端放行
+    this.tap = null;
+    if (this.paused) { this.paused = false; this.req.resume(); }
+  }
+  flow() { if (this.paused) { this.paused = false; this.req.resume(); } }
+  async full() {                                      // 完整的请求体：客户端还没发完就等它发完（重发 / 改 model 用）
+    this.untap();
+    await this.done;
+    return this.buf || (this.buf = Buffer.concat(this.cs));
+  }
+  send(headers, method, path, tr) {
+    return new Promise((resolve, reject) => {
+      let settled = false, fed = false, out = 0, endOk;
+      const ended = new Promise(r => { endOk = r; });         // 请求体已经全部交给上游（req.end 已调用）
+      const gz = zlib.createGzip({ level: GZIP_LEVEL, writableHighWaterMark: 1 << 20 });   // 输入侧攒到 1 MB 没压完才算"上游收得慢"（默认 16 KB 比一块请求体还小，会一块一停）
+      const req = (UP.protocol === 'https:' ? https : http).request({
+        hostname: UP.hostname, port: UP.port || (UP.protocol === 'https:' ? 443 : 80),
+        method, path, headers, agent,
+      }, async res => {
+        if (settled) return;
+        if (!fed) {
+          if (res.statusCode >= 300 && !this.over) {
+            // 中转在客户端发完之前就回了错：不再往上发；这条上游连接带着半截请求体不能复用，应答被读完之后就掐掉。
+            // 错误应答不用等：调用方读完它再决定换 key / 换模型，到那时才需要完整请求体（full() 会等客户端发完）
+            this.untap();
+            const kill = () => { gz.destroy(); req.destroy(); };   // 客户端那边的应答流读完（或断了）之后 'end' / 'close' 都会来，两个都挂上保险
+            res.on('end', kill); res.on('close', kill); res.on('error', kill);
+          } else {
+            await ended; if (settled) return;          // 成功的应答不该早于请求体发完；真遇到了就等发完再交出去（这条连接之后才能干净地复用）
+          }
+        }
+        this.untap();
+        if (tr) { tr.bytes = this.len; tr.gzBytes = out; tr.stream = 1; }
+        req.streamed = true;
+        resolve({ req, res });
+      });
+      const fail = e => { if (settled) return; settled = true; this.untap(); gz.destroy(); req.destroy(); reject(e); };
+      gz.on('data', c => { out += c.length; if (!req.destroyed && !req.write(c)) { gz.pause(); req.once('drain', () => gz.resume()); } });
+      gz.on('end', () => { fed = true; endOk(); if (!req.destroyed) req.end(); });
+      gz.on('drain', () => this.flow());
+      gz.on('error', fail);                            // 压缩流出错：这次发送作废，调用方按网络错误重发
+      req.on('error', fail);                           // 连不上 / 对端复位 / 空闲超时（应答开始之后的错由调用方的 res 'error' 处理）
+      req.setTimeout(IDLE_MS, () => req.destroy(new Error('upstream idle timeout')));
+      for (const c of this.cs) gz.write(c);            // 已经到手的块先压了发出去（它们本来就在内存里，不看背压）
+      if (this.over) gz.end(); else this.tap = { put: c => gz.write(c), fin: () => gz.end(), abort: () => fail(CLIENT_ABORTED) };
+    });
+  }
+}
+
+// key 为 null：原样转发客户端的凭证；否则用池子里的 key 覆盖 Authorization / x-api-key。tr = 这次调用的记录（可以不传），填请求体大小
+async function sendUpstream(clientReq, body, key, tr) {
+  const headers = { ...clientReq.headers };
+  delete headers.host; delete headers.connection; delete headers['content-length'];
+  delete headers['accept-encoding']; delete headers['proxy-connection'];   // 要 identity：403 body 可读 + SSE 直通
+  delete headers['transfer-encoding']; delete headers.trailer;             // 请求体的分块方式由这里重新决定（带 Content-Length 整份发，或者自己分块发）；客户端的 Transfer-Encoding 转发过去会和 Content-Length 打架（2026-12-10 测出会被上游回 400）
+  if (key) { headers['authorization'] = 'Bearer ' + key; headers['x-api-key'] = key; }
+  if (body instanceof StreamBody) {                   // 请求体还在从客户端收：边收边压边发（分块上传，不带 Content-Length）
+    headers['content-encoding'] = 'gzip';
+    if (tr) { tr.bytes = body.len; tr.stream = 1; }
+    return body.send(headers, clientReq.method, clientReq.url, tr);
+  }
+  const z = await gzipFor(clientReq, body);          // 上行只有约 8 Mbps：大的请求体先 gzip 再发，上传时间只有原来的几分之一
+  if (body.length) { headers['content-length'] = z.body.length; if (z.gz) headers['content-encoding'] = 'gzip'; }
+  if (tr) { tr.bytes = body.length; tr.gzBytes = z.gz ? z.body.length : 0; }
+  return new Promise((resolve, reject) => {
+    const req = (UP.protocol === 'https:' ? https : http).request({
+      hostname: UP.hostname, port: UP.port || (UP.protocol === 'https:' ? 443 : 80),
+      method: clientReq.method, path: clientReq.url, headers, agent,
+    }, res => resolve({ req, res }));
+    req.gzipped = z.gz;
+    req.setTimeout(IDLE_MS, () => req.destroy(new Error('upstream idle timeout')));
+    req.on('error', reject);
+    if (z.body.length) req.write(z.body);
+    req.end();
+  });
+}
+
+const NET_RETRYABLE = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND']);
+
+// 把上游的错误响应原样交还客户端（已经读完上游 body）
+function passError(clientRes, status, headers, errBody) {
+  const h = filterHeaders(headers);
+  h['x-relay-proxy'] = BUILD;
+  clientRes.writeHead(status, h);
+  clientRes.end(errBody);
+}
+const kbOf = n => (n >= 102400 ? Math.round(n / 1024) : Math.round(n / 102.4) / 10);   // 字节数 → KB：大了取整，小的留一位小数（不然几百字节会显示成 0）
+// 成功的日志行末尾多带一段：请求体多大、gzip 后多大、收请求体用了多久、中转多久开始应答（都从请求到达代理算起），用来看代理有没有拖慢请求
+const perfTag = tr => (tr && tr.model ? ` body=${Math.round((tr.bytes || 0) / 1024)}KB${tr.gzBytes ? `(gz ${kbOf(tr.gzBytes)}KB)` : ''}${tr.stream ? ' 边收边发' : ''} read=${tr.readMs || 0}ms ttfb=${tr.headAt ? tr.headAt - tr.t0 : 0}ms` : '');
+
+// 一次请求的走法 —— 优先级：源模型 > 链上下一级 > … > 链尾；同一级内先换 key，换不动了再换模型：
+//   ① 这一级有可用的 key → 按权重选一个发出去；
+//   ② 这一级所有 key 都在熔断中，但离上次"回探"已超过 PROBE_MS → 放这一个请求回去探一个 key
+//      （所以链尾的临时兜底不会变成"一直用"：前面的模型一恢复，最迟一个回探周期就切回去）；
+//   ③ 否则直接去下一级；
+//   ④ 链也走完：本请求已经打过上游就把最后一次错误原样带回；一次都没打过就强制试一次把错误带回。
+async function handle(clientReq, clientRes, rawBody) {
+  const t0 = Date.now();
+  const isMsg = isMessages(clientReq);
+  let live = rawBody instanceof StreamBody ? rawBody : null;      // 还没收完的请求体：第一次发的时候边收边压边发
+  let src = isMsg ? bodyModel(live ? await live.head() : rawBody) : '';
+  if (live && isMsg && !src) { rawBody = await live.full(); src = bodyModel(rawBody); live = null; }   // model 不在开头：等整份请求体再找，按老路发
+  if (src) knownSources.add(src);
+  const chain = Object.prototype.hasOwnProperty.call(FALLBACKS, src) ? FALLBACKS[src] : [];   // 兜底链；没配置 = 空链（只换 key）
+  const pooled = isMsg && KEYS.length > 0 && clientKeyAllowed(clientReq);                      // 客户端凭证在池里：由池子代出 key
+  const fbOn = isMsg && (chain.length > 0 || pooled);                                         // 需要识别"额度类 429"的请求
+  const tr = clientReq.trace || {};                   // 查询页面的记录（server 里建的，结束时由 noteRecent 收走）：模型、最终用的 key、换 key 次数、最后一次失败的原因
+  tr.model = src;
+  let body = null;                                    // 这一次要发出去的请求体；发送前才由 prepare() 准备
+  let sentOnce = false, fullBuf = null;               // sentOnce = 这个请求已经发过一次（之后一律发完整的请求体，不再边收边发）
+  const whole = async () => fullBuf || (fullBuf = live ? await live.full() : rawBody);   // 完整的、没改过 model 的请求体
+  const prepare = async () => body || (body = level > 0 ? swapModel(await whole(), via) : (live && !sentOnce) ? live : await whole());
+  let via = '';                                     // via 非空 = 本次请求已改用兜底模型
+  let level = 0, curKey = NO_KEY;                   // level = 当前发往链上第几级（0 = 源模型本身）
+  let haveKey = false, forced = false, probing = false;
+  let fails = 0, failMs = 0, sentAt = t0, levelDone = false;   // 当前这一级上，本请求已失败几次 / 失败累计耗时；达到 KEY_PROBES 次或 KEY_PROBE_BUDGET_MS 就不再在这一级选 key。levelDone = 已决定本请求不再回到这一级（即使某个 key 的熔断在等待期间过期了）
+  let attempted = false, lastErr = null;            // attempted = 本请求已打过上游；lastErr = 最近一次失败的上游响应
+  const setLevel = L => { level = L; fails = 0; failMs = 0; levelDone = false; via = L > 0 ? modelAt(src, chain, L) : ''; body = null; };   // 请求体留到发送前再准备（可能是还没收完的 StreamBody）
+  if (chain.length && FB_FORCE.has(src)) setLevel(1);   // 仅供联调：强制从第 1 级兜底模型开始
+  const kLabel = () => (pooled && KEYS[curKey] ? ` [key ${KEYS[curKey].label}]` : '');
+  const tag = () => `${via ? ` [模型 ${src}→${via}]` : src ? ` [模型 ${src}]` : ''}${kLabel()}`;
+  for (let attempt = 0; ; attempt++) {
+    if (clientRes.destroyed) return;                // 客户端已断开（如用户中断），不再重发
+    if (live && sentOnce) {                           // 重发：用完整的请求体（客户端还没发完就等它发完；等的过程中客户端断了就不发了）
+      fullBuf = await live.full(); live = null; if (level === 0) body = null;
+      if (clientRes.destroyed) return;
+    }
+    forced = false; probing = false;
+    if (!haveKey) {
+      for (;;) {
+        const now = Date.now();
+        const avail = levelDone ? [] : candidates(src, level, pooled, now);   // 这一级现在可用的 key；本请求已放弃这一级则视为没有
+        if (avail.length && fails < KEY_PROBES) { curKey = weightedPick(avail); break; }   // 本请求在这一级的试 key 额度用完就不再选
+        if (!avail.length && fbOn && now - (probeAt.get(levelKey(src, level)) || 0) >= PROBE_MS) {
+          const pk = pooled ? earliestKey(src, level) : NO_KEY;     // 回探：挑最久没试过的那个 key
+          if (pk !== null) {
+            probing = true;
+            probeAt.set(levelKey(src, level), now);
+            curKey = pk;
+            log(`回探 ${modelAt(src, chain, level)}：${pooled ? `用 key ${KEYS[pk].label}` : ''}试一次，成功就切回 ${clientReq.url}`);
+            break;
+          }
+        }
+        if (!avail.length) noteSkip(src, level, pooled);          // 只记"整级都没有可用 key"的情况；"本请求额度用完"上面已经记过
+        if (level < chain.length) { setLevel(level + 1); continue; }
+        if (attempted && lastErr) {
+          log(`优先级链走完（${src}${chain.length ? ` → ${chain.join(' → ')}` : ''}），把最后一次上游错误 ${lastErr.status} 原样带回 ${clientReq.url}${tag()}`);
+          passError(clientRes, lastErr.status, lastErr.headers, lastErr.body);
+          return;
+        }
+        curKey = pooled ? pickForced(src, level) : NO_KEY; forced = true;
+        break;
+      }
+    }
+    haveKey = false;
+    attempted = true;
+    await acquire();
+    let released = false;
+    const finish = () => { if (!released) { released = true; release(); } };
+    try {
+      sentAt = Date.now();
+      tr.via = via; tr.key = pooled && KEYS[curKey] ? KEYS[curKey].tag : ''; tr.group = pooled && KEYS[curKey] ? KEYS[curKey].group : '';   // 这次发往上游用的是哪个 key（页面要显示；key 池随时可能热加载，所以记字符串不记下标）
+      if (!tr.sentAt) tr.sentAt = Date.now();
+      const b = await prepare();
+      sentOnce = true;                              // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
+      const { req, res } = await sendUpstream(clientReq, b, pooled && KEYS[curKey] ? KEYS[curKey].key : null, tr);
+      if (!tr.firstHead) tr.firstHead = Date.now();
+
+      if (res.statusCode === 403) {
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();                                    // 403 响应已收完，连接结束
+        const concurrent = /concurrent/i.test(errBody);
+        if (concurrent) tr.reason = '并发限流';
+        if (concurrent && attempt < WAITS.length) {
+          const w = WAITS[attempt];
+          log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${attempt + 1} 次，休眠 ${w}ms${kLabel()}`);
+          await sleep(w);
+          continue;
+        }
+        if (concurrent) {
+          // 本地退避已耗尽：伪装成 429 限流交还 Claude Code 原生重试循环，避免回合被 403 杀死
+          log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽(${WAITS.length}次/${WAITS.reduce((a, b) => a + b, 0)}ms)，转 429 交给客户端重试${kLabel()}`);
+          clientRes.writeHead(429, {
+            'content-type': 'application/json',
+            'retry-after': String(cfg.final_retry_after_s ?? 15),
+            'x-relay-proxy': 'concurrent-limit-exhausted',
+          });
+          clientRes.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).' } }));
+          return;
+        }
+        lastErr = { status: 403, headers: res.headers, body: errBody };
+        if (pooled && !forced && KEY_PATTERN.test(errBody)) {
+          // 这个 key 自身的问题（被封禁 / 额度用尽 / 分组下没有这个模型 / 令牌没开这个模型…）：熔断它，同一个请求换下一个 key 重发
+          // keyOnly = 只是"这个 key × 这个模型"不行（别的模型还能用它），其余的是这个 key 对所有模型都先不用
+          const now = Date.now();
+          const keyOnly = /无可用渠道|无权访问|无权使用|no access to model|no available channel/.test(errBody);
+          const until = /封禁|banned/.test(errBody) ? now + KEY_BANNED_MS : keyOnly ? now + KEY_NOMODEL_MS : Math.max(coolUntil(errBody), now + FB_COOLDOWN_MS);
+          if (keyOnly) pairCool.set(pairKey(curKey, src, level), until); else keyCool.set(curKey, until);
+          tr.reason = 'key 不可用（403）'; tr.switches++;
+          log(`key 切换 ${KEYS[curKey].label}：上游 403「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」；${mins(until - now)}内${keyOnly ? `不用它请求 ${modelAt(src, chain, level)}` : '不使用它'}`);
+          attempt = -1;
+          continue;
+        }
+        log(`403-其他(透传) ${clientReq.method} ${clientReq.url}${tag()} ${errBody.slice(0, 120)}`);
+        log(`403 ${clientReq.method} ${clientReq.url} ${Date.now() - t0}ms${tag()} inFlight=${inFlight} queued=${queue.length}`);
+        passError(clientRes, 403, res.headers, errBody);
+        return;
+      }
+
+      if (pooled && !forced && res.statusCode === 401) {
+        // 401 = key 无效 / 过期：这个 key 对所有模型都不用了，同一个请求换下一个 key 重发
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();
+        lastErr = { status: 401, headers: res.headers, body: errBody };
+        const now = Date.now(), until = now + KEY_INVALID_MS;
+        keyCool.set(curKey, until);
+        tr.reason = 'key 无效（401）'; tr.switches++;
+        log(`key 切换 ${KEYS[curKey].label}：上游 401「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」；${mins(until - now)}内不使用它`);
+        attempt = -1;
+        continue;
+      }
+
+      if (res.statusCode === 503 && fbOn && !forced) {
+        // 中转对这个模型回 503：多半是"某个分组下模型没有可用渠道"，也可能是别的 503。不看报文是中文还是英文，503 一律按"这个模型这次没应答"处理。
+        // 以前只认中文的"无可用渠道"，报文是英文时把 503 原样交回了客户端（2026-12-11 minimax-m4 上游下线时就这样）。
+        // ① 报文里带着中转的分组名（"分组 huyi 下模型 …" / "… under group huyi"）：同一个分组的 key 对同一个模型是一起没有渠道的，一起熔断 30 分钟；
+        // ② 池子里的请求先换一个别的 key 再试（次数 / 耗时和额度错误共用一份额度），因为可能只是这一个分组没有这个模型；
+        // ③ 短时间内有 2 个不同的分组（报文里没有分组名就是 2 个不同的 key）都回 503，自带凭证的请求 1 次：按整个模型不可用处理——
+        //    链上还有下一级时，这一级只留给回探，本请求直接走下一级；没有下一级可退时照旧换 key，不整级跳过。
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();
+        const from = modelAt(src, chain, level), lk = levelKey(src, level), now = Date.now();
+        const gm = /分组\s*(\S+?)\s*下模型|under\s+group\s+(\S+)/i.exec(errBody);
+        if (gm && pooled) relayGroups.set(curKey, gm[1] || gm[2]);       // 记住这个 key 在中转那边的分组
+        const nomodel = /model_not_found|无可用渠道|no available channel/i.test(errBody);
+        const until = now + (nomodel ? KEY_NOMODEL_MS : FB_COOLDOWN_MS);
+        fails++; failMs += now - sentAt;
+        lastErr = { status: 503, headers: res.headers, body: errBody };
+        if (pooled) {
+          const g = relayGroups.get(curKey);
+          KEYS.forEach((k, i) => { if (i === curKey || (gm && g && relayGroups.get(i) === g)) { pairCool.set(pairKey(i, src, level), until); pair503.add(pairKey(i, src, level)); } });
+        }
+        const down = note503(lk, (pooled && relayGroups.get(curKey)) || `#${curKey}`, pooled ? 2 : 1, now) && level < chain.length;
+        tr.reason = (nomodel ? '模型无可用渠道（503）' : '上游 503') + (down ? '，改用兜底模型' : '');
+        if (pooled && !down && fails < KEY_PROBES && failMs < KEY_PROBE_BUDGET_MS) {
+          tr.switches++;
+          log(`key 切换 ${KEYS[curKey].label}：上游 503「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」；${mins(until - now)}内不用它请求 ${from}`);
+          attempt = -1;
+          continue;
+        }
+        levelDone = true; probeAt.set(lk, now);     // 本请求放弃这一级；也免得循环顶部马上把它当成一次回探再打一遍
+        if (down) levelCool.set(lk, now + LEVEL_DOWN_MS);   // 判为整级不可用：之后只按 PROBE_MS 的节奏放请求回去探
+        log(`${from} 回 503${pooled ? `（key ${KEYS[curKey].label}${gm && pooled ? `，中转分组 ${relayGroups.get(curKey)}` : ''}${down ? '；短时间内多个分组都这样，按整个模型不可用处理' : ''}）` : ''}，这个请求改用${level < chain.length ? '下一级' : '别的 key 也没用，把 503 交回'}${down ? `；${mins(LEVEL_DOWN_MS)}内只放回探` : ''} ${clientReq.url}${tag()}`);
+        attempt = -1;
+        continue;
+      }
+
+      if (fbOn && res.statusCode === 429) {
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();
+        const from = modelAt(src, chain, level);
+        const now = Date.now();
+        lastErr = { status: 429, headers: res.headers, body: errBody };
+        if (pooled && !forced && KEY_PATTERN.test(errBody)) {
+          // 中转侧对这个 key / 用户的频率或额度限制：换 key 就能解决，不算"模型的额度用尽"
+          const until = Math.max(coolUntil(errBody), now + FB_COOLDOWN_MS);
+          keyCool.set(curKey, until);
+          tr.reason = 'key 自身限额（429）'; tr.switches++;
+          log(`key 切换 ${KEYS[curKey].label}：上游 429「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」；${mins(until - now)}内不使用它`);
+          attempt = -1;
+          continue;
+        }
+        if (FB_PATTERN.test(errBody)) {
+          // 额度类错误：熔断"这个 key × 这个模型"，同一个请求先换一个 key 试，不行再换模型
+          // （429 表示请求未被处理，重发没有副作用）
+          { const ec = /\[(\d{4})\]| \((\d{4})\)/.exec(errBody); tr.reason = '额度错误' + (ec ? ' ' + (ec[1] || ec[2]) : ''); }
+          const until = coolUntil(errBody);
+          const failed = curKey;
+          pairCool.set(pairKey(curKey, src, level), until);
+          fails++;
+          failMs += Date.now() - sentAt;
+          // 失败回得快（几百毫秒，多半是这个 key 自己的限额）就继续在这个模型上多试几个 key，力争一次请求内找到能用的；
+          // 失败回得慢（十几秒，多半是整条通道被限）就不再多试，尽快换下一级模型
+          if (pooled && !forced && fails < KEY_PROBES && failMs < KEY_PROBE_BUDGET_MS) {
+            const rest = probing ? [earliestKey(src, level)] : candidates(src, level, true, now);
+            const nxt = rest.length ? weightedPick(rest) : null;
+            if (nxt !== null && nxt !== failed) {
+              curKey = nxt; haveKey = true; tr.switches++;
+              log(`key 轮换 ${KEYS[failed].label} → ${KEYS[nxt].label}：${from} 报额度错误 ${clientReq.url}；${new Date(until).toISOString()} 之前不用 ${KEYS[failed].label} 请求 ${from}`);
+              attempt = -1;
+              continue;
+            }
+          }
+          // 这一级这一轮不再试（换 key 也不行，或没有别的 key 可换）；过了 PROBE_MS 才回来探，回到循环顶部决定下一级
+          levelDone = true;
+          probeAt.set(levelKey(src, level), now);
+          log(`fallback ${from} 报额度错误${pooled ? `（key ${KEYS[failed].label}，这个请求在 ${from} 上已试 ${fails} 个 key）` : ''}，暂不请求 ${from} ${clientReq.url}`);
+          attempt = -1;
+          continue;
+        }
+        log(`429-其他(透传，不触发兜底) ${clientReq.method} ${clientReq.url}${tag()} ${errBody.replace(/\s+/g, ' ').slice(0, 160)}`);
+        log(`429 ${clientReq.method} ${clientReq.url} ${Date.now() - t0}ms${tag()}${via ? '(兜底模型上的非额度 429)' : ''} inFlight=${inFlight} queued=${queue.length}`);
+        passError(clientRes, 429, res.headers, errBody);
+        return;
+      }
+
+      if (req.streamed && (res.statusCode === 400 || res.statusCode === 411 || res.statusCode === 415)) {
+        // 我们是分块上传（不带 Content-Length）的。中转这次没收（回的是"请求体不是 JSON"、"要求 Content-Length"这类）：同一个请求改回
+        // "收完再发"重发，10 分钟内不再边收边发。这个响应体已经读掉了：要么重发，要么只能由这里原样交还（下面的透传不适用）
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();
+        if (/json|请求体|request body|media type|length required|chunked/i.test(errBody)) {
+          streamBrokenUntil = Date.now() + 10 * 60e3;
+          tr.reason = '中转不收分块上传，改收完再发';
+          log(`中转没收分块上传的请求体（${res.statusCode}「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」），改用整份重发 ${clientReq.url}${tag()}；10 分钟内不再边收边发`);
+          haveKey = true; attempt = -1;
+          continue;
+        }
+        log(`${res.statusCode}(分块上传的请求体，原样交还) ${clientReq.method} ${clientReq.url} ${Date.now() - t0}ms${tag()}`);
+        passError(clientRes, res.statusCode, res.headers, errBody);
+        return;
+      }
+
+      if (req.gzipped && (res.statusCode === 400 || res.statusCode === 415)) {
+        // 我们把请求体 gzip 了，而中转这次没解开（回的是"请求体不是 JSON"这类）：同一个请求改用不压缩重发，10 分钟内不再压缩。
+        // 这个响应体已经读掉了：要么重发，要么只能由这里原样交还（下面的透传不适用）
+        const errBody = (await readAll(res)).toString('utf8');
+        finish();
+        if (/json|请求体|request body|media type/i.test(errBody)) {
+          gzBrokenUntil = Date.now() + 10 * 60e3;
+          tr.reason = '中转没解开 gzip，改不压缩重发';
+          log(`中转没解开 gzip 压缩的请求体（${res.statusCode}「${errBody.replace(/\s+/g, ' ').slice(0, 110)}」），改用不压缩重发 ${clientReq.url}${tag()}；10 分钟内不再压缩`);
+          haveKey = true; attempt = -1;
+          continue;
+        }
+        log(`${res.statusCode}(压缩过的请求体，原样交还) ${clientReq.method} ${clientReq.url} ${Date.now() - t0}ms${tag()}`);
+        passError(clientRes, res.statusCode, res.headers, errBody);
+        return;
+      }
+
+      // 正常透传（含 SSE 流式）；并发槽持有到响应流结束
+      if (probing) { pairCool.delete(pairKey(curKey, src, level)); levelRecovered(levelKey(src, level)); }   // 回探成功：这个组合恢复可用，之后的请求直接用它（切回优先级更高的模型）；因 503 被整级跳过的也一起恢复
+      const outHeaders = filterHeaders(res.headers);
+      if (via) outHeaders['x-relay-proxy-model'] = via;
+      if (pooled && KEYS[curKey]) outHeaders['x-relay-proxy-key'] = KEYS[curKey].tag;   // 只有序号和末 4 位，且必须是 ASCII（头里不能有非 Latin-1 字符）
+      outHeaders['x-relay-proxy'] = BUILD;            // 版本标记：任意客户端都能据此确认请求经过了代理（不含任何敏感信息）
+      tr.served = res.statusCode;                     // 上游用这个状态码开始应答了（查询页面的 24h 用量按它判断这次调用算不算数）
+      tr.headAt = Date.now();                         // 中转开始应答的时刻（查询页面的"首字节"）
+      clientRes.writeHead(res.statusCode, outHeaders);
+      res.pipe(clientRes);
+      res.on('end', () => { finish(); log(`${res.statusCode} ${clientReq.method} ${clientReq.url} ${Date.now() - t0}ms${tag()}${probing ? '(回探成功)' : ''}${attempt ? `(含重试${attempt}次)` : ''}${perfTag(tr)} inFlight=${inFlight} queued=${queue.length}`); });
+      res.on('error', e => { finish(); log(`上游流错误 ${e.message} ${clientReq.url}`); clientRes.destroy(); });
+      clientRes.on('close', () => { if (!clientRes.writableEnded) { req.destroy(); } finish(); });
+      return;
+    } catch (e) {
+      finish();
+      if (e === CLIENT_ABORTED || clientRes.destroyed) return;   // 客户端在发请求体的途中就断了：上游那边已经掐掉，没什么可重发的
+      if (attempt < WAITS.length && (NET_RETRYABLE.has(e.code) || /idle timeout/.test(e.message))) {
+        const w = WAITS[attempt];
+        log(`网络错误 ${e.code || e.message} ${clientReq.url} → 休眠 ${w}ms 后重试`);
+        await sleep(w);
+        continue;
+      }
+      tr.reason = '网络错误 ' + (e.code || e.message);
+      log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}`);
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(502, { 'content-type': 'application/json' });
+        clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `relay-retry-proxy upstream error: ${e.code || e.message}` } }));
+      } else clientRes.destroy();
+      return;
+    }
+  }
+}
+
+// 兜底链 / key 池逻辑自身出了意外（bug）：还没给客户端回任何内容时，退化成"原样转发"（用客户端自己的凭证），
+// 不让整个入口 500。2026-12-08 重写时就有一个"声明漏掉"的 bug 在测试里触发了这条路径的价值。
+async function emergencyForward(clientReq, clientRes, body, e) {
+  log('handler 异常，退化成原样转发：' + ((e && e.stack) || e));
+  if (clientReq.trace) clientReq.trace.emg = 1;        // 这次是用客户端自己的凭证原样转发的，不算池子里哪个 key 应答的
+  if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { } return; }
+  if (body instanceof StreamBody) body = await body.full();   // 请求体可能还在收：等收完，按老路整份发
+  try {
+    const { req, res } = await sendUpstream(clientReq, body, null);
+    if (clientReq.trace) clientReq.trace.served = res.statusCode;
+    const outHeaders = filterHeaders(res.headers);
+    outHeaders['x-relay-proxy'] = BUILD + '+emergency';
+    clientRes.writeHead(res.statusCode, outHeaders);
+    res.pipe(clientRes);
+    res.on('error', () => { try { clientRes.destroy(); } catch { } });
+    clientRes.on('close', () => { if (!clientRes.writableEnded) req.destroy(); });
+  } catch (e2) {
+    log('原样转发也失败：' + ((e2 && e2.code) || e2));
+    if (!clientRes.headersSent) {
+      clientRes.writeHead(502, { 'content-type': 'application/json' });
+      clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `relay-retry-proxy upstream error: ${(e2 && e2.code) || e2}` } }));
+    } else clientRes.destroy();
+  }
+}
+
+// ---- 查询页面：各分组的权重 + 最近 N 条 /v1/messages 调用。记录只放内存，重启即清空 ----
+// 记录里只有"序号(末 4 位)"、分组、模型、状态码、耗时、换 key 次数和失败原因，不含 key 本身。
+const RECENT = [];                                    // 最近的调用，新的在后面，最多 RECENT_MAX 条
+let RECENT_MAX = 20, RECENT_USER = '', RECENT_HASH = '';
+function recentCfg(c) {
+  const n = Math.floor(Number(c.recent_page_count ?? 20));
+  return { RECENT_MAX: Number.isFinite(n) && n > 0 ? Math.min(n, 500) : 20, RECENT_USER: String(c.recent_page_user ?? '').trim(), RECENT_HASH: String(c.recent_page_pass_sha256 ?? '').trim().toLowerCase() };
+}
+({ RECENT_MAX, RECENT_USER, RECENT_HASH } = recentCfg(cfg));
+const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
+const isLocalHost = req => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(req.headers.host || '').trim());
+function recentAllowed(req) {                         // 本机直连不用口令；经入口进来的要配了口令并通过 Basic Auth
+  if (isLocalHost(req)) return true;
+  if (!RECENT_USER || !RECENT_HASH) return false;
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(String(req.headers.authorization || ''));
+  if (!m) return false;
+  const plain = Buffer.from(m[1], 'base64').toString('utf8'), i = plain.indexOf(':');
+  return i > 0 && secretEq(plain.slice(0, i), RECENT_USER) && secretEq(sha256(plain), RECENT_HASH);
+}
+function noteRecent(tr, clientRes) {                  // 响应结束（或连接断开）时记一条；统计出任何问题都不能影响转发
+  try {
+    if (!tr || !tr.model) return;                     // 只记 /v1/messages
+    const status = clientRes.writableEnded ? clientRes.statusCode : 499;        // 499 = 客户端提前断开 / 流被中断
+    const cut = (s, n) => String(s ?? '').slice(0, n), emg = tr.emg === 1;      // emg = 池子自己出了意外、改用客户端的凭证原样转发：不是哪个 key 应答的
+    const key = emg ? '' : cut(tr.key, 16), group = emg ? '' : cut(tr.group, 16);
+    RECENT.push({ at: Date.now(), ms: Date.now() - tr.t0, model: cut(tr.model, 60), via: status < 300 ? cut(tr.via, 60) : '', key, group, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0 });   // kb / gz = 请求体大小、gzip 后大小；read = 收完请求体用了多久；ttfb = 中转多久开始应答（都从请求到达代理算起）
+    if (RECENT.length > RECENT_MAX) RECENT.splice(0, RECENT.length - RECENT_MAX);
+    // 近 24 小时用量：上游用 2xx 开始应答了才算一次，记在应答的那个组、请求开始的那个 10 分钟。开始应答后客户端才断开的也算（上游那边已经在算了）。
+    if (tr.served >= 200 && tr.served < 300) { noteUse(group || OWN, tr.t0); noteUseModel(tr.via ? canon(tr.via) : tr.model, !!tr.via, tr.t0); } else useFail[useSlot(tr.t0)]++;
+  } catch { /* ignore */ }
+}
+// ---- 固定配色（写死在代码里，不随数据变）。要求：组与组、key 与 key、模型与模型之间都不相近；组和 key 之间允许相近 ----
+// 12 色主盘。顺序有意义：组按名字 a→l 依次取，越靠前越要分得开（现在只有 a–d，它们也是 24h 图表里的系列）。
+// 这 12 个值不是手挑的，是按 OKLab 色差搜出来的（tools/palette-search.mjs，度量同 dataviz 技能的 validate_palette.js）；
+// 改了这里就跑一遍 tools/palette-check.mjs 复核：12 色两两色差 ≥ 15；前 4 色两两 ≥ 20，红绿色盲模拟下也 ≥ 11。
+// 亮度特意在 0.64–0.94 之间拉开档次：既是深色页面上的文字色，也靠亮度差把色相相近的颜色分开。
+const PALETTE = ['#e94287', '#eebe00', '#00e799', '#a2a8ff', '#00b6af', '#ffbff8', '#a264f6', '#dafe35', '#77ebff', '#008ff4', '#ff8b79', '#f877ef'];
+const GROUP_COLORS = { a: '#e94287', b: '#eebe00', c: '#00e799', d: '#a2a8ff', e: '#00b6af', f: '#ffbff8', g: '#a264f6', h: '#dafe35', i: '#77ebff', j: '#008ff4', k: '#ff8b79', l: '#f877ef' };   // 组名 → 颜色；表里没有的组名按哈希取主盘
+const MODEL_COLORS = { 'minimax-m4': '#a264f6', 'minimax-m3.1-flash': '#77ebff', 'glm-5.4': '#dafe35', 'glm-5.3-flash': '#00b6af', 'kimi-k3': '#f877ef' };   // 常用模型手工定（都取自主盘靠后的位置，不跟 a–d 撞色）；其它模型按哈希取主盘
+const hashOf = s => { let h = 2166136261; for (const c of String(s ?? '')) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; return h; };
+const groupColor = g => GROUP_COLORS[g] || PALETTE[hashOf(g) % PALETTE.length];
+const modelColor = m => MODEL_COLORS[String(m ?? '').toLowerCase()] || PALETTE[hashOf(m) % PALETTE.length];
+// key 的颜色按"末 4 位"的哈希挑，撞了就顺延到下一个没人用的颜色：同一时刻池里的 key 互不相同，新增 key 不影响已有 key 的颜色
+// 同一个 key 有两种写法：分组表里的 label 是 "#1(…TOK4)"，最近记录 / 响应头里的 tag 是纯 ASCII 的 "#1(*TOK4)"，取色时都取括号里的末 4 位
+const keyTail = s => { const t = String(s ?? ''), i = t.lastIndexOf('('); return i >= 0 && t.endsWith(')') ? t.slice(i + 2, -1) : t; };
+function keyColorMap() {
+  const used = new Set(), out = new Map();
+  for (const k of KEYS) {
+    const tail = keyTail(k.label);
+    let s = hashOf(tail) % PALETTE.length;
+    for (let n = 0; n < PALETTE.length && used.has(s); n++) s = (s + 1) % PALETTE.length;
+    used.add(s); out.set(tail, PALETTE[s]);
+  }
+  return out;
+}
+// 模型走势图的颜色：常用模型用写死的 MODEL_COLORS；别的模型按名字哈希从 12 色主盘里挑一个没人用的，并且避开"色盲模拟下分不开"的那几对
+// （CVD_CLOSE：拿 dataviz 技能的 validate_palette.js 对 12 色主盘两两算出来的，值是色盲模拟下的最小色差不到 8 的组合，下标是主盘里的位置）。
+// 常用的 5 个模型两两都分得开（最差 8.8），a–d 四个组也是；这里是为了别的模型偶尔出现在图上时不撞色。挑不出来的由调用方用灰色。
+const CVD_CLOSE = [[0, 4], [2, 10], [3, 11], [4, 10], [5, 8], [6, 9], [9, 11]];
+function modelColorMap(names) {
+  const used = new Set(), out = new Map(), close = c => [...used].some(u => CVD_CLOSE.some(([a, b]) => (a === c && b === u) || (b === c && a === u)));
+  for (const n of names) { const c = MODEL_COLORS[n]; if (c && !out.has(n)) { out.set(n, c); used.add(PALETTE.indexOf(c)); } }   // 先把写死的颜色占住
+  for (const n of names) if (!out.has(n)) for (let k = 0; k < PALETTE.length; k++) { const c = (hashOf(n) + k) % PALETTE.length; if (!used.has(c) && !close(c)) { used.add(c); out.set(n, PALETTE[c]); break; } }
+  return out;
+}
+
+// ---- 近 24 小时用量：每个组成功应答了几次 /v1/messages。只有 144 个"10 分钟"桶，都在内存里，重启清零 ----
+// 某个桶过去 24 小时后，它的槽位被新的桶盖掉，所以不需要定时清理。按组名记，换 key 池（热加载）不影响这里。
+const USE_STEP = 600e3, USE_N = 144, USE_PRICE = 0.01, OWN = '(own)';   // 10 分钟一个点 × 144 = 24 小时；每次调用按 0.01 美元估；OWN = 不经池子、用客户端自带凭证成功的那一类（JSON 里不能拿空字符串当名字）
+const useTick = new Int32Array(USE_N);                   // 每个槽位现在是哪个桶（本地时间，1970 年以来的第几个 10 分钟）；0 = 空的
+const useFail = new Int32Array(USE_N);                   // 没成功的调用（上游没给出 2xx），不计入任何组
+const useBy = new Map();                                 // 组名 → Int32Array(USE_N)
+const useByModel = new Map();                            // 实际应答的模型名 → Int32Array(USE_N)（被兜底的算在兜底模型上）
+const useFbModel = new Map();                            // 模型名 → Int32Array(USE_N)：其中是别的模型兜底过来的次数
+const OTHER = '(other)';                                 // 一天里用到的模型太多时，剩下的并成"其他"（JSON 里不能拿空字符串当名字）
+const useZone = ms => new Date(ms).getTimezoneOffset() * 60e3;                          // 本地时间和 UTC 差多少毫秒
+const useIndexOf = at => Math.floor((at - useZone(at)) / USE_STEP);                      // 本地时间的"第几个 10 分钟"
+const useStartOf = h => { const ms = h * USE_STEP; return ms + useZone(ms + useZone(ms)); };   // 桶序号 → 这一刻的时间戳（时区偏移取两遍，夏令时切换的那一小时也准）
+function useSlot(at) {
+  const h = useIndexOf(at), s = h % USE_N;
+  if (useTick[s] !== h) { useTick[s] = h; useFail[s] = 0; for (const a of useBy.values()) a[s] = 0; for (const a of useByModel.values()) a[s] = 0; for (const a of useFbModel.values()) a[s] = 0; }
+  return s;
+}
+const bump = (m, name, s) => (m.get(name) || m.set(name, new Int32Array(USE_N)).get(name))[s]++;
+function noteUse(group, at) { bump(useBy, group, useSlot(at)); }
+function noteUseModel(model, fb, at) { const s = useSlot(at); bump(useByModel, model, s); if (fb) bump(useFbModel, model, s); }
+function usageData(now) {
+  const cur = useIndexOf(now), buckets = [], mCalls = new Map();
+  const slot = i => { const h = cur - USE_N + 1 + i, s = h % USE_N; return useTick[s] === h ? s : -1; };   // 这一格对应的槽位；-1 = 这个桶已经不在窗口里
+  for (let i = 0; i < USE_N; i++) { const s = slot(i); if (s >= 0) for (const [name, a] of useByModel) if (a[s]) mCalls.set(name, (mCalls.get(name) || 0) + a[s]); }
+  const order = [];                                      // 模型的固定顺序：兜底链上的按"源模型、它的兜底模型"排（链长的主力链在前），其余按调用次数
+  for (const [src, ch] of [...Object.entries(FALLBACKS)].sort((a, b) => b[1].length - a[1].length)) for (const n of [src, ...ch]) { const c = canon(n); if (!order.includes(c)) order.push(c); }
+  const all = [...mCalls.keys()].sort((a, b) => { const x = order.indexOf(a), y = order.indexOf(b); return (x < 0) !== (y < 0) ? (x < 0 ? 1 : -1) : x >= 0 ? x - y : mCalls.get(b) - mCalls.get(a); });
+  const keep = new Set(all.length > 8 ? all.slice(0, 7) : all);   // 一天里用到 8 个以上的模型：前 7 个各画一条线，其余并成"其他"
+  const fold = m => (keep.has(m) ? m : OTHER);
+  for (let i = 0; i < USE_N; i++) {
+    const s = slot(i), g = Object.create(null), m = Object.create(null), fb = Object.create(null);
+    if (s >= 0) {
+      for (const [name, a] of useBy) if (a[s]) g[name] = a[s];
+      for (const [name, a] of useByModel) if (a[s]) { const k = fold(name); m[k] = (m[k] || 0) + a[s]; }
+      for (const [name, a] of useFbModel) if (a[s]) { const k = fold(name); fb[k] = (fb[k] || 0) + a[s]; }
+    }
+    buckets.push({ at: useStartOf(cur - USE_N + 1 + i), n: Object.values(g).reduce((x, y) => x + y, 0), failed: s >= 0 ? useFail[s] : 0, g, m, fb });
+  }
+  const calls = new Map(), peak = new Map();
+  for (const b of buckets) for (const [name, v] of Object.entries(b.g)) { calls.set(name, (calls.get(name) || 0) + v); peak.set(name, Math.max(peak.get(name) || 0, v)); }
+  const names = [...new Set([...Object.keys(GROUP_WEIGHTS), ...calls.keys()])].filter(g => g !== OWN && calls.has(g));   // 先按配置里的顺序，再按第一次出现的顺序
+  if (calls.has(OWN)) names.push(OWN);
+  const series = names.map(g => ({ group: g, calls: calls.get(g), peak: peak.get(g), note: g === OWN ? '' : GROUP_NOTES[g] || '' })), total = series.reduce((a, s) => a + s.calls, 0);
+  const mTot = new Map(), mPeak = new Map(), mFb = new Map();
+  for (const b of buckets) for (const [name, v] of Object.entries(b.m)) { mTot.set(name, (mTot.get(name) || 0) + v); mPeak.set(name, Math.max(mPeak.get(name) || 0, v)); mFb.set(name, (mFb.get(name) || 0) + (b.fb[name] || 0)); }
+  const st503 = new Set(), stSkip = new Set();          // 模型当前的状态：因 503 整级不请求 / 因熔断被跳过（来自 fallbackOpen）
+  for (const o of Object.values(fbOpenNow())) { for (const m of o.down503 || []) st503.add(canon(m)); for (const m of o.skip) stSkip.add(canon(m)); }
+  const seen = new Set(), models = [];                 // 线的顺序：和 all 一致（兜底链上的在前），"其他"一定排最后
+  for (const m of all) { const k = fold(m); if (mTot.has(k) && !seen.has(k)) { seen.add(k); models.push(k); } }
+  const mSeries = models.map(m => ({ model: m, calls: mTot.get(m), peak: mPeak.get(m), fallbacks: mFb.get(m) || 0, state: m !== OTHER && st503.has(m) ? '503 暂不请求' : m !== OTHER && stSkip.has(m) ? '熔断中' : '' }));
+  return { hours: 24, step_min: USE_STEP / 60e3, price: USE_PRICE, total, cost: Math.round(total * USE_PRICE * 100) / 100, failed: buckets.reduce((a, b) => a + b.failed, 0), series, models: mSeries, buckets };
+}
+
+function recentData() {
+  const groups = new Map(), now = Date.now(), part = new Map(), kc = keyColorMap(), count = new Map();   // part = 每个 key 还在"按模型熔断"的模型 → 到期时间
+  for (const [pk, until] of pairCool) {
+    if (until <= now) continue;
+    const [ki, src, lv] = pk.split('|'), i = Number(ki);
+    if (!KEYS[i]) continue;
+    const model = lv === '0' ? src : ((FALLBACKS[src] || [])[Number(lv) - 1] || src);         // 兜底链上第 N 级失败 = 实际是链上那个模型不可用
+    const m = part.get(i) || new Map(); m.set(model, Math.max(m.get(model) || 0, until)); part.set(i, m);
+  }
+  for (const r of RECENT) if (r.group) count.set(r.group, (count.get(r.group) || 0) + 1);      // 最近记录里每个组各几条
+  for (const g of Object.keys(GROUP_WEIGHTS)) groups.set(g, { group: g, keys: [] });          // 先按配置里的顺序列出有权重的组
+  keysOpenNow().forEach((k, i) => {
+    const p = part.get(i), active = k.state === 'active';
+    if (p && p.size && active) k.state = '暂不用于 ' + [...p].map(([m, u]) => `${m}（${Math.max(1, Math.ceil((u - now) / 60e3))} 分钟）`).join('、');
+    else if (!active) k.state = k.state.replace(/^cooling (\d+)min$/, '所有模型暂停 $1 分钟');
+    else k.state = '可用';
+    k.usable = active && !(p && p.size);
+    k.color = kc.get(keyTail(k.label)) || PALETTE[hashOf(k.label) % PALETTE.length];
+    if (!groups.has(k.group)) groups.set(k.group, { group: k.group, keys: [] }); groups.get(k.group).keys.push(k);
+  });
+  const out = [...groups.values()];
+  for (const g of out) g.weight = GROUP_WEIGHTS[g.group] > 0 ? GROUP_WEIGHTS[g.group] : 1;   // 没配权重的组按 1 算，和选 key 时一致
+  const total = out.reduce((a, g) => a + g.weight, 0);
+  for (const g of out) { g.share = total ? g.weight / total : 0; g.color = groupColor(g.group); g.recent = count.get(g.group) || 0; g.note = GROUP_NOTES[g.group] || ''; }
+  const colors = { groups: Object.fromEntries(out.map(g => [g.group, g.color])), keys: Object.fromEntries(kc), models: {} };
+  for (const r of RECENT) { colors.models[r.model] ||= modelColor(r.model); if (r.via) colors.models[r.via] ||= modelColor(r.via); }
+  const usage = usageData(now);
+  for (const [m, c] of modelColorMap(usage.models.map(s => s.model).filter(m => m !== OTHER))) colors.models[m] = c;   // 走势图上有的模型：图例和最近记录用同一个颜色
+  return { build: BUILD, started: START.toISOString(), now: Date.now(), inFlight, queued: queue.length, recentMax: RECENT_MAX, groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent: [...RECENT].reverse(), usage };
+}
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtClock = ms => { const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':'); };
+const fmtInt = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const fmtMoney = c => '$' + (Math.round(c * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const fmtHour = ms => String(new Date(ms).getHours()).padStart(2, '0');
+const fmtMin = ms => String(new Date(ms).getMinutes()).padStart(2, '0');
+const fmtDay = ms => `${new Date(ms).getMonth() + 1}/${new Date(ms).getDate()}`;
+const niceCeil = n => { const p = 10 ** Math.floor(Math.log10(Math.max(1, n))), m = n / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; };   // 纵轴上限取 1 / 2 / 5 × 10ⁿ
+const fmtSize = kb => (kb >= 1024 ? (kb / 1024).toFixed(1) + 'M' : kb + 'K');   // 请求体大小：≥ 1 MB 写成 x.xM，其余写 KB（小的带一位小数）
+// 近 24 小时的走势图（内联 SVG）：每 10 分钟一个点，每个系列一条线。按组、按模型各画一张，用的是同一个函数（c 说明画什么）。
+// 最右一个点是正在进行的 10 分钟（数据还不全），最后一段画成半透明并带一个空心点，免得看着像在往下掉。
+// 鼠标停在图上：竖着的一条高亮 + 左上角读数（这一格每个系列各几次），纯 CSS，不需要脚本。
+// 线宽 2px、纵轴按"单个系列在一个点里最多几次"定，每条线都画得开；颜色只在线和图例的色条上，文字一律用页面的文字色。
+// 画布 660 × 290（宽高比约 2.28 : 1）：两张并排时每张大约 500 ~ 930 px 宽（放大倍数 0.75 ~ 1.4），按这个宽度定的字号（坐标轴 11、读数 12，在屏幕上大约 8 ~ 17 px）；
+// 线和格线用 non-scaling-stroke，图放大缩小时线宽不变。读数一行放不下（模型多的时候）就在" · "处折行。
+const textW = s => { let w = 0; for (let i = 0; i < s.length; i++) w += s.codePointAt(i) > 0x2e7f ? 12 : 6.8; return w; };   // 12 号字的粗略宽度：汉字 12、其余按 6.8 估（略偏大）
+function wrapLine(items, max) {                        // items = [{ text, w }]，按顺序用" · "拼成几行，每行不超过 max 宽
+  const lines = []; let line = '', w = 0;
+  for (const it of items) {
+    if (line && w + 3 + it.w > max) { lines.push(line); line = ''; }
+    if (line) { line += ' · ' + it.text; w += 3 + it.w; } else { line = it.text; w = it.w; }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+function usageChart(u, c) {                             // c = { series:[{ name, calls }], of(bucket, name), colorOf, nameOf?, noteOf?, what }
+  const W = 660, H = 290, L = 34, R = 8, T = 14, B = 18, pw = W - L - R, ph = H - T - B, n = u.buckets.length, step = pw / n, base = T + ph, f = x => x.toFixed(1);
+  const xs = u.buckets.map((b, i) => L + (i + 0.5) * step), val = (b, name) => c.of(b, name) || 0, heads = c.series.map(s => String(c.nameOf ? c.nameOf(s.name) : s.name) + ' '), hw = heads.map(textW);   // heads = 读数里每个系列的名字（后面的数字每格不同）
+  let top = 0; for (const b of u.buckets) for (const s of c.series) top = Math.max(top, val(b, s.name));
+  top = niceCeil(top || 1);
+  const mid = top / 2, hasMid = Number.isInteger(mid), yOf = v => base - v * ph / top;   // 上限是 5 的时候一半是 2.5，这种就不画中间那条线
+  const line = y => `<line class="gl" x1="${L}" x2="${W - R}" y1="${f(y)}" y2="${f(y)}"/>`;
+  const yLab = (v, s) => `<text class="ax" x="${L - 6}" y="${f(yOf(v) + 3.5)}" text-anchor="end">${s}</text>`;
+  let out = line(yOf(top)) + (hasMid ? line(yOf(mid)) : '') + line(base) + yLab(top, fmtInt(top)) + (hasMid ? yLab(mid, fmtInt(mid)) : '');
+  // 隔两小时标一个整点（图窄了，一小时一个会挤）：标的是和最后一格同一个奇偶的点。0 点那一格一定标、写日期；标单数点的时段里它两边的 23 点、1 点
+  // 离它只有一小时，就不标了（不然挤成"23 12/11 01"）。最后一格（进行中）一定标，写成 HH:MM 右对齐在它右边，要占约 28 个单位宽，
+  // 所以它左边 80 分钟内不再标别的（2026-12-11 线上截图：18:50 那一格的"18:50"和 18 点整的"18"叠在一起）
+  const lastH = new Date(u.buckets[n - 1].at).getHours(), odd = lastH % 2 === 1;
+  const midI = u.buckets.findIndex((b, i) => i <= n - 9 && new Date(b.at).getHours() === 0);   // 0 点那一格的下标；-1 = 它落在"现在"左边 80 分钟内，不标
+  u.buckets.forEach((b, i) => {
+    const d = new Date(b.at), hr = d.getHours();
+    if (i === n - 1) out += `<text class="ax now" x="${f(xs[i] + 4)}" y="${H - 4}" text-anchor="end">${fmtHour(d)}:${fmtMin(d)}</text>`;
+    else if (i <= n - 9 && d.getMinutes() === 0 && (hr === 0 || (hr % 2 === lastH % 2 && !(midI >= 0 && odd && (hr === 23 || hr === 1))))) out += `<text class="ax" x="${f(xs[i])}" y="${H - 4}" text-anchor="middle">${hr === 0 ? fmtDay(d) : fmtHour(d)}</text>`;
+  });
+  for (const s of c.series) {
+    if (!s.calls) continue;
+    const col = c.colorOf(s.name), pts = u.buckets.map((b, i) => [xs[i], yOf(val(b, s.name))]);
+    out += `<path class="ln" stroke="${col}" d="${pts.slice(0, n - 1).map((p, i) => `${i ? 'L' : 'M'}${f(p[0])},${f(p[1])}`).join('')}"/>`;
+    if (val(u.buckets[n - 1], s.name)) out += `<path class="ln part" stroke="${col}" d="M${f(pts[n - 2][0])},${f(pts[n - 2][1])}L${f(pts[n - 1][0])},${f(pts[n - 1][1])}"/><circle class="pt" cx="${f(pts[n - 1][0])}" cy="${f(pts[n - 1][1])}" r="3" stroke="${col}"/>`;
+  }
+  u.buckets.forEach((b, i) => {                       // 每一格一条透明的悬停区：高亮这一格，并在左上角显示读数（第一行时间 + 合计，后面是各系列的次数）
+    const d = new Date(b.at), items = c.series.map((s, k) => { const tail = val(b, s.name) + (c.noteOf ? c.noteOf(b, s.name) : ''); return { text: heads[k] + tail, w: hw[k] + textW(tail) }; });   // 名字的宽度每格都一样（hw），只算后面数字的
+    if (b.failed) items.push({ text: `没成功 ${b.failed}`, w: 44 + textW(String(b.failed)) });
+    out += `<g class="x"><rect class="hit" x="${f(L + i * step)}" y="${T}" width="${f(step)}" height="${ph}"/><text class="ro" x="${L + 8}" y="${T + 13}"><tspan x="${L + 8}">${esc(`${fmtDay(d)} ${fmtHour(d)}:${fmtMin(d)}${i === n - 1 ? '（进行中）' : ''}  合计 ${b.n} 次`)}</tspan>${wrapLine(items, 590).map(l => `<tspan x="${L + 8}" dy="15">${esc(l)}</tspan>`).join('')}</text></g>`;
+  });
+  if (!c.series.length) out += `<text class="ax" x="${(L + W - R) / 2}" y="${f(T + ph / 2)}" text-anchor="middle">${u.total ? '这一天里没有这一类的调用' : u.failed ? '近 24 小时还没有成功的调用' : '近 24 小时还没有记录'}</text>`;
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(c.what)}">${out}</svg>`;
+}
+// tab：usage（默认）= 近 24 小时用量；recent = 最近 N 条；groups = 分组与权重。tab 放在网址里（?tab=…），参数不认识时回到默认。
+// 页面带一小段脚本，不再整页刷新（整页刷新会白屏闪一下）：每 5 秒取一次 ?ajax=1（JSON，里面是拼好的三段 HTML：head / tabs / pane），
+// 哪一段内容变了才换哪一段，所以数据没变时页面完全不动；切 tab 也不整页跳转，只换 pane 那一段。没有脚本时退回 <noscript> 里的整页刷新。
+const tabOf = t => (t === 'recent' || t === 'groups' ? t : 'usage');
+function pageParts(d, cur) {                            // 页面的三段：顶上一行（标题 + 状态）、tab 栏、当前 tab 的内容
+  const kc = d.colors.keys, gc = d.colors.groups, mc = d.colors.models, u = d.usage;
+  const colorOfGroup = g => (g ? gc[g] || groupColor(g) : '#2a3140');   // 没有组（客户端自带凭证）的行用灰色条
+  const colorOfSeries = g => (g === OWN ? '#8a93a6' : gc[g] || groupColor(g));
+  const pct = x => (100 * x).toFixed(1).replace(/\.0$/, '') + '%';
+  const colorOfKey = label => kc[keyTail(label)] || PALETTE[hashOf(label) % PALETTE.length];   // 已经不在池里的 key 按哈希取色
+  const keyChip = (label, off) => { const c = colorOfKey(label); return `<span class="k${off ? ' off' : ''}" style="border-color:${c};color:${c}">${esc(label)}</span>`; };   // 颜色都来自代码里的常量
+  const noteOf = g => (g && g !== OWN ? GROUP_NOTES[g] || '' : '');   // 组的备注（keys.json 的 group_notes）；写成 <span class="nt"> 跟在组名后面
+  const noteHtml = g => (noteOf(g) ? `<span class="nt">${esc(noteOf(g))}</span>` : '');
+  const groupBadge = g => `<span class="g" style="background:${gc[g] || groupColor(g)}"${noteOf(g) ? ` title="${esc(noteOf(g))}"` : ''}>${esc(g)}</span>`;   // 备注放在 title 里：鼠标停在徽章上能看到
+  const modelName = m => `<span class="mn" style="color:${mc[m] || modelColor(m)}"><span class="dot">●</span>${esc(m)}</span>`;
+  const gRows = d.groups.map(g => {
+    const bad = g.keys.filter(k => !k.usable), okN = g.keys.length - bad.length;   // 状态一栏只写不可用的 key，省地方
+    const state = !g.keys.length ? '<span class="dim">没有 key</span>' : !bad.length ? '<span class="dim">全部可用</span>' : bad.map(k => `${keyChip(k.label, true)} ${esc(k.state)}`).join('；') + (okN ? `<span class="dim">；其余 ${okN} 个可用</span>` : '');
+    return `<tr class="gr"><td>${groupBadge(g.group)}${noteHtml(g.group)}</td><td class="n">${g.weight}</td><td class="n">${pct(g.share)}</td><td class="n">${g.recent}</td><td>${g.keys.map(k => keyChip(k.label, !k.usable)).join(' ')}</td><td class="st">${state}</td></tr>`;   // 行的类名用 gr：g 已经是组徽章的类名（inline-block），不能再给 tr 用
+  }).join('');
+  const rRows = d.recent.map(r => {
+    const ok = r.status < 300, type = ok ? (r.via ? 'fb' : 'ok') : 'er', name = { ok: '正常', fb: '兜底', er: '错误' }[type];
+    const detail = [r.reason, r.switches ? `换 key ${r.switches} 次` : ''].filter(Boolean).join('，') + (ok && r.reason ? '，重试后成功' : '');
+    return `<tr class="r" style="--gc:${colorOfGroup(r.group)}"><td class="t">${fmtClock(r.at)}</td><td>${r.key ? keyChip(r.key) : '<span class="dim">客户端自带</span>'}</td><td>${r.group ? groupBadge(r.group) : '<span class="dim">—</span>'}</td><td><span class="b ${type}">${name}</span></td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}</td><td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td><td class="d">${ok ? '' : `<span class="code">${r.status === 499 ? '中断' : r.status}</span> `}${esc(detail)}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组
+  }).join('');
+  const uRows = u.series.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfSeries(s.group)}"></i></td><td>${s.group === OWN ? '自带凭证' : esc(s.group) + noteHtml(s.group)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s.calls * u.price)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="n">${s.peak || ''}</td></tr>`).join('');
+  const mColors = modelColorMap(u.models.map(s => s.model).filter(m => m !== OTHER)), colorOfModel = m => mColors.get(m) || '#8a93a6';
+  const mRows = u.models.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfModel(s.model)}"></i></td><td>${s.model === OTHER ? '其他模型' : esc(s.model)}${s.state ? `<span class="ms ${s.state.startsWith('503') ? 'er' : 'fb'}">${esc(s.state)}</span>` : ''}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s.calls * u.price)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="n">${s.fallbacks ? fmtInt(s.fallbacks) : ''}</td><td class="n">${s.peak || ''}</td></tr>`).join('');
+  const legend = (what, rows, extra = '') => `<table class="ut"><tr><th></th><th>${what}</th><th class="n">调用次数</th><th class="n">≈费用</th><th class="n">占比</th>${extra}<th class="n">峰值 / 10 分钟</th></tr>${rows || `<tr><td class="swc"></td><td colspan="${extra ? 6 : 5}" class="dim">还没有记录</td></tr>`}<tr class="sum"><td class="swc"></td><td>合计</td><td class="n">${fmtInt(u.total)}</td><td class="n">${fmtMoney(u.total * u.price)}</td><td class="n">${u.total ? '100%' : ''}</td>${extra ? '<td class="n"></td>' : ''}<td class="n"></td></tr></table>`;
+  const panes = {
+    usage: `<h2>近 24 小时用量<span>每 10 分钟一个点 · 每次调用 ≈ $${u.price.toFixed(2)} · 只放内存，重启清零${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
+<div class="uu">
+<section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '近 24 小时每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows)}</section>
+<section class="u"><h3>按模型<span>每个模型一条线 · 记在实际应答的模型上 · "其中兜底" = 替别的模型接住的次数</span></h3>${usageChart(u, { series: u.models.map(s => ({ name: s.model, calls: s.calls })), of: (b, name) => b.m[name], colorOf: colorOfModel, nameOf: m => (m === OTHER ? '其他' : m), noteOf: (b, name) => (b.fb[name] ? `（兜底 ${b.fb[name]}）` : ''), what: '近 24 小时每 10 分钟的成功调用次数，每个模型一条线' })}${legend('模型', mRows, '<th class="n">其中兜底</th>')}</section>
+</div>`,
+    recent: `<h2>最近 ${d.recentMax} 条调用<span>新的在前 · 左侧色条 = 组 · 只记 /v1/messages · 大小 = 请求体（→ gzip 后）· 首字节 = 中转多久开始应答，从请求到达代理算起</span></h2>
+<div class="wrap">${rRows ? `<table><tr><th>时间</th><th>key</th><th>组</th><th>结果</th><th>模型</th><th class="n">大小</th><th class="n">首字节</th><th class="n">耗时</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+    groups: `<h2>分组与权重<span>组、key、模型的颜色都写死在代码里，同一种内互不相近 · 状态一栏只列不可用的 key</span></h2>
+<div class="wrap"><table class="tg"><tr><th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n">近${d.recentMax}条</th><th>key（序号 · 末 4 位）</th><th>状态</th></tr>${gRows}</table></div>`,
+  };
+  const tabs = [['usage', '近 24 小时用量'], ['recent', `最近 ${d.recentMax} 条`], ['groups', '分组与权重']].map(([k, name]) => `<a${k === cur ? ' class="on"' : ''} href="?tab=${k}">${name}</a>`).join('');
+  const head = `<h1>relay-retry-proxy 查询</h1><div class="stats"><span>版本 <b>${esc(d.build)}</b></span><span>在途 <b>${d.inFlight}</b></span><span>排队 <b>${d.queued}</b></span><span>刷新于 <b>${fmtClock(d.now)}</b>（每 5 秒自动刷新）</span></div>`;
+  return { head, tabs, pane: panes[cur] };
+}
+// 页面里的脚本（内联，零依赖）。里面不能出现反引号和 ${，所以全用普通字符串；也不需要反斜杠。
+// 要点：① 取回的三段内容和页面上一样的就不动（数据没变时页面完全静止）；② 鼠标停在走势图某一格上时恰好换了内容，就把那一格重新标上
+// （hov 类和 :hover 同样式），读数不会消失；③ 页面在后台时不取；④ 取失败（代理重启、断网）只在右上角提示，保留旧内容，下一轮自动重试；
+// ⑤ 切 tab 用 pushState 改网址再取一次，不整页跳转；按住 Ctrl / Shift 点 tab 仍然按普通链接打开；
+// ⑥ 用量 tab 的两张图并排，图的高度跟着窗口走：每次换了内容就量一次两张图例里较高的一张，写进 --lh，样式里按"窗口高度减去页头和图例"
+//    限制图的高度（见 .u 的 --ch）。图例高度没变就不重设，页面不会因为取数而抖动。
+const PAGE_JS = String.raw`<script>
+(function () {
+  var head = document.getElementById('head'), tabs = document.getElementById('tabs'), pane = document.getElementById('pane'), err = document.getElementById('err');
+  var last = {}, busy = false, timer = 0, hov = -1;
+  function tab() { var t = new URLSearchParams(location.search).get('tab'); return t === 'recent' || t === 'groups' ? t : 'usage'; }
+  function auth() {                                   // 网址里自带口令（https://用户:口令@…/…）时浏览器不会把它带给 fetch，这里手动带上；口令是在弹框里输入的就不用管，浏览器自己会带
+    var u = location.username, p = location.password;
+    if (!u && !p) return {};
+    var b = new TextEncoder().encode(decodeURIComponent(u) + ':' + decodeURIComponent(p)), s = '';
+    for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return { headers: { Authorization: 'Basic ' + btoa(s) } };
+  }
+  function cols() { return pane.querySelectorAll('svg g.x'); }
+  function fit() {                                   // 用量 tab：量出两张图例里较高的一张，告诉样式图最多画多高（见 .u 的 --ch）；图例没变时不用重设
+    var h = 0, ts = pane.querySelectorAll('table.ut');
+    for (var k = 0; k < ts.length; k++) if (ts[k].offsetHeight > h) h = ts[k].offsetHeight;
+    if (h && fit.h !== h) { fit.h = h; pane.style.setProperty('--lh', h + 'px'); }
+  }
+  function show(d) {
+    if (d.tab !== tab()) return;
+    err.textContent = ''; pane.classList.remove('loading');
+    if (d.head !== last.head) { head.innerHTML = d.head; last.head = d.head; }
+    if (d.tabs !== last.tabs) { tabs.innerHTML = d.tabs; last.tabs = d.tabs; }
+    if (d.pane !== last.pane) {
+      pane.innerHTML = d.pane; last.pane = d.pane;
+      var c = cols(); if (hov >= 0 && c[hov]) c[hov].classList.add('hov');
+      fit();
+    }
+  }
+  function tick() { clearTimeout(timer); timer = setTimeout(load, 5000); }
+  function load() {
+    tick();
+    if (busy || document.hidden) return;
+    busy = true;
+    var ac = new AbortController(), kill = setTimeout(function () { ac.abort(); }, 15000);
+    fetch(location.origin + location.pathname + '?ajax=1&tab=' + tab(), Object.assign({ cache: 'no-store', signal: ac.signal }, auth()))   // 网址取"协议 + 主机 + 路径"，不带口令（fetch 不收带口令的网址）
+      .then(function (r) { if (!r.ok) { var er = new Error('HTTP ' + r.status); er.status = r.status; throw er; } return r.json(); })
+      .then(show)
+      .catch(function (e) {
+        err.textContent = '';
+        if (e.status === 401) {                                   // 口令换了或不对：fetch 不会弹出口令框，得重新打开页面
+          err.appendChild(document.createTextNode('口令不对或已经换过：'));
+          var a = document.createElement('a'); a.href = location.href; a.textContent = '重新打开页面';
+          err.appendChild(a);
+        } else err.appendChild(document.createTextNode('刷新失败（' + e.message + '），5 秒后重试'));
+        pane.classList.remove('loading');
+      })
+      .then(function () { clearTimeout(kill); busy = false; });
+  }
+  tabs.addEventListener('click', function (e) {
+    var a = e.target.closest('a[href^="?tab="]');
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault(); hov = -1; err.textContent = ''; pane.classList.add('loading');
+    history.pushState(null, '', a.getAttribute('href')); load();
+  });
+  window.addEventListener('popstate', function () { hov = -1; pane.classList.add('loading'); load(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
+  pane.addEventListener('mousemove', function (e) {
+    var g = e.target.closest('svg g.x'), c = cols(), i = g ? Array.prototype.indexOf.call(c, g) : -1;
+    if (i === hov) return;
+    hov = i;
+    for (var k = 0; k < c.length; k++) c[k].classList.remove('hov');
+    if (i >= 0) c[i].classList.add('hov');
+  });
+  pane.addEventListener('mouseleave', function () { hov = -1; var c = cols(); for (var k = 0; k < c.length; k++) c[k].classList.remove('hov'); });
+  fit();                                              // 首屏的服务端 HTML 已经在页面里了：一上来就量一次，图的高度不用等第一次取数（最多 5 秒）才对
+  tick();
+})();
+</script>`;
+function recentHtml(d, tab) {
+  const p = pageParts(d, tabOf(tab));
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>relay-retry-proxy 查询</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d12;--card:#12151c;--fg:#d7dbe2;--dim:#8a93a6;--line:#232a36;--ok:#7ee2a0;--okbg:#16381f;--fb:#f5c451;--fbbg:#3a2f10;--er:#ff8f86;--erbg:#3f181a}
+*{box-sizing:border-box}body{margin:0;padding:10px 14px 16px;background:var(--bg);color:var(--fg);font:12px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+a{color:var(--dim)}
+.top{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 16px;margin-bottom:2px}#head{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 16px}h1{font-size:14px;margin:0}
+.stats{display:flex;flex-wrap:wrap;gap:2px 16px;color:var(--dim)}.stats b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}.err{color:var(--er)}
+.tabs{display:flex;gap:2px;margin:6px 0 8px;border-bottom:1px solid var(--line)}
+.tabs a{display:block;padding:3px 12px;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;color:var(--dim);text-decoration:none}
+.tabs a:hover{color:var(--fg);background:rgba(255,255,255,.04)}.tabs a.on{color:var(--fg);background:var(--card);border-color:var(--line);font-weight:600}
+h2{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;font-weight:600;margin:8px 0 4px}h2 span{color:var(--dim);font-weight:400}h2 a{color:var(--dim)}
+h3{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;font-weight:600;margin:10px 0 2px}h3 span{color:var(--dim);font-weight:400}
+.ms{margin-left:6px;padding:0 6px;border-radius:999px;font-size:12px;line-height:16px}.ms.er{background:var(--erbg);color:var(--er)}.ms.fb{background:var(--fbbg);color:var(--fb)}
+#pane{transition:opacity .15s}#pane.loading{opacity:.45}
+/* 近 24 小时用量：两张图并排（左"按组"、右"按模型"），各自的图例在图的下面居中；窗口不到 1040 px 宽时改成上下排。
+   --lh = 图例的高度（页面脚本量的；没有脚本时按最多的 10 行估 190px）；--ch = 图最多画多高 = 窗口高度减去页头、标题、图例，
+   再留一点余量。图按 660 : 290 的比例跟着这个上限缩放（max-width = 高度 × 2.2759），所以窗口再矮整页也不用滚动（图最小 200px 高，再矮才滚） */
+.uu{display:grid;grid-template-columns:1fr 1fr;gap:0 28px;align-items:start}
+.u{display:grid;justify-items:center;--ch:max(200px,calc(100vh - 140px - var(--lh,190px)))}
+.u h3{justify-self:stretch;margin-top:2px}
+.u svg{display:block;width:100%;max-width:calc(var(--ch)*2.2759);margin:0 auto}
+.u .ax{fill:var(--dim);font-size:11px}.u .ax.now{fill:var(--fg);font-weight:600}.u .gl{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
+.u .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}.u .ln.part{opacity:.45}.u .pt{fill:var(--bg);stroke-width:2;vector-effect:non-scaling-stroke}
+.u .hit{fill:transparent;pointer-events:all}.u .ro{fill:var(--fg);font-size:12px;font-weight:600;opacity:0;pointer-events:none;paint-order:stroke;stroke:var(--bg);stroke-width:3px}.u .ro tspan+tspan{fill:var(--dim);font-weight:400}
+.u .x:hover .hit,.u .x.hov .hit{fill:rgba(255,255,255,.07)}.u .x:hover .ro,.u .x.hov .ro{opacity:1}
+table{width:100%;border-collapse:separate;border-spacing:0 1px}th{text-align:left;color:var(--dim);font-weight:500;font-size:12px;padding:0 8px;white-space:nowrap}
+td{background:var(--card);padding:2px 8px;vertical-align:middle;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.ut{width:auto;min-width:270px;align-self:center;margin-top:2px}.ut td{padding:0 8px}.ut td.swc{padding-right:2px}.ut tr.sum td{color:var(--fg);font-weight:600}.sl{display:inline-block;width:14px;height:3px;border-radius:2px}
+.nt{color:var(--dim);margin-left:6px}/* 组的备注，跟在组名后面 */
+.wrap{overflow-x:auto}.tg{min-width:900px}/* 分组表窄屏时横向滚动，不把状态一栏挤成一条 */
+tr.gr td:first-child{border-radius:6px 0 0 6px}tr.gr td:last-child{border-radius:0 6px 6px 0}tr.gr td.st{white-space:normal;min-width:160px;max-width:560px;font-size:12px}
+tr.r td:first-child{box-shadow:inset 3px 0 0 var(--gc);border-radius:6px 0 0 6px;padding-left:12px}tr.r td:last-child{border-radius:0 6px 6px 0}
+td.t{color:var(--dim);font-variant-numeric:tabular-nums}td.d{white-space:normal;color:var(--dim);font-size:12px;min-width:200px}
+.k,.g,.b{display:inline-block;border-radius:999px;padding:0 8px;font-size:12px;line-height:18px;margin:1px 2px 1px 0}
+.k{border:1px solid;font-family:ui-monospace,Consolas,monospace}.k.off{opacity:.6;text-decoration:line-through}
+.g{color:#0b0d12;font-weight:700}.b.ok{background:var(--okbg);color:var(--ok)}.b.fb{background:var(--fbbg);color:var(--fb)}.b.er{background:var(--erbg);color:var(--er)}
+.m{font-weight:600}.mn{white-space:nowrap}.dot{font-size:9px;vertical-align:1px;margin-right:4px}.arrow{color:var(--dim);margin:0 6px}
+.dim{color:var(--dim)}.code{color:var(--er);font-weight:600}.empty{color:var(--dim);padding:8px;background:var(--card);border-radius:6px}
+@media (max-width:1040px){.uu{grid-template-columns:minmax(0,1fr)}}/* 窄屏：两张图上下排 */
+</style></head><body>
+<div class="top"><div id="head">${p.head}</div><span id="err" class="err"></span></div>
+<nav id="tabs" class="tabs">${p.tabs}</nav>
+<div id="pane">${p.pane}</div>
+<noscript><meta http-equiv="refresh" content="30"></noscript>
+${PAGE_JS}
+</body></html>`;
+}
+function serveRecent(req, res) {                      // 返回 true = 这个请求已经由本函数回应；false = 不归这里管，照常转给中转
+  if (!recentAllowed(req)) {
+    if (!RECENT_USER || !RECENT_HASH) return false;   // 没配口令又不是本机直连：不对外提供
+    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'www-authenticate': 'Basic realm="relay-retry-proxy", charset="UTF-8"' });
+    res.end('需要用户名和口令（relay-proxy.config.json 里的 recent_page_user / recent_page_pass_sha256）');
+    return true;
+  }
+  const q = req.url, json = /[?&]json=1/.test(q), ajax = !json && /[?&]ajax=1/.test(q), d = recentData(), tab = tabOf((/[?&]tab=(\w*)\b/.exec(q) || [])[1]);   // 页面分三个 tab，tab 放在网址里
+  res.writeHead(200, { 'content-type': json || ajax ? 'application/json; charset=utf-8' : 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
+  res.end(json ? JSON.stringify(d) : ajax ? JSON.stringify({ tab, ...pageParts(d, tab) }) : recentHtml(d, tab));   // ?json=1 = 数据；?ajax=1 = 页面脚本用的三段 HTML；其它 = 整页
+  return true;
+}
+// 经正向代理到达时请求行是绝对 URL（GET http://127.0.0.1:6015/path?q），归一成路径形式再比对/转发
+function targetPath(url) {
+  if (url.startsWith('/') || url === '*') return url;
+  try { const u = new URL(url); return (u.pathname || '/') + u.search; } catch { return url; }
+}
+
+const server = http.createServer((clientReq, clientRes) => {
+  clientReq.url = targetPath(clientReq.url);
+  // 健康检查只回答"本机直连"的请求（Host 是 127.0.0.1 / localhost）：经 frp 入口进来时 Host 会被改成上游域名，
+  // 这些请求照常转发给中转，不会把进程信息暴露到公网
+  if (clientReq.method === 'GET' && clientReq.url === '/__relay_proxy_health' && /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(clientReq.headers.host || '').trim())) {
+    clientRes.writeHead(200, { 'content-type': 'application/json' });
+    const usage = usageData(Date.now());
+    clientRes.end(JSON.stringify({ ok: true, build: BUILD, upstream: UP.origin, port: PORT, maxConcurrent: Number.isFinite(MAXC) ? MAXC : 'unlimited', inFlight, queued: queue.length, fallbacks: FALLBACKS, fallbackOpen: fbOpenNow(), recent: { max: RECENT_MAX, count: RECENT.length }, usage: { hours: usage.hours, step_min: usage.step_min, calls: usage.total, failed: usage.failed }, gzip: { level: GZIP_LEVEL, minBytes: GZIP_MIN, pausedUntil: gzBrokenUntil > Date.now() ? new Date(gzBrokenUntil).toISOString() : null }, stream: { on: STREAM, pausedUntil: streamBrokenUntil > Date.now() ? new Date(streamBrokenUntil).toISOString() : null }, keyPool: { file: cfg.key_pool_file || null, groupWeights: GROUP_WEIGHTS, groupNotes: GROUP_NOTES, keys: keysOpenNow(), allowCount: ALLOW.length }, pid: process.pid, started: START.toISOString() }));
+    return;
+  }
+  if (clientReq.method === 'GET' && /^\/__relay_proxy_recent(\?.*)?$/.test(clientReq.url) && serveRecent(clientReq, clientRes)) return;
+  clientReq.trace = { t0: Date.now(), model: '', via: '', key: '', group: '', switches: 0, reason: '', served: 0, emg: 0, bytes: 0, gzBytes: 0, readMs: 0 };   // 查询页面的原始记录，handle 里往里填
+  clientRes.on('close', () => noteRecent(clientReq.trace, clientRes));                                    // 响应结束或连接断开时收进最近记录
+  const live = streamable(clientReq) ? new StreamBody(clientReq) : null;    // 要 gzip 的大请求：不等收完就开始往上游发（readMs 由 StreamBody 收完时填）
+  (live ? Promise.resolve(live) : readReq(clientReq))
+    .then(body => { if (!live) clientReq.trace.readMs = Date.now() - clientReq.trace.t0; return handle(clientReq, clientRes, body).catch(e => emergencyForward(clientReq, clientRes, body, e)); })
+    .catch(e => {
+      log('handler 异常 ' + (e.stack || e.message));
+      try { if (!clientRes.headersSent) { clientRes.writeHead(500); clientRes.end('relay-retry-proxy internal error'); } else clientRes.destroy(); } catch { }
+    });
+});
+// 长回合流式响应可能远超默认 300s，全部关掉服务端超时
+server.requestTimeout = 0;
+server.headersTimeout = 60000;
+server.timeout = 0;
+server.keepAliveTimeout = 125000;                     // 比 frpc 那头（Go 的 ReverseProxy，空闲连接默认 90 秒就关）长：让对端先关，避免两边同时关、正好撞上一个新请求
+
+server.listen(PORT, HOST, () => log(`relay-retry-proxy 启动 http://${HOST}:${PORT} → ${UP.origin} maxConcurrent=${MAXC} keys=${KEYS.length} pid=${process.pid} build=${BUILD}`));
+server.on('error', e => {
+  // 端口已被占用：多半是另一个实例已在运行，本实例安静退出（2026-12-02 日志里那条 EADDRINUSE 堆栈就是重复启动）
+  if (e.code === 'EADDRINUSE') { log(`端口 ${HOST}:${PORT} 已被占用，本实例(pid=${process.pid})退出`); process.exit(0); }
+  log('server error ' + (e.stack || e.message));
+  process.exit(1);
+});
+process.on('uncaughtException', e => log('uncaughtException ' + (e.stack || e.message)));

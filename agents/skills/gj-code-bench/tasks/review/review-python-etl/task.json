@@ -1,0 +1,7 @@
+{
+  "title": "对账脚本代码审查（Python ETL：渠道流水清洗与核对）",
+  "kind": "review",
+  "lang": "python",
+  "difficulty": "难",
+  "about": "173 行纯 Python 的对账 / 清洗模块，17 处彼此独立、确定的缺陷，其中 11 处偏老手向：round() 银行家舍入、strip() 参数是字符集、Decimal 与 float 按精确值比较、fromtimestamp 用容器本地时区、divmod 对负数向下取整、dict() 浅拷贝共享嵌套列表、类属性可变对象、finally 里 return 吞异常、生成器只能迭代一次、zip 静默截断、lambda 晚绑定；6 处常见：float 算金额、is 比较字符串、range 分批差一、字符串拼接 SQL、裸 except、可变默认参数。draft.py + keys.json 是源文件，改完要重新跑 tools/gen_review.py。glm-5.4 --no-think 试测（这条路上该模型实际仍带思考）：第一次 16/17，漏报 SQL 拼接——原题面「不要报…引入 ORM 才能解决的问题」把它带偏，已改为写明「订单号可能含单引号、调用方只能原样执行一条 SQL」；另报了一处没埋但确实成立的问题（按渠道统计时没走 normalize_channel，而背景说渠道名可能带大小写空白），已把代码改成走 normalize_channel。题面「不要报」里原本举例提到浅拷贝，容易让模型把浅拷贝缺陷也不报，已去掉举例。"
+}

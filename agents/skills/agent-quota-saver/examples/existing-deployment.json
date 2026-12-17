@@ -1,0 +1,7 @@
+{
+  "taskId":"order-service", "profile":"bugfix", "projectType":"backend", "environment":"staging", "existingDeployment":true,
+  "stages":[
+    {"id":"ready", "type":"readiness", "url":"https://staging.example.com/health", "expectedVersion":"REPLACE_WITH_VERIFIED_VERSION", "versionField":"version", "timeout":300},
+    {"id":"payment-api", "type":"integration-test", "cmd":"pytest tests/api/payment", "dependsOn":["ready"], "timeout":600}
+  ]
+}

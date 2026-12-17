@@ -1,0 +1,9 @@
+{
+  "title": "修 Bug：优惠券领取与核销 CouponService",
+  "kind": "debug",
+  "difficulty": "中偏难",
+  "file_name": "CouponService.java",
+  "class_name": "CouponService",
+  "visible_tests": {"file": "visible_tests.java", "note": "下面这些已有测试目前有 5 个失败"},
+  "about": "9 处彼此独立的 Java 特有缺陷。可见用例暴露 5 处：issue 里 Map.get 的结果自动拆箱（只有带「每人限领」的模板才触发 NPE）、canUse 的可用日期首尾差一（写成了开区间）、discountFor 里的整数除法 (100 - percent) / 100、discountFor 的 switch 漏 break、redeem 里 List<Coupon>.remove(couponId) 选成了 remove(int)。只对隐藏用例暴露 4 处：Long 用 == 比较（可见用例的用户号都在缓存范围内）、用 BigDecimal.equals 判断 0 元（标度不同）、couponsOf 直接把内部列表交出去、pointsFor 在 int 里相乘溢出。出题自检：9 个单缺陷变体逐个验证过「可见 / 隐藏」的划分（单缺陷变体由 gen_coupon.py 生成在临时目录，不进题目）。坑：题面括号里举例提示隐藏缺陷类型时 glm-5.4 不开思考 1.000，去掉提示后仍是 1.000（2 次试测都满分）——这题对最强的这一档偏容易。"
+}

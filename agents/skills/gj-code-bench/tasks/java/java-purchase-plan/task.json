@@ -1,0 +1,8 @@
+{
+  "title": "最优采购方案 PurchasePlan（起订量、上限、恰好凑够需求量）",
+  "kind": "algo",
+  "difficulty": "难",
+  "file_name": "PurchasePlan.java",
+  "class_name": "PurchasePlan",
+  "about": "py-purchase-plan 的 Java 版（规则、示例、范围相同，Java 版 6 个错误答案）。带上下界约束的背包：按供应商逐个 DP，同一供应商的转移区间 [lo, hi] 连续，拆成 p*j + min(dp[k] - p*k) 后用滑动窗口最小值（单调队列）优化到 O(n·D)。Java 跑得快：朴素三重循环单个宽区间实例约 3~5 秒，所以 test_perf_random_large 连续跑 24 个实例让它超时（正确解每个实例约 10 毫秒）。Java 特有的坑：成本最高 5×10^9 超出 int（返回 long、中间计算也要 long）；用 Long.MAX_VALUE 当「凑不出」的哨兵时加上成本会溢出成负数被当成最小值；lo / hi 可以超过 demand（lo > demand 只能不买，hi > demand 时窗口左端要截到 0）。暴力对照 1300 个固定种子小实例，性能用例期望值由独立的 ST 表（稀疏表）算法现场算出，另有一道用例校验手写期望值与暴力一致、落在题面取值范围内。参考答案用 ArrayDeque 存下标的写法，与 Python 版区分开。glm-5.4 --no-think 试测两次：第一次 1.000；第二次 0.953 是因为出题时手写了一条 lo > hi 的非法用例，已改正，用最终用例重判该回答为 1.000。"
+}
