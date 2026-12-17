@@ -200,7 +200,7 @@ import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-17b';
+const BUILD = '2026-12-17c';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -562,8 +562,18 @@ function replyJson(clientRes, status, body, headers = {}) {   // 代理自己生
   clientRes.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD, ...headers });
   clientRes.end(JSON.stringify(body));
 }
+const errTextOf = e => e && e.body != null ? (Buffer.isBuffer(e.body) ? e.body.toString('utf8') : String(e.body)) : '';
+const isConcurrentErr = e => {                             // 403 + concurrent（复用 classifyError 的识别；别的 403 不动）
+  if (!e || e.status !== 403) return false;
+  try { return classifyError({ status: 403, body: errTextOf(e) }).kind === 'concurrent'; } catch { return false; }
+};
+function concurrentReply(clientRes, retryAfterS, text = '', tr = null) {   // 并发限流最终归一成 429；不把原始 403 交给客户端
+  if (tr) tr.errMsg = quotaMsg(text || 'Upstream concurrent limit', redact);
+  return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(retryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
+}
 function passError(clientRes, e, tr, extra) {              // 把上游的错误响应原样交还客户端（已经读完上游 body；解开过 gzip 的不再带 content-encoding）。extra = 上游没带时补上的响应头（如 Retry-After）
-  if (tr && e.status >= 400 && e.body) tr.errMsg = quotaMsg(e.body.toString('utf8'), redact);
+  if (tr && e.status >= 400 && e.body) tr.errMsg = quotaMsg(errTextOf(e), redact);
+  if (isConcurrentErr(e)) return concurrentReply(clientRes, SNAP.retry.finalRetryAfterS, errTextOf(e), null);
   if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
   const h = transport.filterHeaders(e.headers, !!e.decoded);
   for (const [k, v] of Object.entries(extra || {})) if (h[k] === undefined) h[k] = v;
@@ -581,7 +591,8 @@ const OWN = '(own)';                              // 不经池子、用客户端
 function passThrough(clientReq, clientRes, x) {
   const { req, res, status, tr } = x;
   if (x.probing) x.pool.probeSuccess(x.keyIdx, x.model, x.lv);   // 回探成功：这个 key × 模型恢复可用，之后的请求直接用它（切回优先级更高的模型）
-  if (status >= 200 && status < 300 && x.bind) x.bind();   // 2xx 开始应答：确认会话绑定
+  let pendingBind = status >= 200 && status < 300 && x.bind ? x.bind : null;   // 2xx 确认会话绑定；SSE 等收到有效响应再确认
+  const bindNow = () => { if (pendingBind) { const f = pendingBind; pendingBind = null; try { f(); } catch { /* 统计 / 绑定失败不影响转发 */ } } };
   const outHeaders = transport.filterHeaders(res.headers, false);
   if (x.via) outHeaders['x-relay-proxy-model'] = x.model;
   if (x.key) outHeaders['x-relay-proxy-key'] = x.key.tag;  // 只有序号和末 4 位，而且必须是 ASCII（头里不能有非 Latin-1 字符）
@@ -589,12 +600,13 @@ function passThrough(clientReq, clientRes, x) {
   tr.served = status;                                     // 上游用这个状态码开始应答了（查询页面的 24h 用量按它判断这次调用算不算数）
   tr.upstream = x.providerId; tr.headAt = Date.now();     // 上游开始应答的时刻（查询页面的"首字节"）
   tr.isSse = /event-stream/i.test(String(res.headers['content-type'] || ''));
+  if (pendingBind && !tr.isSse) bindNow();                 // 非流式 2xx 立即确认；SSE 等 message_start 再确认（失败不提交恢复）
   clientRes.writeHead(status, outHeaders);
   res.pipe(clientRes);
   let usage = null, outcome = null, push = null;
   if (x.isMsg && status >= 200 && status < 300) {          // /v1/messages 2xx：顺手从响应流里读 token 用量、看是正常结束还是 error / 断流（都只看不动，转发的是原字节）
     usage = new UsageTracker();
-    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => outcome.event(ev, d)); }
+    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (pendingBind && (ev === 'message_start' || (ev === '' && /"type"\s*:\s*"message_start"/.test(d)))) bindNow(); }); }
   } else if (x.isMsg && status >= 400) { tr.errBufs = []; tr.errLen = 0; res.on('data', c => { if (tr.errLen < 4096) { tr.errBufs.push(c); tr.errLen += c.length; } }); }   // 4xx / 5xx：顺手收前 4KB 报错原文供日志和页面点击查看
   res.on('data', c => { if (usage) { usage.push(c); if (push) push(c); } });
   res.on('end', () => {
@@ -620,17 +632,24 @@ function passThrough(clientReq, clientRes, x) {
 async function forwardPlain(clientReq, clientRes, body) {
   const tr = clientReq.trace, snap = SNAP, dest = primary, t0 = tr.t0;
   let lastErr = null, sends = 0;
+  const nightBlock = () => {                               // 非 Anthropic 请求没有夜间宽限：23:00 起任何新增发送都按夜间规则回 503
+    const now = Date.now(), end = providerRouter.windowEnd(now), left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
+    log(`夜间规则：不转发 ${clientReq.method} ${clientReq.url}（不是 Anthropic 格式的请求，此刻不允许发往主站），回 503`);
+    return replyJson(clientRes, 503, errorBody('api_error', `夜间规则生效中（${nightLabel()}）：这段时间不调用 New API，这个请求没能转发`), { 'retry-after': String(left) });
+  };
   for (let attempt = 0; ; attempt++) {
     if (clientRes.destroyed) return;
+    if (!primaryAdmitted()) return nightBlock();           // 循环顶部也查一次：原来在日间进队列 / 退避的请求跨过 23:00 后不再新增
     if (attempt >= snap.retry.maxAttempts || (attempt > 0 && Date.now() - t0 > snap.retry.budgetMs)) break;   // 代理内部重试的总次数 / 总时长
     let released = false;
     const finish = () => { if (!released) { released = true; transport.release(dest); } };
     try {
       await transport.acquire(dest, clientReq.relaySignal);
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
+      if (!primaryAdmitted()) { finish(); return nightBlock(); }
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter('anthropic').authHeaders('anthropic', true, headers, null);
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal }, tr);
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted: primaryAdmitted }, tr);
       sends++;
       const status = res.statusCode;
       if (!(status === 403 || (req.gzipped && (status === 400 || status === 415)))) {       // 其余状态（含真鉴权 403、SSE）原样透传
@@ -647,9 +666,8 @@ async function forwardPlain(clientReq, clientRes, body) {
           if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;
           continue;
         }
-        tr.errMsg = quotaMsg(text, redact);
         log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽(${snap.WAITS.length}次)，转 429 交给客户端重试`);
-        return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
+        return concurrentReply(clientRes, snap.retry.finalRetryAfterS, text, tr);
       }
       lastErr = { status, headers: res.headers, body: dec.body, decoded: dec.decoded };
       if (req.gzipped && (status === 400 || status === 415) && RE.gzipReject.test(text)) {   // 上游没解开 gzip：同一个请求改用不压缩重发，10 分钟内不再压缩
@@ -661,6 +679,7 @@ async function forwardPlain(clientReq, clientRes, body) {
     } catch (e) {
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed) return;
+      if (e instanceof TransportError && e.code === 'admission-denied') return nightBlock();
       if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {
         log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
@@ -689,8 +708,9 @@ async function handle(clientReq, clientRes, rawBody) {
   const requested = src, allowed = anthropic && clientKeyAllowed(clientReq), dedicated = anthropic && registry.dedicated(requested);
   let nightNow = nightActive(t0);
   if (nightNow && !dedicated && !allowed) {               // 夜间规则生效、本来要发主站的请求：改发夜间 provider 的前提是客户端凭证在许可名单里；不在名单里的、和不是 Anthropic 格式的，时段内一律不转发
+    const now = Date.now(), end = providerRouter.windowEnd(now), left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
     log(`夜间规则：不转发 ${clientReq.method} ${clientReq.url}（${anthropic ? '凭证不在许可名单里' : '不是 Anthropic 格式的请求'}）`);
-    return replyJson(clientRes, 503, errorBody('api_error', `夜间规则生效中（${nightLabel()}）：这段时间不调用 New API，这个请求没能转发`));
+    return replyJson(clientRes, 503, errorBody('api_error', `夜间规则生效中（${nightLabel()}）：这段时间不调用 New API，这个请求没能转发`), { 'retry-after': String(left) });
   }
   if (dedicated && !allowed) return replyJson(clientRes, 401, errorBody('authentication_error', 'Invalid relay credential'));
   if (requestedRaw && seenNames.size < 200 && forceNameOk(requestedRaw)) seenNames.add(requestedRaw);   // 记下这个模型在上游那边的写法（强制模型的可选清单用）
@@ -717,7 +737,6 @@ async function handle(clientReq, clientRes, rawBody) {
     store.begin(sKey, t0);
     clientRes.once('close', () => store.end(sKey, Date.now()));
   }
-  if (decision.restore) store.restoreNight(sKey, Date.now());   // 夜间迁移过的会话、窗口结束后的第一个安全点：换回迁移前的绑定
   const entryNow = tracked || hasSession ? store.peek(sKey) : null;
   const binding = entryNow?.bindings.get(requested) || null;
   const noteDecision = () => {                            // 把这次的决定记到会话和这条记录上（第一次、夜间截止后的重算各调用一次）
@@ -762,7 +781,7 @@ async function handle(clientReq, clientRes, rawBody) {
   let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '';   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403（它不能原样交回客户端）
   const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
   const crossCheckNow = async to => { const o = parseRequest(await whole()); return crossCheck(to, o ? inspectHistory(o) : inspectHistory(null)); };
-  const graceBinding = () => { const g = decision.grace, b = g && store.peek(sKey)?.bindings.get(requested); return b && b.providerId === g.provider ? { provider: b.providerId, model: b.model, since: b.since, trusted: b.trusted } : null; };   // 夜间宽限：会话在窗口开始前确认过的那个不在名单里的绑定
+  const graceBinding = () => { const g = decision.grace, b = g && store.peek(sKey)?.bindings.get(requested); return b && b.providerId === g.provider && b.model === g.model && b.trusted ? { provider: b.providerId, model: b.model, since: b.since, trusted: b.trusted } : null; };   // 夜间宽限：同一 requested 在窗口开始前确认过的那个不在名单里的实际绑定
   // 由池子出 key 的请求：/v1/messages 一律是；count_tokens 只在"这个请求被规则改了道"的时候是（改发专用上游、夜间改发、会话分流 / 强制改到别的模型），
   // 客户端直接要主站模型的 count_tokens 照旧用它自己的凭证（同 16h：pooled = … && (isMsg || target || night)）
   const pooledFor = u => allowed && poolOf(u.t.providerId).KEYS.length > 0 && (isMsg || (count && (u.t.providerId !== PRIMARY || nightNow || decision.intentModel !== requested)));
@@ -828,7 +847,7 @@ async function handle(clientReq, clientRes, rawBody) {
     return false;
   };
   // 并发限流退避耗尽、下一层又没能应答时交还客户端的 429（同 16h：Claude Code 拿到 429 会按 Retry-After 自己重试，回合不会被 403 杀死）
-  const concurrent429 = () => { tr.errMsg = quotaMsg(concurrentMsg || 'Upstream concurrent limit', redact); return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' }); };
+  const concurrent429 = () => concurrentReply(clientRes, snap.retry.finalRetryAfterS, concurrentMsg || 'Upstream concurrent limit', tr);
 
   const kLabel = () => (key ? ` [key ${key.label}]` : '');
   const tag = () => ` [${ui < units.length ? units[ui].t.providerId : PRIMARY}]${via ? ` [模型 ${decision.intentModel}→${via}]` : ` [模型 ${decision.intentModel}]`}${tr.forced ? ' [会话强制]' : ''}${tr.night ? ' [夜间规则]' : ''}${kLabel()}`;
@@ -848,7 +867,7 @@ async function handle(clientReq, clientRes, rawBody) {
     }
     if (concurrentGaveUp && (!lastErr || lastErrConcurrent)) { concurrent429(); return true; }   // 并发限流退避耗尽后让给了下一层，而下一层没报自己的错（没轮到 / 都在熔断 / 它也是并发限流）：按并发限流耗尽回 429，不回 503、更不把 403 交回去
     if (lastErr) {
-      log(`优先级链走完（${levels.map(l => l.model).join(' → ')}），把最后一次上游错误 ${lastErr.status} 原样带回 ${clientReq.url}${tag()}`);
+      log(`优先级链走完（${levels.map(l => l.model).join(' → ')}），把最后一次上游错误 ${lastErr.status}${isConcurrentErr(lastErr) ? '（并发限流归一为 429）' : ' 原样'}带回 ${clientReq.url}${tag()}`);
       passError(clientRes, lastErr, tr);
       return true;
     }
@@ -859,7 +878,7 @@ async function handle(clientReq, clientRes, rawBody) {
       let until = Infinity;
       for (const u of units) { const t = coolEnd(u); if (t < until) until = t; }
       const left = Number.isFinite(until) && until > Date.now() ? Math.max(1, Math.ceil((until - Date.now()) / 1000)) : 0;
-      log(`${decision.intentModel} 上所有 key 都在熔断中，把最近一次的上游报错 ${remembered.status} 原样带回${left ? `（约 ${left} 秒后有 key 恢复，Retry-After）` : ''} ${clientReq.url}${tag()}`);
+      log(`${decision.intentModel} 上所有 key 都在熔断中，把最近一次的上游报错 ${remembered.status}${isConcurrentErr(remembered) ? '（并发限流归一为 429）' : ' 原样'}带回${left ? `（约 ${left} 秒后有 key 恢复，Retry-After）` : ''} ${clientReq.url}${tag()}`);
       passError(clientRes, remembered, tr, left ? { 'retry-after': String(left) } : null);
       return true;
     }
@@ -950,26 +969,30 @@ async function handle(clientReq, clientRes, rawBody) {
       }
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
       if (isMsg) active.add(tr);
+      const prevSentOnce = sentOnce, prevAttempted = attempted, prevSentAt = tr.sentAt;
       sentOnce = true;                                    // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter(u.t.adapterId).authHeaders(u.t.adapterId, dest === primary, headers, key ? key.key : null);
       if (u.t.wireModel !== requestedRaw) clientRes.setHeader('x-relay-proxy-model', model);
       clientRes.setHeader('x-relay-proxy-upstream', providerId);
       attempted = true; sends++;                           // 这次发送先记上（同 16h：排队之后就算"打过上游"）：连不上 / 被对端掐断也是一次真实的尝试（attempts、日志里的"含重试 N 次"都算它）
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal }, tr).catch(e => { if (e instanceof TransportError && e.code === 'budget') sends--; throw e; });   // 发之前就在本地被拒（压缩副本超出缓冲预算）的不算
+      const admitted = () => providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok;   // 最后一个 await 之后、真正创建 request 前的同步复核（读最新 SNAP）
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr).catch(e => { if (e instanceof TransportError && (e.code === 'budget' || e.code === 'admission-denied')) sends--; if (e instanceof TransportError && e.code === 'admission-denied') { sentOnce = prevSentOnce; attempted = prevAttempted; tr.sentAt = prevSentAt; } throw e; });   // 发之前就在本地被拒（压缩副本超出缓冲预算 / 准入拒绝）的不算
       attempted = true; tr.attempts = sends;
       if (!tr.firstHead) tr.firstHead = Date.now();
       if (pooled && key && res.statusCode >= 200 && res.statusCode < 300) pool.clearQuota(keyIdx, model);
       const status = res.statusCode, at = Date.now();
       const needBody = status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415));
-      const bind = tracked ? () => {                        // 2xx 开始应答：把这个会话对"请求的模型"的绑定确认下来（generation / CAS：中间已经变了的绑定不覆盖）。兜底模型答的也确认：
-        const keep = decision.intentRuleId === 'existing-binding' && binding ? binding : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
+      const bind = tracked ? () => {                        // 2xx 开始应答（SSE = 收到 message_start）：确认会话绑定；恢复提交也走这里（generation / CAS）
+        const keepTarget = decision.restore && decision.restoreTarget && decision.intentRuleId === 'existing-binding' && decision.intentModel === decision.restoreTarget.model ? decision.restoreTarget : null;
+        const keep = decision.intentRuleId === 'existing-binding' ? (keepTarget || binding) : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
         const want = model !== decision.intentModel ? decision.intentModel : keep?.want || '';   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
-        if (store.confirm(sKey, requested, { model, providerId, keyId: key?.id || '', keyTail: key ? tail4(key.label) : '', group: key?.group || '', by: keep?.by || decision.intentRuleId, ...(want && want !== model ? { want } : {}) }, binding?.gen || 0, Date.now()) && (decision.crossModel ? model === decision.intentModel : model !== decision.fromModel)) {
+        const clearRestore = !!decision.restorePending && model === decision.intentModel && (!!decision.restore || (decision.crossModel && (decision.intentRuleId === 'manual-force' || decision.intentRuleId === 'weekday-peak')));
+        if (store.confirm(sKey, requested, { model, providerId, keyId: key?.id || '', keyTail: key ? tail4(key.label) : '', group: key?.group || '', by: keep?.by || decision.intentRuleId, ...(want && want !== model ? { want } : {}), ...(clearRestore ? { clearRestore: true } : {}) }, binding?.gen || 0, Date.now(), decision.nightRestore || null) && (decision.crossModel ? model === decision.intentModel : model !== decision.fromModel)) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
       } : null;
-      if (!needBody) { finish(); return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, keyIdx, probing, pool, isMsg, sends, finish, tag, bind, tr, lv: lv(model) }); }
+      if (!needBody) return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, keyIdx, probing, pool, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: true });   // 错误应答：有界读完再分类
       finish();                                           // 错误响应已收完，并发槽放掉
       const dec = transport.decodeBody(res.headers, raw), errText = dec.body.toString('utf8');
@@ -1080,6 +1103,29 @@ async function handle(clientReq, clientRes, rawBody) {
     } catch (e) {
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端在发请求体的途中 / 排队 / 等重试时就断了，或上传中途出了问题（入口已经应答了）：没什么可重发的
+      if (e instanceof TransportError && e.code === 'admission-denied') {   // 最后一个 await 之后、真正创建 request 前被夜间准入拒绝：不发了，未输出就按当前时刻重算一次（最多一次）
+        clientRes.removeHeader('x-relay-proxy-model'); clientRes.removeHeader('x-relay-proxy-upstream');
+        const r = await reroute();
+        if (r === 'again') {
+          if (Date.now() - t0 > snap.retry.budgetMs) {   // 总重试预算不因强制切换重置：预算已经用完就明确报错，不再发 New API 也不无限重试
+            tr.reason = '重试预算用完';
+            log(`重试预算用完（${snap.retry.budgetMs}ms），准入拒绝后不再重算发送 ${clientReq.url}${tag()}`);
+            return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: retry budget exhausted (${snap.retry.budgetMs}ms) before reroute`), { 'retry-after': String(snap.retry.finalRetryAfterS) });
+          }
+          attempt--; continue;                            // admission-denied 没创建上游 request、不计一次上游尝试
+        }
+        if (r === 'replied') return;
+        if (clientRes.headersSent || clientRes.destroyed || clientReq.uploadFailed) return;
+        const now = Date.now(), end = providerRouter.windowEnd(now), left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
+        if (nightActive(now)) {
+          tr.reason = (`夜间规则生效中（${nightLabel()}）`).slice(0, 60);
+          log(`夜间规则：发送前准入复核不通过（${providerId} ${model}），按夜间规则回 503 ${clientReq.url}${tag()}`);
+          return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: 此刻没有可用的上游渠道（夜间规则生效中（${nightLabel()}），这段时间不调用 New API）`), { 'retry-after': String(left) });
+        }
+        tr.reason = '发送前准入复核不通过';
+        log(`发送前准入复核不通过（${providerId} ${model}），回 503 ${clientReq.url}${tag()}`);
+        return replyJson(clientRes, 503, errorBody('api_error', 'relay-retry-proxy: upstream admission denied'), { 'retry-after': String(snap.retry.finalRetryAfterS) });
+      }
       if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {   // 过载：明确拒绝 + Retry-After，不挤掉正在生成的请求
         tr.reason = (e.code === 'budget' ? '缓冲预算已满' : e.code === 'queue-full' ? '上游排队已满' : '排队超时').slice(0, 60);
         log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);

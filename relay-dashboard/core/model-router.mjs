@@ -377,15 +377,17 @@ export class ModelRouter {
     const d = { generation: snap.generation, matchedRuleIds: [], constraintRuleIds: [], intentRuleId: '', reason: '', requested: ctx.requested, requestedRaw: ctx.requestedRaw || '', policy: snap.policy,
       intentModel: ctx.requested, currentModel: ctx.requested, orderedModels: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
+      restorePending: false, restoreTarget: null, nightRestore: null,
       needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null };
     const s = ctx.hasSession ? ctx.session : null;
     const bindingOf = m => (s && m ? s.bindings.get(canon(m)) : null) || null;
-    let binding = bindingOf(ctx.requested);                // 这个会话对"客户端要的这个模型"的绑定（可能是别的模型：时段分流到 GLM、夜间迁移到 Flash）
+    const actualBinding = bindingOf(ctx.requested);        // 这个 requested 最后一次已确认的实际应答绑定（模型 / provider）；fromModel 与历史来源只认它
+    let binding = actualBinding;                           // 参与规则匹配 / 意图的绑定；夜间结束后在安全点可临时换成恢复目标（只影响意图，不改历史来源）
     const idleMs = s && !s.active && s.lastCompleted ? Math.max(0, now - s.lastCompleted) : null, idleMin = idleMs === null ? null : Math.floor(idleMs / MIN);   // 空闲 = 最后一次请求结束到现在（在途的不算）。够不够按每条规则自己的 switch.idleMinutes 算，见 matches
     const night = this.nightActive(now);
     const st = new Set();
     if (!ctx.hasSession) st.add('no-session');
-    if (binding) st.add('bound');
+    if (actualBinding) st.add('bound');
     const hist = (state, rule) => {                                 // 一个和"历史"有关的会话状态此刻是否可能出现（可能才需要解析请求体去看）
       if (state === 'new') return ctx.hasSession && !binding;
       if (state === 'established') return ctx.hasSession && !!binding;
@@ -394,15 +396,21 @@ export class ModelRouter {
       return state === 'safe-point' || state === 'mid-loop';
     };
     if (h?.ok) st.add(h.turns > 0 ? 'established' : 'new');
-    if (binding?.by === 'weekday-peak' && binding.want && binding.want !== binding.model) st.add('peak-return');   // 时段分流想要的模型全池限额、暂时由兜底模型在答：到安全点就回去
-    // 夜间迁移过的会话：窗口结束后的第一个安全点恢复原来的意图（不在工具循环里反向切换）
-    if (s?.nightMigrated && !night) {
+    if (actualBinding?.by === 'weekday-peak' && actualBinding.want && actualBinding.want !== actualBinding.model) st.add('peak-return');   // 时段分流想要的模型全池限额、暂时由兜底模型在答：到安全点就回去
+    // 夜间迁移过的会话：窗口结束后只在正常安全点尝试恢复原来的意图；工具循环中继续实际绑定，恢复目标不当作历史来源
+    const restoreRec = !night && actualBinding?.restore ? actualBinding.restore : null;
+    let restoreEligible = false;
+    if (restoreRec) {
+      d.restorePending = true;
       if (!h) d.needHistory = true;
-      else if (h.safe && binding) { d.restore = true; binding = s.nightMigrated.prev || binding; }
-      else st.add('night-migrated');
+      else if (h.safe) {
+        restoreEligible = true; d.restore = true;
+        d.restoreTarget = { model: restoreRec.model, providerId: restoreRec.providerId, keyTail: restoreRec.keyTail || '', group: restoreRec.group || '', since: restoreRec.since || 0, by: restoreRec.by || '', want: restoreRec.want || '', trusted: !!restoreRec.trusted, confirmed: !!restoreRec.confirmed };
+        binding = { forModel: ctx.requested, model: restoreRec.model, providerId: restoreRec.providerId, keyId: '', keyTail: restoreRec.keyTail || '', group: restoreRec.group || '', since: restoreRec.since || 0, by: restoreRec.by || '', want: restoreRec.want || '', trusted: false, lastOk: 0, gen: 0 };
+      } else st.add('night-migrated');
     }
     if (h) st.add(h.safe ? 'safe-point' : 'mid-loop'); else st.add('unknown-history');
-    if (binding) d.currentModel = binding.model;
+    d.currentModel = actualBinding ? actualBinding.model : ctx.requested;
     const base = { ...ctx, now, binding, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, idleMs, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, failureKinds: null };
 
     // ---- constraint：全部评估，允许的 provider 取交集，最早的硬截止生效 ----
@@ -452,13 +460,13 @@ export class ModelRouter {
       if (!this.matches(r, base)) continue;
       const model = canon(r.action.model);
       if (r.action.whenUnavailable && reg.providersOf(day.model).some(p => !allowed || allowed.includes(p))) { it = { ...day, kept: r.id }; break; }   // 名单里就有能发原意图那个模型的 provider：不用换模型
-      // 宽限：会话在窗口开始前就被 2xx 确认过绑在一个不在名单里的 provider 上 → 到截止为止接着用它完成当前这一轮，但每个请求都再看一眼是不是安全点
-      const dayBinding = bindingOf(day.model), g = allowed && dayBinding && !allowed.includes(dayBinding.providerId) ? dayBinding : null;
+      // 宽限：同一 requested 在窗口开始前就被 2xx 确认过绑在一个不在名单里的 provider 上 → 到截止为止接着用这个实际绑定完成当前这一轮，但每个请求都再看一眼是不是安全点
+      const g = allowed && actualBinding && !allowed.includes(actualBinding.providerId) ? actualBinding : null;
       // 截止到了、或者这个会话本来就没有宽限（新会话；绑定不是在窗口开始前确认的）→ 不再等：按这条规则改发，工具循环中也不等（forcedByDeadline）
       const pol = evaluateSwitchPolicy(r, { now, hasBinding: !!g, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: r.match.timeWindows?.[0] }), until = pol.deadline, start = until > 0 ? until - r.switch.forceAfterSeconds * 1000 : 0;
       if (g && until > 0 && now < until && g.trusted && g.since > 0 && g.since < start) {
         if (!h) d.needHistory = true;
-        if (!h || !h.safe) { it = { ...day, ruleId: day.ruleId, pendingRule: r, deadline: until }; d.grace = { model: g.model, provider: g.providerId, until, ruleId: r.id }; break; }
+        if (!h || !h.safe) { it = { ruleId: 'existing-binding', model: g.model, rule: rules.find(x => x.id === 'existing-binding') || day.rule, pendingRule: r, deadline: until }; d.grace = { model: g.model, provider: g.providerId, until, ruleId: r.id }; break; }
       }
       it = { ruleId: r.id, model, rule: r };
     }
@@ -469,17 +477,18 @@ export class ModelRouter {
     d.matchedRuleIds.push(...new Set([...d.constraintRuleIds, it.pendingRule?.id, ...(it.kept ? [it.kept] : []), it.ruleId].filter(Boolean)));
     if (!it.kept && !it.pendingRule && linked(it.rule)) {  // 夜间规则实际把请求改到了别的模型 / provider。记录里：1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM
       d.nightApplied = true;
-      d.night = force ? 2 : day.ruleId === 'weekday-peak' || bindingOf(ctx.requested)?.by === 'weekday-peak' ? 3 : 1;
+      d.night = force ? 2 : day.ruleId === 'weekday-peak' || actualBinding?.by === 'weekday-peak' ? 3 : 1;
       d.recordRequested = force ? force.model : ctx.requested;
       d.reason = force ? '夜间规则，强制暂不生效' : d.night === 3 ? '夜间规则，时段分流暂不生效' : '夜间规则';
+      if (it.ruleId === 'night-switch' && !actualBinding) d.nightRestore = { model: day.model, providerId: reg.providersOf(day.model)[0] || '', by: day.ruleId, want: '' };   // 夜间新建会话：按白天意图记下恢复目标（不伪造已确认绑定 / key / trusted）
       if (it.rule.switch.mode === 'force') {              // 意图来自 force 规则、而且已经不在宽限里：工具循环中也不等（handle 发送前的 crossCheck 带 forced）。switchPolicy 给入口 / 准入 / telemetry 共用
-        const pol = evaluateSwitchPolicy(it.rule, { now, hasBinding: !!bindingOf(day.model), active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: it.rule.match.timeWindows?.[0] });
+        const pol = evaluateSwitchPolicy(it.rule, { now, hasBinding: !!actualBinding, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: it.rule.match.timeWindows?.[0] });
         d.forcedByDeadline = true; d.switchPolicy = { ruleId: it.rule.id, priority: it.rule.priority, idleMinutes: pol.idleMinutes, deadline: pol.deadline, forcedByDeadline: true };
         if (h && !h.safe) d.reason = '夜间规则，强制切换';
       }
-    } else if (d.restore) d.reason = '夜间结束，恢复原来的模型';
-    else if (it.ruleId === 'weekday-peak' && !force && bindingOf(ctx.requested)?.by !== 'weekday-peak') d.reason = '时段分流';
-    d.fromModel = d.nightApplied ? day.model : d.currentModel;   // 这段历史是哪个模型生成的（夜间改发时比较的是"原本的意图模型"）
+    } else if (d.restore && d.restoreTarget && d.intentModel === d.restoreTarget.model) d.reason = '夜间结束，恢复原来的模型';
+    else if (!restoreEligible && it.ruleId === 'weekday-peak' && !force && actualBinding?.by !== 'weekday-peak') d.reason = '时段分流';
+    d.fromModel = d.currentModel;                            // 这段历史是哪个模型生成的：始终是当前 requested 最后一次已确认的实际应答模型
     d.crossModel = d.intentModel !== d.fromModel;
     d.midLoop = !!h && !h.safe;
     if (d.crossModel && !h) d.needHistory = true;

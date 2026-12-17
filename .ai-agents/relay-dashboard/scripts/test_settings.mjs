@@ -24,7 +24,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-17b', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-17c', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -139,7 +139,7 @@ try {
 
   console.log('=== 1 默认值；页面改名；"设置"按钮和对话框的骨架；JSON / 健康检查里的新字段 ===');
   const h0 = await health(), j0 = await state(), p0 = await page(), s0 = await html('sessions'), a0 = await ajax('usage'), g0 = await getSettings();
-  check('1a 健康检查：build 2026-12-17b；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
+  check('1a 健康检查：build 2026-12-17c；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-dashboard 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-dashboard 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-dashboard 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
   const ids = ['s_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
@@ -234,7 +234,7 @@ try {
   await call(U2); await call(U3); await call(U4);
   await forcePost(sid(U2), glm); await forcePost(sid(U3), flash); await forcePost(sid(U4), kimi);
   const c4s = [await call(U2), await call(U4), await call(U3)];
-  check('4d 白天（周四下午）高峰里：这几个会话的请求还没有 assistant 回合（新会话 = 满足分流条件）→ 高峰规则（900）排在手动指定（800）前面：三个都发 New API 的 GLM（2026-12-17b 起）；强制记录都还在', c4s.every(c => c.sent[0].site === 'new-api' && c.sent[0].model === glm) && (await state()).sessions.filter(s => [U2, U3, U4].some(u => sid(u) === s.id)).every(s => s.force?.model), json(c4s.map(c => c.sent[0].site + ':' + c.sent[0].model)));
+  check('4d 白天（周四下午）高峰里：这几个会话的请求还没有 assistant 回合（新会话 = 满足分流条件）→ 高峰规则（900）排在手动指定（800）前面：三个都发 New API 的 GLM（2026-12-17c 起）；强制记录都还在', c4s.every(c => c.sent[0].site === 'new-api' && c.sent[0].model === glm) && (await state()).sessions.filter(s => [U2, U3, U4].some(u => sid(u) === s.id)).every(s => s.force?.model), json(c4s.map(c => c.sent[0].site + ':' + c.sent[0].model)));
   const c4d = [await call(U2, flash, { messages: old }), await call(U4, flash, { messages: old }), await call(U3, flash, { messages: old })];
   check('4d2 同一个高峰里，带已经聊过一轮的历史、空闲不满 10 分钟（不满足分流条件）→ 手动指定仍生效：强制 glm-5.4 的发 New API，强制 kimi-k3 的发 New API，强制 DeepSeek 的发 OpenCode', c4d[0].sent[0].model === glm && c4d[1].sent[0].model === kimi && c4d[2].sent[0].site === 'opencode' && c4d.every(c => c.sent[0].site === (c === c4d[2] ? 'opencode' : 'new-api')), json(c4d.map(c => c.sent[0].site + ':' + c.sent[0].model)));
   setTime('17', '23:30');

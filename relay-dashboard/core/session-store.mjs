@@ -1,6 +1,6 @@
 // core/session-store.mjs — 路由用的会话状态：每个 x-claude-code-session-id 的哈希一条，只存元数据（不存原始 ID、不存历史、不存 key）。
 // 记的东西：活跃 / 最后完成的时刻、每个逻辑模型一项的绑定（session + 逻辑模型 → 模型 / provider / key，互不串）、强制模型、
-// 待执行的切换（pendingSwitch）、夜间迁移前的绑定（nightMigrated）、页面用的统计和备注。
+// 待执行的切换（pendingSwitch）、夜间迁移时保存的白天恢复目标（绑定的可选字段 restore，按 requested 隔离）、页面用的统计和备注。
 // 边界：只管状态和上限（session_max / TTL / 淘汰），不决定"该绑到哪"（ModelRouter 决定、入口在 2xx 之后调用 confirm 写入）。
 // 路由 Map 和看板的"最近调用"是两回事：这里的上限是 session_max，和 recent_page_count 无关。
 
@@ -64,25 +64,23 @@ export class SessionStore {
     this.map.delete(key); this.map.set(key, e);
   }
   binding(key, model) { const e = this.peek(key); return (e && e.bindings.get(model)) || null; }
-  // 2xx 应答之后确认绑定。generation / CAS：并发请求各记下开始时的代数，旧请求的应答不能盖掉中间已经变了的绑定
-  confirm(key, forModel, b, gen = 0, now = this.now()) {
+  // 2xx 应答（或 SSE 确认有效响应）之后确认绑定。generation / CAS：并发请求各记下开始时的代数，旧请求的应答不能盖掉中间已经变了的绑定。
+  // nightTarget：夜间新建会话第一次由 night-switch 接管时，评估算出的白天恢复目标（只存目标，不伪造已确认绑定 / key / trusted）。
+  // b.clearRestore：恢复目标成功确认或更高优先级白天意图成功替代时清掉该 requested 的恢复记录；失败 / 兜底接管时保留。
+  confirm(key, forModel, b, gen = 0, now = this.now(), nightTarget = null) {
     const e = this.ensure(key, now);
     if (!e) return false;
     const cur = e.bindings.get(forModel);
     if ((cur?.gen || 0) !== gen) return false;
+    const same = cur && cur.model === b.model && cur.providerId === b.providerId;
     // want = 规则想要的模型（时段分流想要 GLM，但 GLM 全池限额、这次由兜底的 Flash 应答了）：之后到了安全点再回到它（见 ModelRouter 的 peak-return）
-    e.bindings.set(forModel, { model: b.model, providerId: b.providerId, keyId: b.keyId || '', keyTail: b.keyTail || '', group: b.group || '', since: cur && cur.model === b.model && cur.providerId === b.providerId ? cur.since : now, by: b.by, want: b.want && b.want !== b.model ? b.want : '', trusted: true, lastOk: now, gen: gen + 1 });
-    if (b.by === 'night-switch' && cur && cur.model !== b.model && !e.nightMigrated) e.nightMigrated = { prev: { ...cur }, forModel, at: now };
-    if (b.by !== 'night-switch' && e.nightMigrated && e.nightMigrated.forModel === forModel && e.nightMigrated.prev.model === b.model) delete e.nightMigrated;
-    return true;
-  }
-  // 夜间结束、到了安全点：把绑定换回迁移前的那一份
-  restoreNight(key, now = this.now()) {
-    const e = this.peek(key), n = e?.nightMigrated;
-    if (!e || !n) return false;
-    e.bindings.set(n.forModel, { ...n.prev, trusted: true, gen: (n.prev.gen || 0) + 1 });
-    delete e.nightMigrated;
-    e.last = now;
+    const next = { model: b.model, providerId: b.providerId, keyId: b.keyId || '', keyTail: b.keyTail || '', group: b.group || '', since: same ? cur.since : now, by: b.by, want: b.want && b.want !== b.model ? b.want : '', trusted: true, lastOk: now, gen: gen + 1 };
+    if (b.by === 'night-switch') {
+      if (cur?.restore) next.restore = { ...cur.restore };
+      else if (cur && !same) next.restore = { model: cur.model, providerId: cur.providerId, keyTail: cur.keyTail || '', group: cur.group || '', since: cur.since || 0, by: cur.by || '', want: cur.want || '', trusted: !!cur.trusted, confirmed: true };
+      else if (!cur && nightTarget && typeof nightTarget.model === 'string' && nightTarget.model && typeof nightTarget.providerId === 'string' && nightTarget.providerId) next.restore = { model: nightTarget.model, providerId: nightTarget.providerId, keyTail: '', group: '', since: 0, by: String(nightTarget.by || ''), want: typeof nightTarget.want === 'string' ? nightTarget.want : '', trusted: false, confirmed: false };
+    } else if (!b.clearRestore && cur?.restore) next.restore = { ...cur.restore };
+    e.bindings.set(forModel, next);
     return true;
   }
   forceOf(key, on = true) { const e = key && this.map.get(key); return on && e && e.force ? e.force : null; }
@@ -100,17 +98,25 @@ export class SessionStore {
       this.notes.delete(id); this.notes.set(id, { text, at: this.now() });   // 删了再放：刚写过的排在最后（淘汰的是最早写的）
     } else this.notes.delete(id);
   }
-  // ---- 落盘：[键, { last, bindings, night }, 统计, 强制]。绑定里只有模型 / provider / key 的末 4 位，没有 key 本身；在途计数不存 ----
+  // ---- 落盘：[键, { last, bindings }, 统计, 强制]。绑定里只有模型 / provider / key 的末 4 位，没有 key 本身；有夜间恢复目标时在绑定项末尾加第 9 项；在途计数不存 ----
   snapshot(now = this.now()) {
     return [...this.map].map(([id, e]) => [id, { last: e.lastCompleted || e.last || 0,
-      bindings: [...e.bindings].map(([forModel, b]) => [forModel, b.model, b.providerId, b.keyTail || '', b.group || '', b.since || 0, b.by || '', b.want || '']),
-      night: e.nightMigrated ? [e.nightMigrated.forModel, e.nightMigrated.prev.model, e.nightMigrated.prev.providerId, e.nightMigrated.prev.keyTail || '', e.nightMigrated.prev.group || '', e.nightMigrated.prev.since || 0, e.nightMigrated.prev.by || '', e.nightMigrated.at || 0] : null },
+      bindings: [...e.bindings].map(([forModel, b]) => {
+        const a = [forModel, b.model, b.providerId, b.keyTail || '', b.group || '', b.since || 0, b.by || '', b.want || ''];
+        if (b.restore) a.push([b.restore.model, b.restore.providerId, b.restore.keyTail || '', b.restore.group || '', b.restore.since || 0, b.restore.by || '', b.restore.want || '', b.restore.trusted ? 1 : 0, b.restore.confirmed ? 1 : 0]);
+        return a;
+      }) },
       e.stats || null, e.force ? { model: e.force.model, as: e.force.as, at: e.force.at } : null]);
   }
   restore(list, { statsOf, forceOk, providerOf } = {}) {  // 读回一份（16h 的 v1 或本版的 v2）。statsOf = 统计那一段的校验函数、providerOf = 逻辑模型 → 首选 provider（入口提供）；不合法的项只丢那一项
     let n = 0;
-    const bind = (a, forModel) => Array.isArray(a) && a.length >= 2 && typeof a[1] === 'string' && typeof a[2] === 'string'
-      ? { forModel, model: a[1], providerId: a[2], keyTail: String(a[3] || '').slice(0, 8), group: String(a[4] || '').slice(0, 16), since: Number(a[5]) || 0, by: String(a[6] || ''), want: typeof a[7] === 'string' ? a[7] : '', trusted: false, gen: 0 } : null;
+    const bind = (a, forModel) => {
+      if (!Array.isArray(a) || a.length < 2 || typeof a[1] !== 'string' || typeof a[2] !== 'string') return null;
+      const b = { forModel, model: a[1], providerId: a[2], keyTail: String(a[3] || '').slice(0, 8), group: String(a[4] || '').slice(0, 16), since: Number(a[5]) || 0, by: String(a[6] || ''), want: typeof a[7] === 'string' ? a[7] : '', trusted: false, gen: 0 };
+      const r = Array.isArray(a[8]) ? a[8] : null;
+      if (r && r.length >= 2 && typeof r[0] === 'string' && r[0] && typeof r[1] === 'string' && r[1]) b.restore = { model: r[0], providerId: r[1], keyTail: String(r[2] || '').slice(0, 8), group: String(r[3] || '').slice(0, 16), since: Number(r[4]) || 0, by: String(r[5] || ''), want: typeof r[6] === 'string' ? r[6] : '', trusted: r[7] === 1 || r[7] === true, confirmed: r[8] === 1 || r[8] === true };
+      return b;
+    };
     for (const s of Array.isArray(list) ? list : []) {
       if (!Array.isArray(s) || this.map.size >= this.max) continue;
       const key = String(s[0]), stats = statsOf ? statsOf(s[2]) : s[2] || null;
@@ -122,8 +128,6 @@ export class SessionStore {
         entry.bindings.set('deepseek-v4.1-flash', { forModel: 'deepseek-v4.1-flash', model: old.glm === true ? 'glm-5.4' : 'deepseek-v4.1-flash', providerId: old.glm === true ? this.primaryId : (providerOf ? providerOf('deepseek-v4.1-flash') : '') || this.primaryId, keyTail: '', group: '', since: entry.last, by: old.glm === true ? 'weekday-peak' : 'requested-model', trusted: false, gen: 0 });
       }
       if (!entry.bindings.size && !stats) continue;       // 两样都没有（存盘那一刻刚进来、还没应答的会话）：不用留
-      const nm = old && Array.isArray(old.night) ? old.night : null;
-      if (nm && entry.bindings.has(String(nm[0]))) entry.nightMigrated = { forModel: String(nm[0]), prev: { model: String(nm[1] || ''), providerId: String(nm[2] || ''), keyTail: String(nm[3] || ''), group: String(nm[4] || ''), since: Number(nm[5]) || 0, by: String(nm[6] || ''), trusted: false, gen: 0 }, at: Number(nm[7]) || 0 };
       const f = s[3] && typeof s[3] === 'object' ? s[3] : null;
       const force = forceOk ? forceOk(f) : null;          // 只核对"像个模型名"，不核对可选清单（刚启动时清单还不全）
       if (force) entry.force = force;

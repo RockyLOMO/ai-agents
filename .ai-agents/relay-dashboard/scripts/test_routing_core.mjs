@@ -116,7 +116,7 @@ try {
   eq(vs(caps({ history_compat_group: 'g2' }), { midLoop: true, policy: 'compatible', from: { logicalModel: FLASH, providerId: 'opencode', caps: caps({ history_compat_group: 'g1' }) } }).code, 'history', 'A32b 兼容组不同 → history');
   ok(vs(caps({ midloop_verified: true }), { midLoop: true, policy: 'aggressive' }).ok, 'A33 aggressive + 目标 midloop_verified：工具循环中允许（未验证过的适配默认不开）');
   ok(vs({ ...MR.UNKNOWN, context_window: 100000, max_output_tokens: 32000, vision: true, tool_use: true, thinking: 'enabled' }).ok, 'A34 其余字段缺省（unknown）但历史用不到的项不拦');
-  // forced（2026-12-17b）：夜间强制截止 —— 只越过"等安全点 / 工具循环没验证过"，硬限制照旧
+  // forced（2026-12-17c）：夜间强制截止 —— 只越过"等安全点 / 工具循环没验证过"，硬限制照旧
   ok(vs(caps(), { midLoop: true, policy: 'strict', forced: true }).ok, 'A34b forced + strict + 工具循环中：允许（夜间原上游已经不准发）');
   ok(vs(caps(), { midLoop: true, policy: 'compatible', forced: true }).ok, 'A34c forced + compatible + 没验证过：允许');
   eq(vs(caps({ context_window: 'unknown' }), { midLoop: true, forced: true }).code, 'unknown', 'A34d forced 不解除硬限制：目标能力未知照样拒');
@@ -150,7 +150,7 @@ try {
   const r0 = rulesOf();
   eq(r0.constraint.map(r => r.id), ['night-limit'], 'B1 内置规则：constraint 只有 night-limit');
   eq(r0.intent.map(r => r.id), ['night-switch', 'weekday-peak', 'manual-force', 'existing-binding', 'requested-model'], 'B2 intent 按优先级降序：night-switch > weekday-peak > manual-force > existing-binding > requested-model');
-  eq(r0.intent.map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'B2a 默认优先级（2026-12-17b）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
+  eq(r0.intent.map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'B2a 默认优先级（2026-12-17c）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
   eq(r0.fallback.map(r => r.id), ['same-model-failover', 'peak-glm-exhausted', 'configured-model-chain'], 'B3 fallback 按优先级降序');
   eq(r0.fallback.map(r => [r.id, r.enabled]), [['same-model-failover', true], ['peak-glm-exhausted', false], ['configured-model-chain', true]], 'B3a peak-glm-exhausted（GLM 限额退回 Flash 的特殊兜底）默认停用，只列出来不参与评估');
   eq([r0.intent.find(r => r.id === 'night-switch').switch, r0.constraint[0].switch], [{ mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }], 'B3b 夜间两条规则的 switch 相同：mode = force、forceAfterSeconds = 300（夜里到了截止即使还在工具循环里也强制切换）');
@@ -270,12 +270,26 @@ try {
   eq(d.orderedModels, ['minimax-m4', GLM, 'kimi-k3'], 'B26 白天按配置的兜底链列出候选（去重、顺序不变）');
   eq(d.fallbacks.map(f => [f.model, f.ruleId, f.kinds]), [[GLM, 'configured-model-chain', ['any']], ['kimi-k3', 'configured-model-chain', ['any']]], 'B26b 兜底候选标明来自哪条规则');
   // 夜间结束恢复原来的模型
-  const nightMig = mkSession(at('09:00:10', 18), { [GLM]: mkB(FLASH, 'opencode', { by: 'night-switch', since: startN, gen: 2 }) }, { nightMigrated: { forModel: GLM, prev: mkB(GLM, 'new-api', { since: at('22:00:00'), gen: 1 }), at: startN } });
+  const nightRestore = { model: GLM, providerId: 'new-api', keyTail: '', group: '', since: at('22:00:00'), by: 'requested-model', want: '', trusted: true, confirmed: true };
+  const nightMig = mkSession(at('09:00:10', 18), { [GLM]: mkB(FLASH, 'opencode', { by: 'night-switch', since: startN, gen: 2, restore: nightRestore }) });
   d = await resolve({ now: at('09:00:10', 18), hasSession: true, session: nightMig, body: bodyOf(LOOP_DONE) });
-  eq([d.restore, d.reason, d.intentModel, d.intentRuleId, d.crossModel, d.currentModel], [true, '夜间结束，恢复原来的模型', GLM, 'existing-binding', false, GLM], 'B27 夜间迁到 flash 的会话：窗口结束后的第一个安全点恢复原来的绑定（glm），说明"夜间结束，恢复原来的模型"');
+  eq([d.restore, d.restorePending, d.reason, d.intentModel, d.intentRuleId, d.crossModel, d.currentModel, d.fromModel, d.restoreTarget?.model], [true, true, '夜间结束，恢复原来的模型', GLM, 'existing-binding', true, FLASH, FLASH, GLM], 'B27 夜间迁到 flash 的会话：窗口结束后的第一个安全点按恢复目标恢复 glm，实际来源 / fromModel 仍是最后一次确认的 FLASH，说明"夜间结束，恢复原来的模型"');
   d = await resolve({ now: at('09:00:10', 18), hasSession: true, session: nightMig, body: bodyOf(LOOP_OPEN) });
-  eq([d.restore, d.intentModel, d.intentRuleId], [false, FLASH, 'existing-binding'], 'B28 夜里迁走的会话早上还在工具循环中：留在 flash（不在循环里反向切回主站）');
-  // ---- 2026-12-17b：迁移策略 evaluateSwitchPolicy、按规则的空闲门槛、双向兜底不循环 ----
+  eq([d.restore, d.restorePending, d.intentModel, d.intentRuleId, d.crossModel, d.fromModel], [false, true, FLASH, 'existing-binding', false, FLASH], 'B28 夜里迁走的会话早上还在工具循环中：留在 flash（不在循环里反向切回主站），恢复记录保留');
+  {                                                       // C13：count_tokens 只读当前意图，不改持久状态；多 requested 恢复目标隔离
+    const before = JSON.stringify([...nightMig.bindings].map(([k, b]) => [k, b]));
+    d = await resolve({ now: at('09:00:10', 18), hasSession: true, session: nightMig, body: bodyOf(LOOP_DONE), count: true });
+    eq([d.restore, d.restorePending, d.intentModel, d.intentRuleId, d.fromModel, d.crossModel], [true, true, GLM, 'existing-binding', FLASH, true], 'C13 count_tokens 在夜间结束后只读意图：按恢复目标 glm 计数，来源仍标为实际 FLASH，不借用 forcedByDeadline');
+    eq(JSON.stringify([...nightMig.bindings].map(([k, b]) => [k, b])), before, 'C13b count_tokens 不修改实际绑定 / gen / 恢复目标');
+    const multi = mkSession(at('09:00:10', 18), {
+      [GLM]: mkB(FLASH, 'opencode', { by: 'night-switch', since: startN, gen: 2, restore: nightRestore }),
+      [KIMI]: mkB(FLASH, 'opencode', { by: 'night-switch', since: startN, gen: 2, restore: { ...nightRestore, model: KIMI } }),
+    });
+    const dg = await resolve({ now: at('09:00:10', 18), requested: GLM, hasSession: true, session: multi, body: bodyOf(LOOP_DONE) });
+    const dk = await resolve({ now: at('09:00:10', 18), requested: KIMI, hasSession: true, session: multi, body: bodyOf(LOOP_DONE) });
+    eq([dg.intentModel, dg.fromModel, dg.restoreTarget?.model, dk.intentModel, dk.fromModel, dk.restoreTarget?.model], [GLM, FLASH, GLM, KIMI, FLASH, KIMI], 'C13c 同 Session 多个 requested 各自的恢复目标与来源互不串');
+  }
+  // ---- 2026-12-17c：迁移策略 evaluateSwitchPolicy、按规则的空闲门槛、双向兜底不循环 ----
   const PEAK = mkSnap().rules.intent.find(r => r.id === 'weekday-peak'), NIGHT = mkSnap().rules.intent.find(r => r.id === 'night-switch'), PW = PEAK.match.timeWindows[0];
   const pol = (rule, hm, extra = {}) => MR.evaluateSwitchPolicy(rule, { now: at('10:00:00'), hasBinding: true, active: 0, lastCompleted: at(hm), win: PW, ...extra });   // 现在 10:00，最后一次请求结束在 hm
   let p1 = pol(PEAK, '09:59:00');
@@ -509,20 +523,51 @@ try {
   eq([s4.confirm(k1, GLM, { model: GLM, providerId: 'new-api', keyId: 'k2', keyTail: '5678', by: 'requested-model' }, 2, 4000), s4.binding(k1, GLM).since], [true, 1000], 'E7e 换 key 但同 model / provider：since 仍保留第一次确认的时间');
   s4.confirm(k1, FLASH, { model: FLASH, providerId: 'opencode', by: 'requested-model' }, 0, 5000);
   eq([s4.binding(k1, GLM).model, s4.binding(k1, FLASH).model, s4.binding(k1, 'kimi-k3')], [GLM, FLASH, null], 'E8 同一会话不同逻辑模型各绑各的（互不覆盖）；没绑定的返回 null');
-  // nightMigrated / restoreNight
+  // 夜间恢复目标（绑定可选字段 restore；按 requested 隔离）
   const s5 = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
-  s5.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 0, 1000);
+  s5.confirm(k1, GLM, { model: GLM, providerId: 'new-api', keyTail: '1234', group: 'a', by: 'requested-model', want: KIMI }, 0, 1000);
   eq(s5.confirm(k1, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000), true, 'E9 夜间迁移（night-switch）确认到 flash');
-  const nm = s5.peek(k1).nightMigrated;
-  eq(nm && [nm.forModel, nm.prev.model, nm.prev.providerId, nm.prev.by], [GLM, GLM, 'new-api', 'requested-model'], 'E9b 记下迁移前的绑定（prev）');
-  eq(s5.restoreNight(k1, 5000), true, 'E10 夜间结束、安全点：restoreNight 换回迁移前的绑定');
-  eq([s5.binding(k1, GLM).model, s5.binding(k1, GLM).gen, s5.binding(k1, GLM).trusted, s5.peek(k1).nightMigrated], [GLM, 2, true, undefined], 'E10b 恢复后绑定回到 glm（prev.gen + 1 = 2），trusted，nightMigrated 清掉');
-  eq(s5.restoreNight(k1, 6000), false, 'E10c 没有 nightMigrated 时 restoreNight 返回 false');
+  const b5 = s5.binding(k1, GLM), nm = b5.restore;
+  eq(nm && [nm.model, nm.providerId, nm.keyTail, nm.group, nm.by, nm.want, nm.trusted, nm.confirmed], [GLM, 'new-api', '1234', 'a', 'requested-model', KIMI, true, true], 'E9b 迁移前已有真实绑定时：恢复目标完整保留迁移前 binding（含 by / want / key / trusted）');
+  eq([b5.model, b5.providerId, b5.by], [FLASH, 'opencode', 'night-switch'], 'E9c 实际绑定是夜间迁移后的 flash@opencode，恢复目标只存在可选字段里');
+  eq(s5.confirm(k1, GLM, { model: KIMI, providerId: 'new-api', by: 'existing-binding', want: GLM }, 2, 3000), true, 'E10 恢复目标失败、兜底模型成功接管：确认实际应答模型');
+  const b5f = s5.binding(k1, GLM);
+  eq([b5f.model, b5f.restore?.model, b5f.gen], [KIMI, GLM, 3], 'E10b 兜底成功时记录实际应答模型（kimi），恢复目标保留到安全点重评');
+  eq(s5.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model', clearRestore: true }, 3, 5000), true, 'E10c 恢复目标成功确认（clearRestore）');
+  eq([s5.binding(k1, GLM).model, s5.binding(k1, GLM).gen, s5.binding(k1, GLM).trusted, s5.binding(k1, GLM).restore], [GLM, 4, true, undefined], 'E10d 恢复提交走 confirm：绑定回到 glm，gen 单调 +1，trusted，恢复记录清掉');
+  eq(s5.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 3, 6000), false, 'E10e 旧 generation（3）晚到：不能覆盖新绑定');
   const s6 = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
-  s6.confirm(k2, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 0, 1000);
-  s6.confirm(k2, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000);
-  s6.confirm(k2, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 2, 3000);
-  eq(s6.peek(k2).nightMigrated, undefined, 'E11 别的确认把绑定换回 prev 的那个模型时：nightMigrated 清掉');
+  eq(s6.confirm(k2, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 0, 2000, { model: GLM, providerId: 'new-api', by: 'requested-model' }), true, 'E11 夜间新建非 Flash 会话（没有 cur）：由 night-switch 的白天意图建立恢复目标');
+  const b6 = s6.binding(k2, GLM), nm6 = b6.restore;
+  eq([nm6 && nm6.model, nm6 && nm6.providerId, nm6 && nm6.keyTail, nm6 && nm6.group, nm6 && nm6.trusted, nm6 && nm6.confirmed], [GLM, 'new-api', '', '', false, false], 'E11b 合成目标不伪造已确认绑定 / Key / trusted（confirmed = false）');
+  eq(s6.confirm(k2, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model', clearRestore: true }, 1, 3000), true, 'E11c 白天目标确认后清掉恢复记录');
+  eq(s6.binding(k2, GLM).restore, undefined, 'E11d 已清掉');
+  const s6b = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
+  s6b.confirm(k3, GLM, { model: GLM, providerId: 'new-api', by: 'night-switch' }, 0, 1000);
+  eq(s6b.binding(k3, GLM).restore, undefined, 'E11e 原本就在主站 / 没有发生模型变化的 night-switch 确认不产生恢复记录');
+  // C13d：CAS 旧响应不能覆盖新绑定 / 不能复活或清错恢复记录；C13e：多 requested 隔离；C14：当前版 snapshot/restore 保留恢复记录
+  const s13 = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
+  s13.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 0, 1000);
+  s13.confirm(k1, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000);
+  eq(s13.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model', clearRestore: true }, 2, 3000), true, 'C13d 新 generation 的恢复确认成功');
+  eq([s13.confirm(k1, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 4000), s13.binding(k1, GLM).model, s13.binding(k1, GLM).gen, s13.binding(k1, GLM).restore], [false, GLM, 3, undefined], 'C13d2 旧 generation 的夜间确认晚到：CAS 拒绝，不覆盖新绑定、不复活恢复记录');
+  const s13m = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
+  s13m.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model' }, 0, 1000);
+  s13m.confirm(k1, KIMI, { model: KIMI, providerId: 'new-api', by: 'requested-model' }, 0, 1000);
+  s13m.confirm(k1, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000);
+  s13m.confirm(k1, KIMI, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000);
+  s13m.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model', clearRestore: true }, 2, 3000);
+  eq([s13m.binding(k1, GLM).restore, s13m.binding(k1, KIMI).restore?.model, s13m.binding(k1, KIMI).gen], [undefined, KIMI, 2], 'C13e 同 Session 多 requested：清掉 GLM 的恢复记录不影响 KIMI 自己的（各自隔离、gen 独立）');
+  const s14 = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
+  s14.confirm(k1, GLM, { model: GLM, providerId: 'new-api', keyTail: '1234', group: 'a', by: 'requested-model' }, 0, 1000);
+  s14.confirm(k1, GLM, { model: FLASH, providerId: 'opencode', by: 'night-switch' }, 1, 2000);
+  const snap14 = s14.snapshot(2500);
+  eq(snap14[0][1].bindings[0].length, 9, 'C14 当前新版状态文件：有恢复目标时绑定项带第 9 项（旧格式迁移不要求）');
+  const s14r = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
+  s14r.restore(snap14, { statsOf: null, providerOf: () => 'new-api' });
+  const b14 = s14r.binding(k1, GLM), r14 = b14?.restore;
+  eq([b14?.model, b14?.providerId, b14?.trusted, b14?.gen, r14?.model, r14?.providerId, r14?.keyTail, r14?.group, r14?.by, r14?.trusted, r14?.confirmed], [FLASH, 'opencode', false, 0, GLM, 'new-api', '1234', 'a', 'requested-model', true, true], 'C14b 保存 / 重启读回后恢复标记仍在（实际绑定 + 恢复目标字段完整）');
+  eq([s14r.confirm(k1, GLM, { model: GLM, providerId: 'new-api', by: 'requested-model', clearRestore: true }, 0, 3000), s14r.binding(k1, GLM).model, s14r.binding(k1, GLM).restore], [true, GLM, undefined], 'C14c 读回后目标成功确认：绑定更新、恢复记录清掉');
   // byShort / adopt
   const s7 = new SS.SessionStore({ now: () => stNow, primaryId: 'new-api' });
   s7.ensure(k1);
@@ -723,7 +768,7 @@ try {
   ];
   for (const [cc, re, what] of cfgErrs) throws(() => CS.validateConfig(cc), re, what);
   const fb2 = CS.validateConfig({ fallbacks: { 'GLM-5.4': 'kimi-k3', 'kimi-k3': ['glm-5.4'], 'MiniMax-M3.1-Flash': ['glm-5.3-flash'] } });
-  eq([fb2.fallbacks['glm-5.4'], fb2.fallbacks['kimi-k3'], fb2.fallbacks['minimax-m3.1-flash'], fb2.warnings.length], [['kimi-k3'], ['glm-5.4'], ['glm-5.3-flash'], 0], 'H4n4 双向兜底（glm-5.4 ↔ kimi-k3）合法：2026-12-17b 起不再当成环；值保留上游那边的写法');
+  eq([fb2.fallbacks['glm-5.4'], fb2.fallbacks['kimi-k3'], fb2.fallbacks['minimax-m3.1-flash'], fb2.warnings.length], [['kimi-k3'], ['glm-5.4'], ['glm-5.3-flash'], 0], 'H4n4 双向兜底（glm-5.4 ↔ kimi-k3）合法：2026-12-17c 起不再当成环；值保留上游那边的写法');
   eq(Object.keys(CS.validateConfig({ fallbacks: {} }).fallbacks), [], 'H4n5 fallbacks 里不写 minimax-m4 = 它没有兜底链（模型本身照常能请求、照常换 key）');
   eq(CS.validateConfig({ persist_interval_s: 1 }).persist_interval_s, 300, 'H5 persist_interval_s = 1（小于 2）→ 用默认 300');
   eq(CS.parseCli(['--port=123', '--retry-waits=10,20', '--night-opencode-enabled=false', '--fallbacks=a:b,c:d1:d2', '--night_providers=opencode,commandcode']), { port: 123, retry_waits_ms: [10, 20], night_opencode_enabled: false, fallbacks: { a: 'b', c: ['d1', 'd2'] }, night_providers: ['opencode', 'commandcode'] }, 'H6 parseCli：--key=value，- 当 _，--retry-waits 简写，布尔 false，列表');
@@ -852,6 +897,29 @@ try {
   eq([got.status, got.text, hitsS], [200, 'ok:/base/x', 1], 'I10b requestSmall：走连接池读一个小应答');
   const acS = new AbortController(); acS.abort();
   eq([await trS.requestSmall(epS, { method: 'GET', path: '/x', signal: acS.signal }), await trS.sleep(5), await trS.sleep(1000, acS.signal)], [null, true, false], 'I10c 已中止的 signal → requestSmall 返回 null；sleep 可中止（已中止 → false）');
+  {                                                       // C04：send(admitted) 在 gzip / StreamBody / StreamBody.full 降级之后的最后一步同步检查，拒绝时不创建 request
+    let hitsC4 = 0;
+    const srvC4 = await serve((req, res) => { hitsC4++; req.resume(); res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
+    const trC4 = new TR.Transport({ limits: { maxRequestBytes: 1e6, maxBufferedBytes: 1e7, maxQueued: 1, queueTimeoutMs: 40, uploadIdleTimeoutMs: 200 }, gzip: { level: 6, minBytes: 1 } });
+    const epC4 = trC4.addEndpoint('c4', srvC4.url, 0);
+    const jsonC4 = Buffer.from(JSON.stringify({ pad: 'abcdefghij'.repeat(2000) }));
+    let admittedCalls = 0;
+    const eGz = await trC4.send(epC4, { method: 'POST', path: '/gzip', headers: { 'content-type': 'application/json' }, clientHeaders: { 'content-type': 'application/json' }, body: jsonC4, admitted: () => { admittedCalls++; return false; } }).then(() => null, e => e);
+    eq([eGz instanceof TR.TransportError, eGz?.code, admittedCalls, hitsC4, trC4.gzCache.has(jsonC4)], [true, 'admission-denied', 1, 0, true], 'C04 gzip 路径：先等异步 gzip 完成（缓存里已有）才调用 admitted；返回假 → admission-denied，一个请求都没发');
+    const mkSB = async text => { const ps = new PassThrough(), sb = new TR.StreamBody(ps, trC4, null); ps.write(Buffer.from(text)); ps.end(); await new Promise(r => setTimeout(r, 20)); return sb; };
+    const sbStream = await mkSB(JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }));
+    const eSb = await trC4.send(epC4, { method: 'POST', path: '/stream', headers: { 'content-type': 'application/json' }, clientHeaders: { 'content-type': 'application/json' }, body: sbStream, admitted: () => false }).then(() => null, e => e);
+    eq([eSb instanceof TR.TransportError, eSb?.code, hitsC4, sbStream.tap], [true, 'admission-denied', 0, null], 'C04b StreamBody 流式发送：创建 request 前同步 admitted 拒绝 → admission-denied，没开始 tap / 没发送');
+    epC4.streamUntil = Date.now() + 60000;                // 让 send 走 StreamBody.full 降级（先收完整 body 再发）
+    const sbFull = await mkSB(JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hello' }] }));
+    const eFull = await trC4.send(epC4, { method: 'POST', path: '/full', headers: { 'content-type': 'application/json' }, clientHeaders: { 'content-type': 'application/json' }, body: sbFull, admitted: () => false }).then(() => null, e => e);
+    eq([eFull instanceof TR.TransportError, eFull?.code, hitsC4, !!sbFull.buf], [true, 'admission-denied', 0, true], 'C04c StreamBody.full 降级：完整 body 准备完成后 admitted 拒绝 → admission-denied，无发送');
+    epC4.streamUntil = 0; admittedCalls = 0;
+    const okSend = await trC4.send(epC4, { method: 'POST', path: '/ok', headers: { 'content-type': 'application/json' }, clientHeaders: { 'content-type': 'application/json' }, body: jsonC4, admitted: () => { admittedCalls++; return true; } });
+    const okBody = await trC4.readAll(okSend.res); okSend.req.destroy();
+    eq([okBody.toString(), admittedCalls, hitsC4], ['ok', 1, 1], 'C04d admitted 返回真：照常创建并发送请求');
+    await srvC4.close();
+  }
   await srv.close();
   // ================= J 静态结构 / 构建清单 / 旧单文件 build =================
   console.log('=== J 结构 / 构建 / 旧 build ===');
@@ -859,7 +927,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这八个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-17b', '2026-12-17b'], 'J2b buildOf 从入口读出当前版本号（2026-12-17b）');
+  eq([buildOf(), buildIdEntry], ['2026-12-17c', '2026-12-17c'], 'J2b buildOf 从入口读出当前版本号（2026-12-17c）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

@@ -37,7 +37,19 @@ const mock = await serve(async (req, res) => {
   try { ({ text, gz } = await readBody(req)); } catch { return; }   // 代理那边超限 / 断开：这次上传作废
   const auth = String(req.headers.authorization || ''), m = mode;
   hits.push({ auth, bytes: Buffer.byteLength(text), gz });
-  if (m.reply === 'hold') { held.push({ auth, end: () => { if (!res.destroyed) res.end('{"ok":true}'); } }); return; }
+  if (m.reply === 'hold') { held.push({ auth, end: () => { if (!res.destroyed) res.end('{"ok":true}'); }, destroy: () => { if (!res.destroyed) res.destroy(); } }); return; }
+  if (m.reply === 'slow-json') {                                     // 非流式慢响应：响应头 + 前半段先到，body 等测试放行
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"ok":');
+    held.push({ auth, res, end: () => { if (!res.destroyed) res.end('true}'); }, destroy: () => { if (!res.destroyed) res.destroy(); } });
+    return;
+  }
+  if (m.reply === 'sse-hold') {                                      // SSE：已发 header + message_start，暂不发 message_stop
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n');
+    held.push({ auth, res, end: () => { if (!res.destroyed) res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n'); }, destroy: () => { if (!res.destroyed) res.destroy(); } });
+    return;
+  }
   if (m.reply === 'echo') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ len: text.length, sha: sha(text) })); return; }
   if (m.reply === 'err') { res.writeHead(m.status, { 'content-type': m.ct, ...(m.gzip ? { 'content-encoding': 'gzip' } : {}) }); res.end(m.body); return; }
   if (m.reply === 'gz' && (m.gzFirst || (m.gz429For && auth.endsWith(m.gz429For)))) { m.gzFirst = false; res.writeHead(429, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); res.end(zlib.gzipSync(JSON.stringify({ error: { type: 'upstream_error', message: '[2056] Token Plan 用量上限' } }))); return; }   // gzFirst：只对这次测试里第一个到的请求回（挑哪把 key 是随机的，撞上的那把熔断、换另一把成功）
@@ -294,7 +306,7 @@ try {
   eq([hRetry.retry.maxAttempts, hRetry.retry.budgetMs], [12, 700], 'D0 健康检查里能看到重试预算（max_attempts 12、retry_budget_ms 700）');
   Object.assign(mode, { reply: 'err', status: 403, body: '{"error":{"message":"concurrent limit reached, please retry later"}}' });
   const td = Date.now(), d1 = await call(relay, { model: 'glm-5.4', messages: FRESH }), dd = Date.now() - td;
-  ok(d1.status === 403 && hits.length === 3 && dd >= 550 && dd < 2500, `D1 403 并发限流一直不放过：按退避序列重试，但总时长到 retry_budget_ms（700）就停 —— 打了上游 3 次（0 / 300 / 600 毫秒）、用时 ${dd} 毫秒，把 403 原样交回`);
+  ok(d1.status === 429 && d1.json?.error?.type === 'rate_limit_error' && d1.headers.get('retry-after') === '15' && d1.headers.get('x-relay-proxy') === 'concurrent-limit-exhausted' && hits.length === 3 && dd >= 550 && dd < 2500, `D1 403 并发限流一直不放过：按退避序列重试，但总时长到 retry_budget_ms（700）就停 —— 打了上游 3 次（0 / 300 / 600 毫秒）、用时 ${dd} 毫秒；P1-03 起最终归一为 429 rate_limit_error（不再把原始 403 交回）`);
   await boot({ max_attempts: 4 }, 6);
   Object.assign(mode, { reply: 'err', status: 401, body: '{"error":{"message":"invalid key"}}' });
   const d2 = await call(relay, { model: 'glm-5.4', messages: FRESH });
@@ -395,6 +407,71 @@ try {
   mode.reply = 'ok';
   ok((await call(relay, { model: 'glm-5.4', messages: FRESH })).status === 200, 'G4 没认出来的 429 不熔断 key：下一次请求照常 200');
   ok(settled(await untilSettled()), 'G5 计数回到 0');
+
+  // ================= H 并发槽生命周期（2026-12-17c P1-01；C01 / C02） =================
+  console.log('=== H ===');
+  const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
+  const activeEmpty = async () => { const c = (await state()).concurrency; return [Object.keys(c.models).length, Object.keys(c.keys).length, Object.keys(c.upstreams).length]; };
+  await boot({ max_concurrent: 1 });
+  mode.reply = 'sse-hold';
+  {                                                       // C01：SSE 已经回了 header / message_start、还没 message_stop：槽位不能提前放
+    const bodyA = msg(), a = open({ 'content-length': String(Buffer.byteLength(bodyA)) });
+    a.req.end(bodyA);
+    ok(!!(await waitUntil(() => a.status === 200 && /message_start/.test(a.text()), { timeoutMs: 3000, stepMs: 20 })), 'C01 SSE 请求 A 已经在客户端收到 header / message_start，上游还压着 message_stop');
+    const bp = call(relay, { model: 'glm-5.4', messages: FRESH }); bp.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 20 })), 'C01b A 的流还没结束时，第二个请求 B 在排队（queued = 1）');
+    const h1 = await H();
+    eq([hits.length, h1.inFlight, h1.queued], [1, 1, 1], 'C01c B 还没发给上游（mock 只收到 A 的 1 个请求）；inFlight = 1、queued = 1');
+    mode.reply = 'ok';
+    held.shift().end();
+    const [b] = await Promise.all([bp, a.done]);
+    ok(a.status === 200 && /message_stop/.test(a.text()) && b.status === 200 && hits.length === 2, 'C01d A 收到 message_stop / 结束后，B 才获准发往上游并正常 200（mock 共 2 个请求）');
+    ok(settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C01e 结束后 inFlight = 0、queued = 0、active 集合无残留');
+  }
+  {                                                       // C02a：SSE 客户端 abort
+    mode.reply = 'sse-hold';
+    const ac = new AbortController(), cp = fetch(relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'user-agent': 'claude-cli/2.1.347 (external, cli)' }, body: msg() });
+    cp.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'C02 SSE 流已经在上游开始输出');
+    const r = await cp, reader = r.body.getReader(), first = await reader.read();
+    eq([r.status, /message_start/.test(Buffer.from(first.value).toString()), (await H()).inFlight], [200, true, 1], 'C02b 客户端收到 header / message_start，槽位仍被 A 持有（inFlight = 1）');
+    const old = held.shift();
+    ac.abort(); await reader.cancel().catch(() => {}); await cp.catch(() => {});
+    old.destroy(); await delay(120);
+    ok(settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C02c 客户端 abort 后：上游连接断开，槽位释放，inFlight = 0、active 无残留');
+    mode.reply = 'hold';                                  // 释放恰好一次：只剩 1 个槽 → 后面一个占槽、一个排队
+    const d1 = tag('c02-d', call(relay, { model: 'glm-5.4', messages: FRESH }));
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'C02d abort 之后新请求 D 拿到唯一的槽位');
+    const e1 = tag('c02-e', call(relay, { model: 'glm-5.4', messages: FRESH }));
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'C02e 另一个请求 E 在排队（说明槽位没有被重复释放）');
+    eq([(await H()).inFlight, (await H()).queued, held.length], [1, 1, 1], 'C02f 槽位仍只有 1 个：inFlight = 1、queued = 1、上游手里 1 个');
+    mode.reply = 'ok'; held.shift().end();
+    await Promise.all([d1, e1]);
+    ok(settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C02g D / E 完成后计数和 active 全部归零');
+  }
+  {                                                       // C02b：SSE 上游中途断开
+    mode.reply = 'sse-hold';
+    const bodyF = msg(), f = open({ 'content-length': String(Buffer.byteLength(bodyF)) });
+    f.req.end(bodyF);
+    ok(!!(await waitUntil(() => held.length === 1 && /message_start/.test(f.text()), { timeoutMs: 3000, stepMs: 10 })), 'C02h SSE 上游开始输出后中途断开');
+    held.shift().destroy();
+    await Promise.race([f.done, delay(2000)]);
+    await delay(80);
+    ok(f.status === 200 && /message_start/.test(f.text()) && settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C02i 上游流中途断开：槽位释放一次，计数和 active 归零，不重放');
+  }
+  {                                                       // C02c：非流式慢响应，响应头到了但 body 还没完，同样持槽
+    mode.reply = 'slow-json';
+    const n0 = hits.length, bodyS = msg(), s = open({ 'content-length': String(Buffer.byteLength(bodyS)) });
+    s.req.end(bodyS);
+    ok(!!(await waitUntil(() => held.length === 1 && s.status === 200, { timeoutMs: 3000, stepMs: 10 })), 'C02j 非流式慢响应：上游已回 200 响应头，body 还没发完');
+    const sp = call(relay, { model: 'glm-5.4', messages: FRESH }); sp.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'C02k body 没结束前第二个请求 S2 仍在排队');
+    const hs = await H();
+    eq([hs.inFlight, hs.queued, hits.length - n0, s.status], [1, 1, 1, 200], 'C02l 非流式慢响应同样持槽：inFlight = 1、queued = 1，第二个请求还没发往上游');
+    mode.reply = 'ok'; held.shift().end();
+    const [s2] = await Promise.all([sp, s.done]);
+    ok(s2.status === 200 && /true}/.test(s.text()) && hits.length === n0 + 2 && settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C02m 慢响应结束后 S2 才发送；最终 inFlight / queued / active 归零');
+  }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {

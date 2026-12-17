@@ -1,6 +1,6 @@
 # relay-dashboard（入口版）
 
-开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17b，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17c，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -13,6 +13,22 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-17c：最小发布收口（并发槽生命周期 / 发送前夜间准入 / 并发 403 归一 / 宽限按实际绑定 / 恢复目标与来源分离；**只在分支 `relay-core-routing`，未发布**）
+
+> 在 17b 上只修 `docs/2026-12-17-relay-core-routing-17c-minimal-release-plan.md` 的 P1-01～P1-05，**结构、依赖、页面、核心模块数量都不变**；没有扩大重构，也没有做真实模型能力专项验证。线上仍是 2026-12-16h，没有动、没有发布。
+
+1. **P1-01 正常响应不再提前释放并发槽**：非流式 / SSE 正常透传时 `passThrough` 持有已取得的槽位（`active` / `transport.release`）到上游响应 `end` / `error` 或客户端断开 / abort 为止（幂等 `finish()`）；`forwardPlain` 同样不提前释放。`max_concurrent=1` 时 A 已回 SSE header / `message_start` 但 `message_stop` 未到，B 继续排队、上游收到的 B 请求数 = 0；慢非流式响应也持槽。
+2. **P1-02 真正发送前的同步夜间准入**：`core/transport.mjs` 的 `send` 增加内部可选 `admitted` 回调，在最后一次 `await`（完整请求体准备 / 异步 gzip / `StreamBody.full` 降级）之后、创建上游 `request` 之前**同步**调用；入口传入 `ProviderRouter.checkAdmission({ providerId, logicalModel }, graceBinding(), Date.now())`（读最新快照）。拒绝抛 `TransportError('admission-denied')`，不创建 socket / 请求、不创建上游请求、不计上游尝试次数，并释放本次槽位 / 探测 / active；客户端尚未收到输出时最多按最新时刻重算一次意图（有预算则改发 OpenCode，预算已耗尽则明确 503，不重试）。`forwardPlain` 在每次真正发送前（含排队、403 退避之后）也检查准入，跨 23:00 一律回夜间 503 + `Retry-After`，不改造成 Anthropic 请求。
+3. **P1-03 并发限流不泄漏原始 403**：复用 `classifyError` 的 `concurrent` 分类，把最终透传路径（giveUp、缓存 / 历史错误、`upstream-aborted` 使用 `lastErr`、`forwardPlain`）的 **403 + concurrent** 统一归一为 `429 rate_limit_error`，保留 `retry-after: final_retry_after_s` 并带 `x-relay-proxy: concurrent-limit-exhausted`。真正的 403 鉴权保持 403；后续候选返回其他错误时按最后真实有效错误处理；并发限流不记熔断 / 额度耗尽。
+4. **P1-04 夜间宽限以实际 Session 绑定为准**：`evaluate` 取同一 `requested` 的最后确认实际绑定 `actualBinding`（model / provider / trusted / since），不再用 `bindingOf(day.model)`；同 Session 的其他 `requested` 不借用宽限，窗口前未绑 / 非可信绑定 / 新会话没有宽限，安全点立即切，23:05:00 整无宽限；入口 `graceBinding` 用同一绑定语义和最新快照复核。
+5. **P1-05 恢复目标与实际绑定 / 历史来源分离**：`actualBinding` / `fromModel` / `currentModel` 始终是当前 `requested` 最后一次已确认的实际应答；`SessionStore` 用绑定上的可选字段 `restore` 保存恢复目标（按 `requested` 隔离；旧绑定迁移时保留原 `by/want`，夜间新建非 Flash 会话按白天意图记目标且 `trusted/confirmed=false`；无模型 / provider 变化不产生记录），删除了旧的 `nightMigrated` / 入口发送前 `restoreNight`。只有实际目标成功确认（沿用 generation CAS）才清除恢复记录；4xx/5xx、发送前拒绝、连接失败、工具循环中的跨模型拒绝都保留实际绑定和恢复目标；SSE 在首个 `message_start` 后提交绑定 / 恢复；`count_tokens` 只读当前绑定 / 意图，不确认也不消耗恢复记录；跨模型恢复仍用真实 `fromModel/provider` 与目标能力做硬校验（不借用 `forcedByDeadline`）。状态文件仍为 v2，绑定数组在存在恢复目标时追加可选的第九项 `[model, providerId, keyTail, group, since, by, want, trusted(0/1), confirmed(0/1)]`，会话对象不再写顶层 `night` 字段；不做旧版状态迁移专项。
+
+**版本 / 测试 / 快照**
+
+- `BUILD = '2026-12-17c'`；C01–C14 Mock 回归落地见 `.ai-agents/relay-dashboard/测试套件.md` 的 17c 一节（`release_routing` 210、`resources` 96、`model_switch` 113、`routing_core` 459、`persist` 132 等，十五套件全 exit=0）。
+- 快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17c/`（入口 + `core/` 8 个 + `manifest.json` 共 9 个源码文件；入口 277,567 字节，SHA256 前 16 位 `EBC4A2ED5328B534`）；`tplcheck.mjs` 26/26；`mirror_local.mjs` 四变体（off / default / pending / active，带 persist + live）各 55 PASS。
+- 生产配置核对与上线步骤见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17c 一节；本轮没有读取或修改线上配置 / 进程。
 
 ## 2026-12-17b：路由收口（统一优先级 / 迁移策略 / 双向兜底 / 并发退避；**只在分支 `relay-core-routing`，未提交上线**）
 

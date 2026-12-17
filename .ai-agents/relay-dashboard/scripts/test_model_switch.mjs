@@ -88,6 +88,7 @@ const recent = async () => (await state()).recent;
 const row = async id => (await state()).sessions.find(s => s.id === sha12(id));
 const req = (model, messages = FRESH, extra = {}) => ({ model, max_tokens: 256, messages, ...extra });
 const total = name => hits[name].length;
+const sinceNewApi = n0 => total('new-api') - n0;
 const all = () => Object.fromEntries(Object.entries(hits).map(([k, v]) => [k, v.length]));
 const NO_NEW_API = async what => ok(hits['new-api'].length === snapNewApi, `截止后不打 New API：${what}（New API 请求数还是 ${snapNewApi}）`);
 let snapNewApi = 0;
@@ -400,6 +401,49 @@ try {
   eq([es.status, Buffer.from(es.text, 'utf8').equals(raw)], [200, true], 'E1 主站把 SSE 拆成几块、切在中文的 UTF-8 多字节中间、带 CRLF 和多行 data：转发给客户端的字节和上游发的一模一样');
   { const r = (await recent())[0]; ok(r.outcome === 'complete' && r.tokens && r.tokens.output === 7 && r.tokens.read === 4, `E2 统计只看了这一份流一次：结果 complete，token 归一正确（output 7、read 4；收到的 ${JSON.stringify(r.tokens)}）`); }
   await sseMock.close();
+  await proc.stop(); proc = null;
+
+  // ================= F 2026-12-17c：宽限不跨 requested 借用；恢复来源 / 工具循环等待 / 能力不足拒绝 =================
+  console.log('=== F ===');
+  await setT('22:59:50');
+  await boot({ night_opencode_enabled: true, retry_waits_ms: [] });
+  const s9 = sid(), s11 = sid();
+  eq((await call(relay, req(GLM), { session: s9 })).headers.get('x-relay-proxy-upstream'), 'new-api', 'F1 22:59:50 会话 s9 请求 glm：窗口前确认绑定在 glm@new-api');
+  eq((await call(relay, req(GLM), { session: s11 })).headers.get('x-relay-proxy-upstream'), 'new-api', 'F1b 22:59:50 会话 s11 也在窗口前绑定 glm@new-api（后面测夜间迁移与恢复）');
+  await setT('23:00:01');
+  snapNewApi = total('new-api');
+  { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s9 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), (await recent())[0].reason], [200, 'new-api', '夜间宽限'], 'C09 23:00:01 s9 请求 glm（工具循环中）：自己的 GLM 绑定在窗口前，宽限内继续 glm@new-api'); }
+  // s9 同一会话强制到 GLM 后改请求 FLASH（工具循环中，FLASH 自己从没绑定过）：不能拿同一会话里 GLM 的绑定借用宽限
+  await post('/__relay_proxy_recent?force=1', { session: sha12(s9), model: GLM });
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_OPEN), { session: s9 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), sinceNewApi(n0), hits.opencode.at(-1)?.model, (await recent())[0].reason], [200, 'opencode', null, 0, FLASH, '夜间规则，强制切换'], 'C09b 同 Session 的 FLASH 请求不得借用 GLM 绑定的宽限：FLASH 没有窗口前绑定 → 立即走 flash@opencode（工具循环中按夜间规则强制切换），主站 0 新请求'); }
+  await post('/__relay_proxy_recent?force=1', { session: sha12(s9), model: '' });
+  // 安全点立即切：窗口前绑定在 GLM 的老会话到了安全点，夜间规则不等宽限，立即改发 flash@opencode
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: s9 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), sinceNewApi(n0), (await recent())[0].reason], [200, 'opencode', FLASH, 0, '夜间规则'], 'C09c 安全点立即切：s9 的 GLM 请求到了安全点 → flash@opencode（不等宽限、主站 0 新请求）'); }
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: sid() });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), sinceNewApi(n0)], [200, 'opencode', 0], 'C09d 新会话立即切：23:00 以后全新会话（工具循环形状）也没有宽限，直接 flash@opencode'); }
+
+  // C11：夜间旧绑定迁移到 flash@opencode；次日 09:00 工具循环等待、安全点恢复；真实来源为 Flash，目标能力不足明确拒绝
+  await setT('23:06:00');
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: s11 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), sinceNewApi(n0), hits.opencode.at(-1)?.model], [200, 'opencode', FLASH, 0, FLASH], 'C11 23:06 旧绑定会话 s11 在工具循环中跨过截止：强制改发 flash@opencode（主站 0 新请求）'); }
+  await setT('09:00:10', 18);
+  snapNewApi = total('new-api');
+  { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s11 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), hits.opencode.at(-1)?.model, total('new-api')], [200, 'opencode', FLASH, FLASH, snapNewApi], 'C11b 次日 09:00:10 工具循环中：恢复目标还没到安全点 → 继续实际绑定 flash@opencode，不回主站'); }
+  // 目标能力不足：GLM 输出上限临时改成 1000，max_tokens=5000 的安全点恢复必须被硬校验明确拒绝（如果误把来源当 GLM 而当成同模型跳过校验就会发出去）
+  await reconfig({ model_capabilities: { 'glm-5.4@new-api': { max_output_tokens: 1000 } } });
+  { const nApi = total('new-api'), nOpen = hits.opencode.length, r = await call(relay, req(GLM, LOOP_DONE, { max_tokens: 5000 }), { session: s11 });
+    eq([r.status, r.headers.get('x-relay-proxy-reject'), /输出上限/.test(r.text), total('new-api') - nApi, hits.opencode.length - nOpen], [400, 'output', true, 0, 0], 'C11c 安全点恢复目标硬件能力不足（GLM max_output_tokens=1000 < max_tokens=5000）：明确 400 拒绝（x-relay-proxy-reject: output），没发主站也没发 opencode（来源是 Flash，不能假装同模型跳过校验）'); }
+  await reconfig({ model_capabilities: {} });
+  await setT('09:00:11', 18);
+  { const r = await call(relay, req(GLM, LOOP_DONE), { session: s11 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model, (await recent())[0].reason], [200, 'new-api', GLM, '夜间结束，恢复原来的模型'], 'C11d 拒绝没有消耗恢复目标；能力恢复后安全点请求正常恢复 glm@new-api（说明：夜间结束，恢复原来的模型）'); }
+  await setT('09:00:12', 18);
+  { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s11 });
+    eq([r.status, r.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model], [200, 'new-api', GLM], 'C11e 恢复成功后实际绑定已是 glm@new-api：后续请求留在主站 glm'); }
   await proc.stop(); proc = null;
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));

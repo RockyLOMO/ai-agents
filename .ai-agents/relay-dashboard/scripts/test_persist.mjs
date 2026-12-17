@@ -151,9 +151,9 @@ try {
   ok(!/main-1234|alternate-1234|Bearer client|sk-abcdefghijklmnopqrstuvwxyz/.test(raw) && raw.includes('sk-***'), '2m 状态文件里没有 key 明文（报错原文里的也脱敏了）');
   ok(st.recent.every(r => r.key === '' || /^#\d+\(\*\w{4}\)$/.test(r.key)), '2n 最近记录的 key 只有"序号(末 4 位)"');
   const sa = st.sessions.find(s => s[0] === digest(A)), sb = st.sessions.find(s => s[0] === digest(B));
-  eq([st.sessions.map(x => x[0]), binds(sa), binds(sb), sb[1].last >= T0, sa[1].last > sb[1].last, sa[2].calls, sa[2].id, sa[2].upstream, sb[2].calls, sa[2].pending, 'active' in sa[1], sa[3], sa[1].night],
-    [[digest(B), digest(A)], [[flash, glm, 'new-api', 'weekday-peak', '']], [[flash, flash, 'opencode', 'requested-model', '']], true, true, 3, A12, 'new-api', 1, null, false, null, null],
-    '2o 状态文件里的会话（v2）：按最久没活动 → 最近排（B、A）；A 对 Flash 的请求绑在 GLM / new-api 上（规则 weekday-peak），B 绑在 Flash / opencode 上；统计各 3 次 / 1 次；不带在途计数、没有强制');
+  eq([st.sessions.map(x => x[0]), binds(sa), binds(sb), sb[1].last >= T0, sa[1].last > sb[1].last, sa[2].calls, sa[2].id, sa[2].upstream, sb[2].calls, sa[2].pending, 'active' in sa[1], sa[3], 'night' in sa[1]],
+    [[digest(B), digest(A)], [[flash, glm, 'new-api', 'weekday-peak', '']], [[flash, flash, 'opencode', 'requested-model', '']], true, true, 3, A12, 'new-api', 1, null, false, null, false],
+    '2o 状态文件里的会话（v2，2026-12-17c 起恢复记录作为绑定的可选第 9 项、不再有 night 字段）：按最久没活动 → 最近排（B、A）；A 对 Flash 的请求绑在 GLM / new-api 上（规则 weekday-peak），B 绑在 Flash / opencode 上；统计各 3 次 / 1 次；不带在途计数、没有强制');
   eq([sa[1].bindings[0].length, typeof sa[1].bindings[0][3], sa[1].bindings[0][3].length, sa[1].bindings[0][5] >= T0, sb[1].bindings[0][3].length], [8, 'string', 4, true, 4], '2o2 绑定那一项 8 个元素；key 只有末 4 位，绑定时刻是北京时间今天');
   ok(raw.includes(digest(A)) && raw.includes(digest(B)) && !raw.includes(A) && !raw.includes(B), '2o3 会话的键是 ID 的 sha256，文件里没有原始 ID');
   before = j1;

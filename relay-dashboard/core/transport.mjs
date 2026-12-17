@@ -168,19 +168,23 @@ export class Transport {
     }
     return p;
   }
-  // 发出去。o = { method, path, headers（给上游的，已含认证）, clientHeaders（客户端原始的，gzip 判断用）, body（Buffer 或 StreamBody）, signal }；tr = 这次调用的记录（可以不传）。
+  // 发出去。o = { method, path, headers（给上游的，已含认证）, clientHeaders（客户端原始的，gzip 判断用）, body（Buffer 或 StreamBody）, signal, admitted }；tr = 这次调用的记录（可以不传）。
+  // admitted = 可选的最后一道同步准入检查（如夜间硬准入）：在所有异步准备完成之后、真正创建上游 request 之前调用；返回假 → 抛 admission-denied，不建 socket / request。
   // 返回 { req, res }。只负责发送和连接，不做任何选路。
   async send(ep, o, tr = null) {
-    const headers = o.headers, signal = o.signal;
+    const headers = o.headers, signal = o.signal, admitted = typeof o.admitted === 'function' ? o.admitted : null;
     let body = o.body;
     const options = { hostname: ep.url.hostname, port: ep.url.port || undefined, agent: ep.agent, method: o.method, path: ep.prefix + o.path, headers, signal };
+    const checkAdmitted = () => { if (admitted && !admitted()) throw new TransportError('admission-denied', 'upstream admission denied before send', { status: 503 }); };   // 同步：之后直到 request() 不能再有 await
     if (body instanceof StreamBody && (body.buf || !this.canStream(ep))) body = await body.full();   // 已经整份拿在手里的（改过 model / 等客户端发完过）按整份发
     if (body instanceof StreamBody) {                     // 请求体还在从客户端收：边收边压边发（分块上传，不带 Content-Length）
+      checkAdmitted();
       headers['content-encoding'] = 'gzip';
       if (tr) { tr.bytes = body.len; tr.stream = 1; }
       return body.send(ep, options, tr);
     }
     const z = await this.gzipFor(ep, o.clientHeaders || headers, body);   // 上行只有约 8 Mbps：大的请求体先 gzip 再发，上传时间只有原来的几分之一
+    checkAdmitted();
     if (z.gz && tr?.budget) { if (!tr.budget.add(z.body.length)) throw new TransportError('budget', 'buffer budget exceeded', { status: 503 }); tr.gzHeld = z.body.length; }
     if (body.length) { headers['content-length'] = z.body.length; if (z.gz) headers['content-encoding'] = 'gzip'; }
     if (tr) { tr.bytes = body.length; tr.gzBytes = z.gz ? z.body.length : 0; }
