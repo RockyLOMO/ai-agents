@@ -4,7 +4,7 @@
 #   边收边压边发（P11–P18）：收和传重叠、上传途中被掐 / 客户端中途断开 / 中转不收分块 / 提前回错 / 被报额度错误时都走对、连接照样复用。
 $ErrorActionPreference = 'Continue'
 $t = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\dev'; New-Item -ItemType Directory -Force $t | Out-Null; $p = "$t\perf"; $mockDir = $PSScriptRoot
-$src = 'D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs'
+. "$PSScriptRoot\lib\relay-build.ps1"   # Copy-RelayBuild：复制代理的一份 build（入口 + core\），母本路径也在这里解析
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
 $script:pass = 0; $script:fail = 0
@@ -51,7 +51,7 @@ function LogLines { @(Get-Content "$p\relay-proxy.log" -Encoding UTF8) }
 Stop-Procs
 New-Item -ItemType Directory -Force $p | Out-Null
 foreach ($f in 'relay-proxy.log', 'relay-proxy.log.old', 'body.out') { if (Test-Path "$p\$f") { Remove-Item "$p\$f" -Force } }
-Copy-Item $src "$p\relay-retry-proxy.mjs" -Force
+$null = Copy-RelayBuild -To $p
 [IO.File]::WriteAllText("$p\keys.json", '{"group_weights":{"a":2,"b":4,"c":4},"keys":[{"key":"k1","group":"a"},{"key":"k2","group":"a"},{"key":"k3","group":"b"},{"key":"k4","group":"c"}],"allow":["client-ok"]}', $utf8)
 New-Cfg @{}
 Start-Process node -ArgumentList "`"$mockDir\mock_chain.mjs`" 4018" -WindowStyle Hidden | Out-Null

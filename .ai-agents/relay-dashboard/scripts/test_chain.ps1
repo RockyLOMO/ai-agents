@@ -1,7 +1,7 @@
 # test_chain.ps1 - multi-level fallback chain tests for relay-retry-proxy (isolated copy + mock; the production proxy is not touched).
 $ErrorActionPreference = 'Continue'
 $t = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\test'; New-Item -ItemType Directory -Force $t | Out-Null   # 工作目录（同 test_keys.ps1）
-$src = 'D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs'
+. "$PSScriptRoot\lib\relay-build.ps1"   # Copy-RelayBuild：复制代理的一份 build（入口 + core\），母本路径也在这里解析
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
 $script:pass = 0; $script:fail = 0
@@ -28,7 +28,7 @@ $CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_
 
 "=== setup ==="
 Stop-TestProcs
-Copy-Item $src "$t\relay-retry-proxy.mjs" -Force
+$null = Copy-RelayBuild -To $t
 [IO.File]::WriteAllText("$t\relay-proxy.config.json", $CFG, $utf8)
 Start-Process node -ArgumentList "`"$PSScriptRoot\mock_chain.mjs`" 4018" -WindowStyle Hidden | Out-Null
 Start-Process node -ArgumentList "`"$t\relay-retry-proxy.mjs`"" -WindowStyle Hidden | Out-Null

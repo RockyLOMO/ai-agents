@@ -14,6 +14,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
 const scratch = process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', 'relay-retry-proxy');   // 任务临时目录（没设 RELAY_TEST_DIR 就是 %TEMP%\ai\relay-retry-proxy）
 fs.mkdirSync(scratch, { recursive: true });
@@ -46,8 +47,7 @@ const free = http.createServer().listen(0, '127.0.0.1');
 await once(free, 'listening');
 const base = 'http://127.0.0.1:' + mock.address().port, port = free.address().port, relay = 'http://127.0.0.1:' + port;
 free.close();
-const script = path.join(root, 'proxy.mjs');
-fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs', script);
+const script = copyBuild(root, { entryName: 'proxy.mjs' });
 const pc = write('clock.cjs', "const fs=require('fs'); Date.now=()=>Number(fs.readFileSync(__dirname+'/now','utf8'))");   // 假时钟：now 文件里写的是毫秒时间戳
 const clock = hm => Date.parse('2026-12-16T' + hm + ':00+08:00'), NOW = clock('20:00');
 const setTime = hm => write('now', String(clock(hm)));   // 2026-12-16 是周三

@@ -17,9 +17,9 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { copyBuild, buildOf } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）、读版本号：各套共用的一份方法
 
-const master = 'D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs';
-const BUILD = /const BUILD = '([^']+)'/.exec(fs.readFileSync(master, 'utf8'))[1];
+const BUILD = buildOf();
 const stamp = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
 const scratch = path.join(process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', stamp(), 'relay-persist'));
 fs.mkdirSync(scratch, { recursive: true });
@@ -46,7 +46,7 @@ await once(mock, 'listening');
 const free = http.createServer().listen(0, '127.0.0.1'); await once(free, 'listening');
 const base = 'http://127.0.0.1:' + mock.address().port, port = free.address().port, relay = 'http://127.0.0.1:' + port;
 free.close();
-for (const d of ['p', 'p2']) { fs.mkdirSync(path.join(root, d), { recursive: true }); fs.copyFileSync(master, path.join(root, d, 'proxy.mjs')); }
+for (const d of ['p', 'p2']) copyBuild(path.join(root, d), { entryName: 'proxy.mjs' });
 const pool = write('main.json', { keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] });
 const goToken = write('go.token', 'alternate-1234');
 const clock = write('clock.cjs', "const fs=require('fs'); const real=Date.now.bind(Date), base=Number(fs.readFileSync(__dirname+'/now','utf8')), t0=real(); Date.now=()=>base+Math.floor(real()-t0);");

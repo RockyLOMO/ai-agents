@@ -2,7 +2,7 @@
 # 参数（可选）: 宽,高,名字 …；不给就截 1400 宽的三个 tab + 1100 宽的用量 tab
 $ErrorActionPreference = 'Continue'
 $d = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\dev'; New-Item -ItemType Directory -Force $d | Out-Null; $p = "$d\preview"; $mockDir = $PSScriptRoot
-$src = 'D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs'
+. "$PSScriptRoot\lib\relay-build.ps1"   # Copy-RelayBuild：复制代理的一份 build（入口 + core\），母本路径也在这里解析
 $utf8 = [Text.UTF8Encoding]::new($false)
 $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 # 截图清单：参数是"宽,高,名字[,tab]"；不给就截默认的几张。if 的外面套一层 @()：只给一个参数时 if 的输出会被拆成单个哈希表，后面 $shots += 会变成"合并哈希表"而报重复键
@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Force $p | Out-Null
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'mock_chain.mjs" 4019|ai\\relay-retry-proxy\\dev\\preview' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }
 Start-Sleep -Milliseconds 600
 $fake = "`n// PREVIEW ONLY：Date.now() 改读同目录的 now.txt（没有这个文件 = 真实时间）`ntry { const __real = Date.now; Date.now = () => { try { const v = Number(fs.readFileSync(path.join(__dirname, 'now.txt'), 'utf8')); return v > 0 ? v : __real(); } catch { return __real(); } }; } catch { }`n"
-[IO.File]::WriteAllText("$p\relay-retry-proxy.mjs", ([IO.File]::ReadAllText($src) + $fake).Replace('<meta http-equiv="refresh" content="5">', '<meta http-equiv="refresh" content="3600">'), $utf8)   # 预览时不自动刷新，免得截图撞上重载
+$null = Copy-RelayBuild -To $p -Append $fake -Transform { param($text) $text.Replace('<meta http-equiv="refresh" content="5">', '<meta http-equiv="refresh" content="3600">') }   # 预览时不自动刷新，免得截图撞上重载
 if (Test-Path "$p\now.txt") { Remove-Item "$p\now.txt" -Force }
 $cfg = [ordered]@{ upstream = 'http://127.0.0.1:4019'; port = 8421; host = '127.0.0.1'; max_concurrent = 0; retry_waits_ms = @(300, 600); fallbacks = @{ 'minimax-m4' = @('glm-5.4', 'kimi-k3'); 'MiniMax-M3.1-Flash' = @('glm-5.3-flash') }; fallback_error_pattern = '2056|Token Plan|使用上限|公平使用'; fallback_cooldown_ms = 300000; fallback_probe_ms = 30000; key_pool_file = ($p.Replace('\', '/') + '/keys.json'); key_probes_per_level = 6; recent_page_count = 20 }
 [IO.File]::WriteAllText("$p\relay-proxy.config.json", ($cfg | ConvertTo-Json -Depth 5), $utf8)

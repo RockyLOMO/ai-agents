@@ -10,8 +10,9 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
-const here = path.dirname(fileURLToPath(import.meta.url)), t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), mock = path.join(here, 'mock_chain.mjs').replace(/\\/g, '/'), proxySrc = 'D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs';   // t = 工作目录（%TEMP%\ai\relay-retry-proxy\dev）；mock_chain.mjs 和本脚本在同一个目录
+const here = path.dirname(fileURLToPath(import.meta.url)), t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), mock = path.join(here, 'mock_chain.mjs').replace(/\\/g, '/');   // t = 工作目录（%TEMP%\ai\relay-retry-proxy\dev）；mock_chain.mjs 和本脚本在同一个目录
 fs.mkdirSync(t, { recursive: true });
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const base = 'http://127.0.0.1:8420', url = base + '/__relay_proxy_recent', A1 = 'http://127.0.0.2:8421/__relay_proxy_recent', A2 = 'http://127.0.0.2:8423/__relay_proxy_recent';
@@ -23,10 +24,10 @@ const killAll = () => { try { execFileSync('pwsh', ['-NoLogo', '-NoProfile', '-C
 
 killAll();
 for (const f of ['now.txt', 'page.hdr', 'page.out']) { try { fs.unlinkSync(`${t}/${f}`); } catch { /* ignore */ } }
-fs.copyFileSync(proxySrc, `${t}/relay-retry-proxy.mjs`);
+copyBuild(t);
 const cfgOf = (port, host, auth) => ({ upstream: 'http://127.0.0.1:4018', port, host, max_concurrent: 0, retry_waits_ms: [300, 600], fallbacks: { 'minimax-m4': ['glm-5.4', 'kimi-k3'] }, fallback_error_pattern: '2056|Token Plan|使用上限|公平使用', fallback_cooldown_ms: 6000, fallback_probe_ms: 3000, key_pool_file: `${t}/keys.json`, key_probes_per_level: 6, recent_page_count: 20, recent_refresh_s: 5, ...(auth ? { recent_page_user: USER, recent_page_pass_sha256: createHash('sha256').update(`${USER}:${PW}`).digest('hex') } : {}) });   // recent_refresh_s = 5：这一套的节奏按"每 5 秒取一次"定的（好多处 sleep(6500)）；2026-12-16h 起默认是 10 秒，不写回 5 的话对不上
 fs.writeFileSync(`${t}/relay-proxy.config.json`, JSON.stringify(cfgOf(8420, '127.0.0.1', false)));
-for (const [dir, port] of [['auth1', 8421], ['auth2', 8423]]) { fs.mkdirSync(`${t}/${dir}`, { recursive: true }); fs.copyFileSync(proxySrc, `${t}/${dir}/relay-retry-proxy.mjs`); fs.writeFileSync(`${t}/${dir}/relay-proxy.config.json`, JSON.stringify(cfgOf(port, '127.0.0.2', true))); }
+for (const [dir, port] of [['auth1', 8421], ['auth2', 8423]]) { fs.mkdirSync(`${t}/${dir}`, { recursive: true }); copyBuild(`${t}/${dir}`); fs.writeFileSync(`${t}/${dir}/relay-proxy.config.json`, JSON.stringify(cfgOf(port, '127.0.0.2', true))); }
 fs.writeFileSync(`${t}/keys.json`, '{"group_weights":{"a":2,"b":4,"c":4},"keys":[{"key":"k1","group":"a"},{"key":"k2","group":"a"},{"key":"k3","group":"b"},{"key":"k4","group":"c"}],"allow":["client-ok"]}');
 const procs = [];
 const spawnNode = args => { const p = spawn('node', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); p.stderr.on('data', d => { p.err = String(p.err || '') + d; }); procs.push(p); return p; };   // 留着 stderr：子进程起不来时能看到原因（只留最后 2000 个字符，见 J14）

@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
 const scratch = path.join(process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', (() => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; })(), 'relay-sticky'));
 fs.mkdirSync(scratch, { recursive: true });
@@ -37,7 +38,7 @@ const flash = 'deepseek-v4.1-flash', HOLD = 2, COOL = 1500;
 const baseCfg = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, night_opencode_enabled: false, retry_waits_ms: [20], fallback_cooldown_ms: COOL, key_pool_file: keysFile,   // 夜间规则关着（2026-12-16h 起默认开着）
   model_upstreams: { opencode: { base_url: base + '/go', models: [flash], key_pool_file: goKeys } }, log_file: path.join(dir, 'proxy.log') };
 const cfgFile = path.join(dir, 'relay-proxy.config.json');
-fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs', path.join(dir, 'relay-retry-proxy.mjs'));
+copyBuild(dir);
 let child, n = 0;
 const eq = (a, b, what) => { n++; assert.deepEqual(a, b, what); };
 const health = async () => (await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } })).json();

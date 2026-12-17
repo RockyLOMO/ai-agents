@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Continue'
 $t = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\dev'; New-Item -ItemType Directory -Force $t | Out-Null   # 工作目录：临时文件、测试副本、日志
 $mockDir = $PSScriptRoot
-$src = 'D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs'
+. "$PSScriptRoot\lib\relay-build.ps1"   # Copy-RelayBuild：复制代理的一份 build（入口 + core\），母本路径也在这里解析
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8   # curl.exe 的 stdout 按 UTF-8 解码（默认按系统代码页会把中文后面的 \" 吃掉）
 $script:pass = 0; $script:fail = 0
@@ -60,7 +60,7 @@ $fake = "`n// TEST ONLY（测试脚本追加）：Date.now() 改成读同目录�
 "=== setup ==="
 Stop-TestProcs
 Clear-Now
-[IO.File]::WriteAllText("$t\relay-retry-proxy.mjs", [IO.File]::ReadAllText($src) + $fake, $utf8)
+$null = Copy-RelayBuild -To $t -Append $fake
 Start-Process node -ArgumentList "`"$mockDir\mock_chain.mjs`" 4018" -WindowStyle Hidden | Out-Null
 Start-Proxy
 Set-Mock 'glm=up'; Set-Mock 'kimi=up'; Set-Mock 'm4=down'

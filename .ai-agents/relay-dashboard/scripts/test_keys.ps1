@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Continue'
 $t = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\test'; New-Item -ItemType Directory -Force $t | Out-Null   # 工作目录：临时文件、测试副本、日志。脚本自己和 mock_chain.mjs 在本目录（$PSScriptRoot）
 $kf = "$t\keys-test"
 New-Item -ItemType Directory -Force $kf | Out-Null
-$src = 'D:\projs\ai-agents\relay-dashboard\relay-retry-proxy.mjs'
+. "$PSScriptRoot\lib\relay-build.ps1"   # Copy-RelayBuild：复制代理的一份 build（入口 + core\），母本路径也在这里解析
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
 $script:pass = 0; $script:fail = 0
@@ -47,7 +47,7 @@ $CFG = '{"upstream":"http://127.0.0.1:4018","port":8419,"host":"127.0.0.1","max_
 
 "=== setup ==="
 Stop-TestProcs
-Copy-Item $src "$kf\relay-retry-proxy.mjs" -Force
+$null = Copy-RelayBuild -To $kf
 Start-Process node -ArgumentList "`"$PSScriptRoot\mock_chain.mjs`" 4018" -WindowStyle Hidden | Out-Null
 Start-Process node -ArgumentList "`"$kf\relay-retry-proxy.mjs`"" -WindowStyle Hidden | Out-Null
 Start-Sleep -Seconds 2

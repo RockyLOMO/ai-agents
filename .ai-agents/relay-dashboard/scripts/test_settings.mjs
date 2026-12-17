@@ -17,6 +17,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import vm from 'node:vm';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
 const scratch = process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', 'relay-retry-proxy');   // 任务临时目录（没设 RELAY_TEST_DIR 就是 %TEMP%\ai\relay-retry-proxy）
 fs.mkdirSync(scratch, { recursive: true });
@@ -55,15 +56,14 @@ const free = http.createServer().listen(0, '127.0.0.1');
 await once(free, 'listening');
 const base = 'http://127.0.0.1:' + mock.address().port, port = free.address().port, relay = 'http://127.0.0.1:' + port;
 free.close();
-// 脚本副本：只换两处（"哪个上游是 OpenCode Go" 和官方额度的网址），让它指向假上游
-const script = write('proxy.mjs', (() => {
-  let s = fs.readFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs', 'utf8');
-  for (const [a, b] of [["d.url.origin === 'https://opencode.ai'", 'd.url.origin === ' + JSON.stringify(base)], ["'https://opencode.ai/inference/go/v1/usage'", JSON.stringify(base + '/go/v1/usage')]]) {
-    assert.equal(s.split(a).length - 1, 1, '脚本里找不到（或者不止一处）：' + a);
-    s = s.replace(a, () => b);
-  }
+// 脚本副本：只换两处（"哪个上游是 OpenCode Go" 和官方额度的网址），让它指向假上游。两处各在哪个文件里由 copyBuild 找：哪个文件里有这个字样就改哪个（入口和 core\ 里的模块都可能）
+const SWAPS = [["d.url.origin === 'https://opencode.ai'", () => 'd.url.origin === ' + JSON.stringify(base)], ["'https://opencode.ai/inference/go/v1/usage'", () => JSON.stringify(base + '/go/v1/usage')]], seen = [0, 0];
+const script = copyBuild(root, { entryName: 'proxy.mjs', patch: text => {
+  let s = text;
+  SWAPS.forEach(([a, b], i) => { const n = s.split(a).length - 1; seen[i] += n; if (n) s = s.replace(a, b); });   // 这两处在整个 build 里各只允许出现一次：出现两次的话说明有平行的实现，改了一处漏一处
   return s;
-})());
+} });
+assert.deepEqual(seen, [1, 1], '脚本里找不到（或者不止一处）要换的两处');
 { // 页面脚本先做一次语法检查（它是 String.raw 里的一段文字，node --check 查不到它；括号多一个少一个，整个页面的脚本都不会跑）
   const a = fs.readFileSync(script, 'utf8'), i = a.indexOf('const PAGE_JS = String.raw`<script>'), body = a.slice(i + 'const PAGE_JS = String.raw`'.length, a.indexOf('</script>`;', i)).replace(/^<script>/, '');
   let jsErr = '';
@@ -270,7 +270,7 @@ try {
   {
     const dir2 = path.join(root, 'noopp');
     fs.mkdirSync(dir2, { recursive: true });
-    fs.copyFileSync(script, path.join(dir2, 'proxy.mjs'));
+    copyBuild(dir2, { from: root, srcEntry: 'proxy.mjs', entryName: 'proxy.mjs' });   // 连同 core\ 一起复制（和上面那份副本一样改过两处）
     write('noopp/clock.cjs', "Date.now=()=>Number(require('fs').readFileSync(" + json(fwd(path.join(root, 'now'))) + ",'utf8'))");
     write('noopp/main.json', { keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] });
     const c2 = { ...config, key_pool_file: fwd(path.join(dir2, 'main.json')) };

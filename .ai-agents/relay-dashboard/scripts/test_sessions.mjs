@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
 const root = fs.mkdtempSync(path.join(process.env.RELAY_TEST_DIR || os.tmpdir(), 'sessions-'));
 const write = (f,v) => { const p = path.join(root,f); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
@@ -33,8 +34,7 @@ const free = http.createServer().listen(0,'127.0.0.1');
 await once(free,'listening');
 const base = 'http://127.0.0.1:'+mock.address().port, port=free.address().port, relay='http://127.0.0.1:'+port;
 free.close();
-const script = path.join(root,'proxy.mjs');
-fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs',script);
+const script = copyBuild(root, { entryName: 'proxy.mjs' });
 const pc = write('clock.cjs', "const fs=require('fs'); Date.now=()=>Number(fs.readFileSync(__dirname+'/now','utf8'))");
 const setTime = (hm,day=16) => write('now',String(Date.parse('2026-12-'+day+'T'+hm+(hm.length===5?':00':'')+'+08:00')));
 const config = { upstream:base, port, max_concurrent:2, claude_session_routing:true, night_opencode_enabled:false, retry_waits_ms:[],   // 夜间规则关着（2026-12-16h 起默认开着；这一套把假时钟拨到过 08:59）

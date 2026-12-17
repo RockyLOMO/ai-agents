@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 
 const dir = fs.mkdtempSync(path.join(process.env.RELAY_TEST_DIR || os.tmpdir(), 'dual-'));
 const flash = 'deepseek-v4.1-flash', requests = [], held = [];
@@ -41,8 +42,7 @@ const write = (file, data) => {
 write('relay-proxy.config.json',{ upstream:url(main), port, max_concurrent:2, night_opencode_enabled:false, retry_waits_ms:[20],   // 夜间规则关着（2026-12-16h 起默认开着；开着的话夜里会把发 New API 的请求改发 OpenCode）
   key_pool_file:write('keys.json',{keys:[{key:'company-1234',group:'a'}],allow:['client']}),
   model_upstreams:{opencode:{base_url:url(go)+'/inference/go/anthropic/',models:[flash],token_file:write('mock.token','go-secret')}} });
-const script = path.join(dir,'proxy.mjs');
-fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs',script);
+const script = copyBuild(dir, { entryName: 'proxy.mjs' });
 const child = spawn(process.execPath,[script],{windowsHide:true});
 const page = '/__relay_proxy_recent';
 const state = async () => (await fetch(base+page+'?json=1')).json();
