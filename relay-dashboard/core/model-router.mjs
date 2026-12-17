@@ -57,6 +57,25 @@ export function ruleWindow(o, where) {
   return { from, to: o.toExclusive === undefined ? (end + 1) % 1440 : end };
 }
 
+// ---- 迁移策略（2026-12-17b）----
+// 一条"想把会话挪到别的模型 / 上游"的规则，对一个会话此刻该怎么切。纯函数：时钟、会话状态都由调用方传入，不发请求、不起定时器。
+// 规则的 switch：{ mode, idleMinutes, forceAfterSeconds }
+//   mode              prefer-safe = 尽量切（安全点才迁，不绕过任何门槛）；force = 到了强制截止就切（只越过"等安全点 / 工具循环没验证过"两道门槛，见 validateSwitch）
+//   idleMinutes       整数 0 ~ 1440，默认 0。只管"已有绑定的会话"：不在途、距最后一次请求结束满这么多分钟才算可以迁（等于即满足）；新会话不等。
+//                     注意是空闲时间（最后一次请求结束到现在），不是会话创建时间、也不是累计运行时间
+//   forceAfterSeconds 整数 0 ~ 600 或 null，默认 null（永不强制）。从这条规则的时间窗"这一轮"的开始算（windowStart），同一条规则所有会话共用一个截止，
+//                     不随请求重置；0 = 规则一生效就强制。只能写在带时间窗、mode = force 的规则上（别的规则写 null）
+// 入口：hasBinding = 会话对"请求的模型"已有绑定；active = 在途请求数；lastCompleted = 最后一次请求结束的时刻；win = 规则的时间窗
+// 返回 { idleMs, idleOk, idleMinutes, deadline, forcedByDeadline }：idleMs = 空闲了多久（在途 / 还没完成过请求 = null，不算空闲）；idleOk = 已有绑定的会话此刻能不能主动迁；
+//      deadline = 强制截止（没有 = 0）；forcedByDeadline = mode = force 且已经到了截止
+export function evaluateSwitchPolicy(rule, { now, hasBinding, active = 0, lastCompleted = 0, win = null }) {
+  const sw = rule?.switch || {}, idleMinutes = sw.idleMinutes ?? 0;
+  const idleMs = !hasBinding || active > 0 || !lastCompleted ? null : Math.max(0, now - lastCompleted);
+  const start = win ? windowStart(win, now) : null;
+  const deadline = typeof sw.forceAfterSeconds === 'number' && start !== null ? start + sw.forceAfterSeconds * 1000 : 0;
+  return { idleMs, idleOk: !hasBinding || (idleMs !== null && idleMs >= idleMinutes * MIN), idleMinutes, deadline, forcedByDeadline: sw.mode === 'force' && deadline > 0 && now >= deadline };
+}
+
 // ---- 能力注册表 ----
 // 每个"实际模型 × provider"一条。context_window / max_output_tokens 是数字才算"已知"；不掌握的字段一律 'unknown'
 // （不拿客户端的声明顶替，也不把所有模型想成一样）。每条带 source / at / url：'docs' = 官方文档、'probe' = 用小请求实测、
@@ -190,9 +209,11 @@ export function estimateContext(h, calib) {
 
 // ---- 跨模型校验 ----
 export const POLICIES = ['strict', 'compatible', 'aggressive'];
-// 硬限制（任何模式都过不去）：目标能力未知、超上下文 / 输出、缺视觉 / 工具、mcp_tool_use 历史目标不认、thinking 关不掉。
+// 硬限制（任何模式都过不去，强制截止也过不去）：目标能力未知、超上下文 / 输出、缺视觉 / 工具、mcp_tool_use 历史目标不认、thinking 关不掉。
 // 工具循环中（midLoop）另算：strict 一律不跨；其余要"验证过"——目标和来源同属一个已验证的 history_compat_group，
 // 或 aggressive 且目标实测能接住别的模型留下的工具循环（midloop_verified）。没验证过的适配默认不开：宁可回明确的错误，也不把可能不兼容的历史送上去。
+// forced（2026-12-17b）：命中的是 force 规则、而且已经过了它的强制截止（见 evaluateSwitchPolicy）—— 只越过"等安全点 / 没验证过"这两道门槛，
+// 上面的硬限制照旧。只有夜间这类"原上游已经不准发"的规则用得到它；普通的时段分流、强制模型、兜底都不带 forced。
 export function validateSwitch(o) {
   const c = o.to.caps, name = o.to.logicalModel + '@' + o.to.providerId, known = n => Number.isFinite(n) && n > 0;
   const no = (code, reason) => ({ ok: false, code, reason });
@@ -205,7 +226,7 @@ export function validateSwitch(o) {
   if (need.tools && c.tool_use !== true) return no('tools', name + ' 支不支持工具调用没有依据');
   if (need.mcpToolUse && c.mcp_tool_use_history !== true) return no('tool-reference', '历史里有 mcp_tool_use / tool_reference 块，' + name + ' 认不认没有依据');
   if (need.thinkingOff && c.thinking === 'forced') return no('thinking', '请求里关了 thinking，而 ' + name + ' 的 thinking 关不掉');
-  if (o.midLoop) {
+  if (o.midLoop && !o.forced) {
     if (o.policy === 'strict') return no('strict', '当前是 strict 模式：工具循环不跨模型');
     const same = !!c.history_compat_group && c.history_compat_group === o.from?.caps?.history_compat_group;
     if (!same && !(o.policy === 'aggressive' && c.midloop_verified === true)) return no('history', `工具循环还没结束，而 ${o.from ? o.from.logicalModel + ' → ' : ''}${o.to.logicalModel} 的中途切换没有验证过`);
@@ -234,20 +255,26 @@ export const MATCHERS = {
 const ACTIONS = ['restrictProviders', 'preferModel', 'keepBinding', 'useForcedModel', 'useRequestedModel', 'appendFallback'];
 const list = (v, what) => { const a = (Array.isArray(v) ? v : [v]).map(x => typeof x === 'string' ? x.trim() : x); if (!a.length || a.some(x => x === '' || x === null || x === undefined)) throw Error(what + ' 不能是空的，也不能有空白项'); return a; };
 
-// 内置规则（实施计划 3.5.2）。旧字段（night_opencode_*、claude_session_*、fallbacks、model_upstreams）只在这里编译一次；
+// 内置规则（实施计划 3.5.2 + 2026-12-17 收口计划 §3.1）。旧字段（night_opencode_*、claude_session_*、fallbacks、model_upstreams）只在这里编译一次；
 // 配置里的 routing_rules 按 id 归并覆盖（不能删除，requested-model 不能停用），也可以加新 id 的规则。
-export function builtinRules(c, { nightWindow, nightProviders, nightModel }) {
-  const grace = c.night_switch_grace_seconds ?? 300, on = c.night_opencode_enabled !== false && nightProviders.length > 0, routingOn = !!c.claude_session_routing;
+// 优先级（同一个阶段里大的先）：1000 夜间强制切换上游 → 900 高峰期模型分流 → 800 手动指定 → 700 已有会话绑定 → 0 原始请求模型。
+// 以后加"什么时段、哪些会话、用哪个模型、等多久再强制"的规则只改配置（priority + match + switch），不改这里的代码。
+export function builtinRules(c, { nightWindow, nightProviders, nightModel, grace }) {
+  const g = grace ?? c.night_switch_grace_seconds ?? 300, on = c.night_opencode_enabled !== false && nightProviders.length > 0, routingOn = !!c.claude_session_routing;
+  const nightSwitch = { mode: 'force', idleMinutes: 0, forceAfterSeconds: g };   // 夜间两条规则共用同一个截止（compile 保证只有这一个值）
   return [
-    { id: 'night-limit', phase: 'constraint', priority: 1000, enabled: on, match: { timeWindows: [nightWindow] }, action: { type: 'restrictProviders', providerIds: nightProviders }, switch: { mode: 'prefer-safe', graceSeconds: grace } },
-    { id: 'night-switch', phase: 'intent', priority: 1000, enabled: on, match: { timeWindows: [nightWindow] }, action: { type: 'preferModel', model: nightModel, whenUnavailable: true }, switch: { mode: 'prefer-safe', graceSeconds: grace } },
-    { id: 'manual-force', phase: 'intent', priority: 900, enabled: c.claude_session_force !== false, match: { forcePresent: true }, action: { type: 'useForcedModel' }, switch: {} },
-    { id: 'existing-binding', phase: 'intent', priority: 800, enabled: true, match: { sessionState: ['bound'] }, action: { type: 'keepBinding' }, switch: {} },
-    // idle-safe = 既有 Flash 会话空闲够了；peak-return = 被 GLM 全池限额挤到 Flash 的会话（不看空闲）。两种都只在安全点才切（工具循环中的让步见 resolveIntent）
-    { id: 'weekday-peak', phase: 'intent', priority: 700, enabled: routingOn, match: { logicalModels: [FLASH], weekday: [1, 2, 3, 4, 5], timeWindows: [{ from: 9 * 60, to: 12 * 60 }, { from: 14 * 60, to: 18 * 60 }], sessionState: ['new', 'idle-safe', 'peak-return'] }, action: { type: 'preferModel', model: GLM }, switch: { mode: 'prefer-safe' } },
+    { id: 'night-limit', phase: 'constraint', priority: 1000, enabled: on, match: { timeWindows: [nightWindow] }, action: { type: 'restrictProviders', providerIds: nightProviders }, switch: { ...nightSwitch } },
+    { id: 'night-switch', phase: 'intent', priority: 1000, enabled: on, match: { timeWindows: [nightWindow] }, action: { type: 'preferModel', model: nightModel, whenUnavailable: true }, switch: { ...nightSwitch } },
+    // 高峰期（工作日 09:00–12:00、14:00–18:00）把 DeepSeek Flash 会话分到 GLM-5.4。new = 新会话（没有 assistant 回合）；idle-safe = 既有 Flash 会话空闲满了 switch.idleMinutes；
+    // peak-return = 被兜底模型临时接管的会话（不看空闲）。都只在安全点才切（工具循环中的让步见 resolveIntent），没有强制截止（正在执行任务的会话保持原模型）
+    { id: 'weekday-peak', phase: 'intent', priority: 900, enabled: routingOn, match: { logicalModels: [FLASH], weekday: [1, 2, 3, 4, 5], timeWindows: [{ from: 9 * 60, to: 12 * 60 }, { from: 14 * 60, to: 18 * 60 }], sessionState: ['new', 'idle-safe', 'peak-return'] }, action: { type: 'preferModel', model: GLM }, switch: { mode: 'prefer-safe', idleMinutes: c.claude_session_idle_minutes ?? 10, forceAfterSeconds: null } },
+    { id: 'manual-force', phase: 'intent', priority: 800, enabled: c.claude_session_force !== false, match: { forcePresent: true }, action: { type: 'useForcedModel' }, switch: {} },
+    { id: 'existing-binding', phase: 'intent', priority: 700, enabled: true, match: { sessionState: ['bound'] }, action: { type: 'keepBinding' }, switch: {} },
     { id: 'requested-model', phase: 'intent', priority: 0, enabled: true, match: {}, action: { type: 'useRequestedModel' }, switch: {} },
     { id: 'same-model-failover', phase: 'fallback', priority: 900, enabled: true, match: {}, action: { type: 'appendFallback', sameModel: true }, switch: {} },
-    { id: 'peak-glm-exhausted', phase: 'fallback', priority: 800, enabled: routingOn, match: { logicalModels: [GLM], sessionState: ['peak-bound'], failureKinds: ['exhausted'] }, action: { type: 'appendFallback', models: [FLASH] }, switch: {} },
+    // peak-glm-exhausted：2026-12-17b 起停用。它让"被时段分流到 GLM 的会话在 GLM 全池额度耗尽时退回 Flash"；现在分流的 GLM 和直接请求的 GLM 走同一条兜底链（fallbacks 里给 glm-5.4 写的），
+    // 不再偷偷退回 DeepSeek。规则留在表里只是为了老配置里按 id 写的 routing_rules 覆盖照样能编译（enabled 不写就是停用）
+    { id: 'peak-glm-exhausted', phase: 'fallback', priority: 800, enabled: false, match: { logicalModels: [GLM], sessionState: ['peak-bound'], failureKinds: ['exhausted'] }, action: { type: 'appendFallback', models: [FLASH] }, switch: {} },
     { id: 'configured-model-chain', phase: 'fallback', priority: 700, enabled: true, match: { failureKinds: ['any'] }, action: { type: 'appendFallback', chain: true }, switch: {} },
   ];
 }
@@ -276,7 +303,7 @@ export function compileRules(builtins, overrides, registry) {
     if (!PHASES.includes(r.phase)) throw Error(where + '：phase 只能是 constraint / intent / fallback');
     if (!Number.isFinite(r.priority)) throw Error(where + '：priority 要是一个数');
     if (typeof r.enabled !== 'boolean') throw Error(where + '：enabled 要是 true 或 false');
-    if (!r.enabled) { out[r.phase].push({ ...r, match: { ...r.match }, action: a, switch: { mode: 'prefer-safe', graceSeconds: 0, ...r.switch } }); continue; }   // 停用的规则只列出来（页面 / 健康检查要显示它停着），不参与评估，也不深究内容（比如夜间 provider 一个都没配时的空名单）
+    if (!r.enabled) { out[r.phase].push({ ...r, match: { ...r.match }, action: a, switch: { mode: 'prefer-safe', idleMinutes: 0, forceAfterSeconds: null, ...r.switch } }); continue; }   // 停用的规则只列出来（页面 / 健康检查要显示它停着），不参与评估，也不深究内容（比如夜间 provider 一个都没配时的空名单）
     if (!ACTIONS.includes(a?.type)) throw Error(where + '：action.type 只能是 ' + ACTIONS.join(' / '));
     const m = {};
     for (const [k, v] of Object.entries(r.match)) {
@@ -296,10 +323,17 @@ export function compileRules(builtins, overrides, registry) {
     if (a.type === 'appendFallback' && !(a.chain || a.sameModel || models.length)) throw Error(where + '：appendFallback 要带 models（或 chain / sameModel）');
     if (a.chain !== undefined && a.chain !== true) throw Error(where + '：chain 只能写 true');
     if (a.whenUnavailable !== undefined && typeof a.whenUnavailable !== 'boolean') throw Error(where + '：whenUnavailable 要是 true / false');
-    const sw = r.switch;
+    // ---- switch 归一成 { mode, idleMinutes?, forceAfterSeconds }（含义见 evaluateSwitchPolicy；旧写法 graceSeconds 就是 forceAfterSeconds）----
+    const sw = r.switch, timed = (m.timeWindows || []).length > 0, nightRule = r.id === 'night-limit' || r.id === 'night-switch';
+    const legacy = sw.forceAfterSeconds === undefined && sw.graceSeconds !== undefined;
+    const forceAfter = legacy ? sw.graceSeconds : sw.forceAfterSeconds, mode = sw.mode ?? 'prefer-safe';
     if (sw.mode !== undefined && !['prefer-safe', 'force'].includes(sw.mode)) throw Error(where + '：switch.mode 只能是 prefer-safe / force');
-    if (sw.graceSeconds !== undefined && !(Number.isFinite(sw.graceSeconds) && sw.graceSeconds >= 0 && sw.graceSeconds <= 600)) throw Error(where + '：switch.graceSeconds 要是 0 ~ 600 之间的数');
-    out[r.phase].push({ ...r, match: m, action: a, switch: { mode: 'prefer-safe', graceSeconds: 0, ...sw } });
+    if (sw.idleMinutes !== undefined && !(Number.isInteger(sw.idleMinutes) && sw.idleMinutes >= 0 && sw.idleMinutes <= 1440)) throw Error(where + '：switch.idleMinutes 要是 0 ~ 1440 之间的整数（分钟）');
+    if (forceAfter !== undefined && forceAfter !== null && !(Number.isInteger(forceAfter) && forceAfter >= 0 && forceAfter <= 600)) throw Error(where + (legacy ? '：switch.graceSeconds 要是 0 ~ 600 之间的整数（就是 forceAfterSeconds），或者 null' : '：switch.forceAfterSeconds 要是 0 ~ 600 之间的整数，或者 null（不强制）'));
+    if (forceAfter !== undefined && forceAfter !== null && (!timed || mode !== 'force')) throw Error(where + '：switch.forceAfterSeconds 只能写在带时间窗、switch.mode = force 的规则上（截止从时间窗开始算，不从会话开始算）；别的规则不写，或者写 null');
+    if (nightRule && (!timed || mode !== 'force' || forceAfter === null || forceAfter === undefined)) throw Error(where + '：夜间规则要带时间窗、switch.mode = force，switch.forceAfterSeconds 是 0 ~ 600 之间的数（夜间必须有一个硬截止，不接受 null）');
+    const switchN = { mode, idleMinutes: sw.idleMinutes ?? 0, forceAfterSeconds: forceAfter === undefined ? null : forceAfter };
+    out[r.phase].push({ ...r, match: m, action: a, switch: switchN });
   }
   for (const ph of PHASES) out[ph].sort((x, y) => y.priority - x.priority);
   return out;
@@ -333,7 +367,7 @@ export class ModelRouter {
     const reg = this.registry, h = d.history, s = ctx.hasSession ? ctx.session : null, bound = s?.bindings.get(canon(ctx.requested)) || null;
     const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
     const v = validateSwitch({ to: { logicalModel: d.intentModel, providerId: toProv, caps: reg.caps(d.intentModel, toProv) },
-      from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy,
+      from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy, forced: !!d.forcedByDeadline,
       midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs: count ? {} : historyNeeds(h) });
     this.switchWhy = v.ok ? '' : v.code;
     return v.ok;
@@ -343,21 +377,19 @@ export class ModelRouter {
     const d = { generation: snap.generation, matchedRuleIds: [], constraintRuleIds: [], intentRuleId: '', reason: '', requested: ctx.requested, requestedRaw: ctx.requestedRaw || '', policy: snap.policy,
       intentModel: ctx.requested, currentModel: ctx.requested, orderedModels: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
-      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe' };
+      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null };
     const s = ctx.hasSession ? ctx.session : null;
     const bindingOf = m => (s && m ? s.bindings.get(canon(m)) : null) || null;
     let binding = bindingOf(ctx.requested);                // 这个会话对"客户端要的这个模型"的绑定（可能是别的模型：时段分流到 GLM、夜间迁移到 Flash）
-    const idleMin = s && !s.active && s.lastCompleted ? Math.floor((now - s.lastCompleted) / MIN) : null;
+    const idleMs = s && !s.active && s.lastCompleted ? Math.max(0, now - s.lastCompleted) : null, idleMin = idleMs === null ? null : Math.floor(idleMs / MIN);   // 空闲 = 最后一次请求结束到现在（在途的不算）。够不够按每条规则自己的 switch.idleMinutes 算，见 matches
     const night = this.nightActive(now);
     const st = new Set();
     if (!ctx.hasSession) st.add('no-session');
     if (binding) st.add('bound');
-    if (idleMin !== null && idleMin >= snap.idleMinutes) st.add('idle');
-    if (st.has('idle') && binding) st.add('idle-safe');    // 既有绑定 + 空闲够了：可以按"尽量切"的规则迁（还得历史在安全点，见 resolveIntent）
-    const hist = state => {                                 // 一个和"历史"有关的会话状态此刻是否可能出现（可能才需要解析请求体去看）
+    const hist = (state, rule) => {                                 // 一个和"历史"有关的会话状态此刻是否可能出现（可能才需要解析请求体去看）
       if (state === 'new') return ctx.hasSession && !binding;
       if (state === 'established') return ctx.hasSession && !!binding;
-      if (state === 'idle-safe') return st.has('idle') && !!binding;
+      if (state === 'idle-safe') return !!binding && idleMs !== null && idleMs >= (rule?.switch?.idleMinutes ?? 0) * MIN;
       if (state === 'peak-return') return !!binding?.want && binding.by === 'weekday-peak';
       return state === 'safe-point' || state === 'mid-loop';
     };
@@ -371,31 +403,31 @@ export class ModelRouter {
     }
     if (h) st.add(h.safe ? 'safe-point' : 'mid-loop'); else st.add('unknown-history');
     if (binding) d.currentModel = binding.model;
-    const base = { ...ctx, now, binding, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, failureKinds: null };
+    const base = { ...ctx, now, binding, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, idleMs, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, failureKinds: null };
 
     // ---- constraint：全部评估，允许的 provider 取交集，最早的硬截止生效 ----
     let allowed = null, deadline = 0;
     const others = r => { const m = { ...r.match }; delete m.sessionState; return this.matches({ match: m }, base); };   // 只看和"历史 / 状态"无关的那些字段
     for (const r of snap.rules.constraint) {
       if (!r.enabled || !others(r)) continue;
-      if (!h && (r.match.sessionState || []).some(hist)) { d.needHistory = true; continue; }   // 等读完历史再评估这条
+      if (!h && (r.match.sessionState || []).some(x => hist(x, r))) { d.needHistory = true; continue; }   // 等读完历史再评估这条
       if (!this.matches(r, base)) continue;
       d.matchedRuleIds.push(r.id); d.constraintRuleIds.push(r.id);
       const ids = r.action.providerIds, start = windowStart(r.match.timeWindows?.[0], now);
       allowed = allowed ? allowed.filter(p => ids.includes(p)) : [...ids];
-      if (r.switch.graceSeconds > 0 && start !== null) deadline = deadline ? Math.min(deadline, start + r.switch.graceSeconds * 1000) : start + r.switch.graceSeconds * 1000;
+      if (r.switch.forceAfterSeconds > 0 && start !== null) deadline = deadline ? Math.min(deadline, start + r.switch.forceAfterSeconds * 1000) : start + r.switch.forceAfterSeconds * 1000;
     }
     d.allowedProviders = allowed; d.deadline = deadline;
 
     // ---- intent：取最高优先级的那条有效意图。"和约束配套的"规则（带宽限 / whenUnavailable）排在最前面，优先级也必须最高 ----
-    const rules = snap.rules.intent, linked = r => r.switch.graceSeconds > 0 || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）
+    const rules = snap.rules.intent, linked = r => r.switch.forceAfterSeconds > 0 || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）
     const back = !!binding?.want && binding.want === ctx.requested;   // 这个会话现在是兜底模型在答（限额 / 故障），而客户端要的正是规则想回去的那个模型：到了安全点让出意图、回到请求的模型
     const solve = (skipLinked, from = 0) => {
       for (let i = from; i < rules.length; i++) {
         const r = rules[i];
         if (!r.enabled || (skipLinked && linked(r)) || skip(r.id)) continue;
         if (ctx.count && !linked(r) && r.action.type === 'preferModel') continue;   // count_tokens 只跟随已有的绑定和强制模型，不替会话发起"尽量切"（夜间硬规则、强制照常）
-        if (!h && (r.match.sessionState || []).some(hist)) { d.needHistory = true; continue; }   // 等读完历史再评估这条
+        if (!h && (r.match.sessionState || []).some(x => hist(x, r))) { d.needHistory = true; continue; }   // 等读完历史再评估这条
         if (!this.matches(r, base)) continue;
         const a = r.action;
         if (a.type === 'preferModel') return { ruleId: r.id, model: canon(a.model), rule: r };
@@ -416,14 +448,15 @@ export class ModelRouter {
     for (let i = 0; i < rules.length && !it; i++) {
       const r = rules[i];
       if (!linked(r) || !r.enabled || !others(r) || skip(r.id)) continue;
-      if (!h && (r.match.sessionState || []).some(hist)) { d.needHistory = true; continue; }
+      if (!h && (r.match.sessionState || []).some(x => hist(x, r))) { d.needHistory = true; continue; }
       if (!this.matches(r, base)) continue;
       const model = canon(r.action.model);
       if (r.action.whenUnavailable && reg.providersOf(day.model).some(p => !allowed || allowed.includes(p))) { it = { ...day, kept: r.id }; break; }   // 名单里就有能发原意图那个模型的 provider：不用换模型
       // 宽限：会话在窗口开始前就被 2xx 确认过绑在一个不在名单里的 provider 上 → 到截止为止接着用它完成当前这一轮，但每个请求都再看一眼是不是安全点
       const dayBinding = bindingOf(day.model), g = allowed && dayBinding && !allowed.includes(dayBinding.providerId) ? dayBinding : null;
-      const start = windowStart(r.match.timeWindows?.[0], now), until = start === null ? 0 : start + r.switch.graceSeconds * 1000;
-      if (g && r.switch.graceSeconds > 0 && now < until && g.trusted && g.since > 0 && g.since < start) {
+      // 截止到了、或者这个会话本来就没有宽限（新会话；绑定不是在窗口开始前确认的）→ 不再等：按这条规则改发，工具循环中也不等（forcedByDeadline）
+      const pol = evaluateSwitchPolicy(r, { now, hasBinding: !!g, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: r.match.timeWindows?.[0] }), until = pol.deadline, start = until > 0 ? until - r.switch.forceAfterSeconds * 1000 : 0;
+      if (g && until > 0 && now < until && g.trusted && g.since > 0 && g.since < start) {
         if (!h) d.needHistory = true;
         if (!h || !h.safe) { it = { ...day, ruleId: day.ruleId, pendingRule: r, deadline: until }; d.grace = { model: g.model, provider: g.providerId, until, ruleId: r.id }; break; }
       }
@@ -439,6 +472,11 @@ export class ModelRouter {
       d.night = force ? 2 : day.ruleId === 'weekday-peak' || bindingOf(ctx.requested)?.by === 'weekday-peak' ? 3 : 1;
       d.recordRequested = force ? force.model : ctx.requested;
       d.reason = force ? '夜间规则，强制暂不生效' : d.night === 3 ? '夜间规则，时段分流暂不生效' : '夜间规则';
+      if (it.rule.switch.mode === 'force') {              // 意图来自 force 规则、而且已经不在宽限里：工具循环中也不等（handle 发送前的 crossCheck 带 forced）。switchPolicy 给入口 / 准入 / telemetry 共用
+        const pol = evaluateSwitchPolicy(it.rule, { now, hasBinding: !!bindingOf(day.model), active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: it.rule.match.timeWindows?.[0] });
+        d.forcedByDeadline = true; d.switchPolicy = { ruleId: it.rule.id, priority: it.rule.priority, idleMinutes: pol.idleMinutes, deadline: pol.deadline, forcedByDeadline: true };
+        if (h && !h.safe) d.reason = '夜间规则，强制切换';
+      }
     } else if (d.restore) d.reason = '夜间结束，恢复原来的模型';
     else if (it.ruleId === 'weekday-peak' && !force && bindingOf(ctx.requested)?.by !== 'weekday-peak') d.reason = '时段分流';
     d.fromModel = d.nightApplied ? day.model : d.currentModel;   // 这段历史是哪个模型生成的（夜间改发时比较的是"原本的意图模型"）
@@ -460,13 +498,20 @@ export class ModelRouter {
       for (const m of ms.map(canon)) {
         if (m === d.intentModel || d.orderedModels.includes(m)) continue;
         if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
-        d.orderedModels.push(m); d.fallbacks.push({ model: m, ruleId: r.id, kinds: r.id === 'peak-glm-exhausted' ? ['exhausted'] : ['any'] });
+        d.orderedModels.push(m); d.fallbacks.push({ model: m, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
         d.matchedRuleIds.push(r.id);
       }
     }
     return d;
   }
   matches(rule, ctx) {
+    // idle / idle-safe：空闲够不够按这条规则自己的 switch.idleMinutes 算（同一个会话对不同规则可以有不一样的空闲门槛），所以不预先放在 ctx.states 里
+    const st = ctx.states;
+    if ((rule.match.sessionState || []).some(s => s === 'idle' || s === 'idle-safe')) {
+      const p = evaluateSwitchPolicy(rule, { now: ctx.now, hasBinding: !!ctx.binding, active: ctx.active ?? 0, lastCompleted: ctx.lastCompleted || 0 });
+      st.delete('idle'); st.delete('idle-safe');
+      if (p.idleMs !== null && p.idleMs >= p.idleMinutes * MIN) { st.add('idle'); if (ctx.binding) st.add('idle-safe'); }
+    }
     for (const [k, v] of Object.entries(rule.match)) if (!MATCHERS[k](v, ctx)) return false;
     return true;
   }

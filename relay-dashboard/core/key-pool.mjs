@@ -110,7 +110,8 @@ export class KeyPool {
     this.KEYS.forEach((k, i) => { if (this.usable(i, model, now)) out.push(i); });
     return out;
   }
-  // 全池都有"仍然有效的额度耗尽证据"（每把 key 对这个模型都报过额度错误）——只用来决定时段分流的 GLM 要不要先回 Flash
+  // 全池都有"仍然有效的额度耗尽证据"（每把 key 对这个模型都报过额度错误）：兜底规则的 match.failureKinds: ['exhausted'] 用它判断激活条件。
+  // （2026-12-17b 起不再用来决定"时段分流的 GLM 要不要先回 Flash"：那份特例 peak-glm-exhausted 已停用，GLM 额度耗尽走普通的兜底链）
   modelExhausted(model, now = this.now()) {
     return this.KEYS.length > 0 && this.KEYS.every((_, i) => { const q = this.quota.get(i); return !!q && q.until > now && (q.all || q.model === model); });
   }

@@ -164,6 +164,26 @@
 //     model_capabilities、session_max / session_ttl_minutes、max_request_bytes / max_buffered_bytes / max_queued / queue_timeout_ms / upload_idle_timeout_ms、
 //     retry_budget_ms / max_attempts / retry_jitter。
 // =====================================================================================================================
+// 2026-12-17b（收口计划 docs/2026-12-17-relay-core-routing-release-plan.md）：在 17a 的结构上只收路由合同，八个模块不变。
+//   和 17a 那一段说法不一样的地方以这里为准（13 的"强制 vs 分流"先后、14 的"截止后的行为"）：
+//   · 规则优先级：夜间 1000 > 高峰分流 900 > 手动指定 800 > 已有绑定 700 > 原始模型 0（17a 是手动 900 > 绑定 800 > 高峰 700）。
+//     高峰规则的条件成立时（新会话，或既有 Flash 会话空闲满 idleMinutes 而且到了安全点）排在手动指定前面；其余时候手动指定照常。
+//   · 规则的 switch 统一成 { mode, idleMinutes, forceAfterSeconds }（core/model-router.mjs 的 evaluateSwitchPolicy）：
+//       idleMinutes       已有绑定的会话要空闲满多久才主动迁（从最后一次请求结束算起，不在途才算；新会话不等）。旧的 claude_session_idle_minutes 就是 weekday-peak 的这一项
+//       forceAfterSeconds 强制截止，从时间窗这一轮的开始算（不随请求 / 会话重置）；只能写在带时间窗、mode = force 的规则上。
+//                         旧的 night_switch_grace_seconds / switch.graceSeconds 就是夜间规则的这一项
+//     夜间的两条规则用同一个截止（routing_rules 里改哪一条都行；两条写得不一样 = 配置冲突，拒绝保存）。以后加"什么时段、哪些会话、等多久再强制"的规则只改配置。
+//   · 夜间：宽限期内优先在安全点切换；截止后即使还在工具循环里也强制改发（forcedByDeadline：发送前的 crossCheck 只越过"等安全点 / 没验证过"两道门槛，
+//     上下文 / 输出上限 / 视觉 / 工具 / thinking 这些硬校验照旧，过不了回明确的 400，不删改历史）。截止落在排队 / 退避 / 换 key 中间的请求：拿到发送机会时
+//     复核准入不通过 → 用当前时刻把意图重算一次（每个请求最多一次），改发夜间 provider；重算不了回标准夜间 503。已经在输出的 SSE 不打断、不重放。
+//   · 高峰分流（工作日 09:00–12:00、14:00–18:00）：新的 DeepSeek Flash 会话直接 GLM-5.4；既有会话空闲满 10 分钟并且到了安全点才迁（在途的、工具循环没结束的
+//     保持原模型，没有强制截止）；迁过去以后高峰结束也不切回。GLM 额度耗尽走普通的兜底链（fallbacks 里 glm-5.4 的那一项，如 → kimi-k3）；
+//     17a 的 peak-glm-exhausted（退回 Flash）停用。
+//   · fallbacks 可以双向写（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）：每一项是有序、有限的直接候选，不顺着链往下拼，一次请求里每个模型最多走一遍（不会 A → B → A）。
+//   · 403 并发限流：本地退避还没等完时，如果后面还有能用的候选（兜底规则给的别的模型、同模型的别的 provider），再等就要吃掉给下一层留的预算
+//     （至少 1 次尝试 + 10 秒）→ 不等了，直接换下一层；退避序列等完也一样。没有下一层照旧等完整个序列再回 429。并发限流不记熔断、不算额度耗尽。
+//   · 兜底那一层过不了激活条件 / 跨模型硬校验时整层跳过，不再被当成"回探"打一遍（17a 的漏洞）。
+// =====================================================================================================================
 import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -180,7 +200,7 @@ import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-17a';
+const BUILD = '2026-12-17b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -274,7 +294,6 @@ let GEN = 0;
 // 原始配置（已套上命令行覆盖）→ 不可变的一份快照。启动、热加载、设置页保存三处都走这里；任何一项不合法都抛错，调用方保留旧的
 function compile(c, reg = registryFor(c)) {
   const n = validateConfig(c);
-  const idleMinutes = n.claude_session_idle_minutes;
   const fb = Object.create(null);
   for (const [k, v] of Object.entries(n.fallbacks)) fb[canon(k)] = v;
   // 有效兜底链（2026-12-16f，"强制模型"用）：配置里给这个模型写了链的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分
@@ -285,12 +304,20 @@ function compile(c, reg = registryFor(c)) {
   const nightWindow = legacyWindow(n.night_opencode_from, n.night_opencode_to);
   const nightProviders = n.night_providers.filter(p => reg.hasProvider(p));   // 没有叫这些名字的 provider 时夜间规则不生效
   const nightModel = canon(n.night_model || reg.providers.get(nightProviders[0])?.spec?.models?.[0] || FLASH);
-  const rules = compileRules(builtinRules(n, { nightWindow, nightProviders, nightModel }), n.routing_rules, reg);   // 旧字段只在这里编译一次；routing_rules 按 id 归并覆盖
+  // 夜间的强制截止只有一个值：routing_rules 里显式写了 night-limit / night-switch 的 switch.forceAfterSeconds（旧写法 graceSeconds）就以它为准、两条夜间规则都用它；
+  // 两条都写了而且不一样 = 配置冲突，整份拒绝；都没写 = 旧的 night_switch_grace_seconds
+  const nightForce = id => { const o = (Array.isArray(n.routing_rules) ? n.routing_rules : []).find(r => r && isObj(r) && r.id === id); if (!o || !isObj(o.switch)) return undefined; return o.switch.forceAfterSeconds !== undefined ? o.switch.forceAfterSeconds : o.switch.graceSeconds; };
+  const forceLimit = nightForce('night-limit'), forceSwitch = nightForce('night-switch');
+  if (forceLimit !== undefined && forceSwitch !== undefined && forceLimit !== forceSwitch) throw Error('routing_rules：night-limit 和 night-switch 的 switch.forceAfterSeconds 写得不一样（' + forceLimit + ' 和 ' + forceSwitch + '）。夜间的强制截止只能有一个值：两条写成一样，或者只改其中一条');
+  const grace = forceSwitch !== undefined ? forceSwitch : forceLimit !== undefined ? forceLimit : n.night_switch_grace_seconds;
+  const rules = compileRules(builtinRules(n, { nightWindow, nightProviders, nightModel, grace }), n.routing_rules, reg);
+  if (!Number.isInteger(grace) || grace < 0 || grace > 600) throw Error('routing_rules：夜间规则的 switch.forceAfterSeconds 要是 0 ~ 600 之间的整数（夜间必须有一个硬截止，不接受 null）');
+  const peakRule = rules.intent.find(r => r.id === 'weekday-peak');   // 高峰分流的空闲门槛以规则里的为准：routing_rules 里显式写了 weekday-peak 的 switch.idleMinutes 就盖过旧的 claude_session_idle_minutes   // 旧字段只在这里编译一次；routing_rules 按 id 归并覆盖
   return {
     generation: ++GEN, raw: n, warnings: n.warnings,
-    routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes, policy: n.model_switch_policy,
+    routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes: peakRule ? peakRule.switch.idleMinutes ?? 0 : n.claude_session_idle_minutes, policy: n.model_switch_policy,
     fallbacks: fb, chains, rules,
-    night: { on: n.night_opencode_enabled && nightProviders.length > 0, window: nightWindow, providers: nightProviders, model: nightModel, graceMs: n.night_switch_grace_seconds * 1000, hm: [n.night_opencode_from, n.night_opencode_to] },
+    night: { on: n.night_opencode_enabled && nightProviders.length > 0, window: nightWindow, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] },
     REFRESH_S: n.recent_refresh_s, RECENT_MAX: n.recent_page_count, RECENT_USER: n.recent_page_user, RECENT_HASH: n.recent_page_pass_sha256,
     SESSION_MAX: n.session_max, SESSION_TTL_MS: n.session_ttl_minutes * 60000,
     FB_PATTERN: n.FB_PATTERN, KEY_PATTERN: n.KEY_PATTERN, FB_COOLDOWN_MS: n.fallback_cooldown_ms, WAITS: n.retry_waits_ms,
@@ -475,7 +502,7 @@ function adminAllowed(req) {
 const kbOf = n => (n >= 102400 ? Math.round(n / 1024) : Math.round(n / 102.4) / 10);   // 字节数 → KB：大了取整，小的留一位小数（不然几百字节会显示成 0）
 const mins = ms => `${Math.round(ms / 60e3)} 分钟`;
 const perfTag = tr => (tr && tr.model ? ` body=${Math.round((tr.bytes || 0) / 1024)}KB${tr.gzBytes ? `(gz ${kbOf(tr.gzBytes)}KB)` : ''}${tr.stream ? ' 边收边发' : ''} read=${tr.readMs || 0}ms ttfb=${tr.headAt ? tr.headAt - tr.t0 : 0}ms` : '');
-const GLM_BACK = 'GLM 全池限额，回到 Flash';              // 绑在 GLM 上的会话、GLM 全池限额时这一条回到 Flash 的原因（最近记录的"说明"里；从旧版本的页面 JSON 转过来时靠它认出这个会话还绑在 GLM 上）
+const GLM_BACK = 'GLM 全池限额，回到 Flash';              // 16h ～ 17a 的说明文字：绑在 GLM 上的会话、GLM 全池限额时那一条回到 Flash 的记录（2026-12-17b 起不再产生；只留着认旧版本的页面 JSON / 状态文件 —— 靠它认出这个会话还绑在 GLM 上）
 
 
 // ---- 实时并发（页面图例里那一栏）：按实际发送的尝试计数。只在查询时聚合，重试退避、排队和后台探测不占用计数 ----
@@ -528,6 +555,7 @@ const isCountTokens = req => req.method === 'POST' && /^\/v1\/messages\/count_to
 // 要 gzip 的大请求：不等收完就开始往上游发。只处理"本来就要 gzip 的那种请求"：客户端声明了长度、JSON、自己没压缩过
 const streamable = req => SNAP.STREAM && SNAP.GZIP_LEVEL && (registry.byModel.size || transport.canStream(primary)) && isMessages(req)
   && Number(req.headers['content-length']) >= Math.max(1, SNAP.GZIP_MIN) && /json/i.test(String(req.headers['content-type'] || '')) && !req.headers['content-encoding'] && !req.headers.expect;
+const NEXT_RESERVE_MS = 10000;                           // 并发限流的本地退避要给下一层候选留的时间（至少 1 次尝试 + 这么多毫秒，见 handle 的 concurrent 分支）
 const errorBody = (type, message) => ({ type: 'error', error: { type, message } });
 function replyJson(clientRes, status, body, headers = {}) {   // 代理自己生成的应答（结构化错误 / 过载）
   if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
@@ -659,7 +687,7 @@ async function handle(clientReq, clientRes, rawBody) {
   let [src, requestedRaw] = anthropic ? bodyModel(live ? await live.head() : rawBody, canon) : ['', ''];   // src = 请求的模型（归一）；requestedRaw = 上游那边的写法
   if (live && isMsg && !src) { rawBody = await live.full(); live = null; [src, requestedRaw] = bodyModel(rawBody, canon); }   // model 不在开头：等整份请求体再找，按老路发
   const requested = src, allowed = anthropic && clientKeyAllowed(clientReq), dedicated = anthropic && registry.dedicated(requested);
-  const nightNow = nightActive(t0);
+  let nightNow = nightActive(t0);
   if (nightNow && !dedicated && !allowed) {               // 夜间规则生效、本来要发主站的请求：改发夜间 provider 的前提是客户端凭证在许可名单里；不在名单里的、和不是 Anthropic 格式的，时段内一律不转发
     log(`夜间规则：不转发 ${clientReq.method} ${clientReq.url}（${anthropic ? '凭证不在许可名单里' : '不是 Anthropic 格式的请求'}）`);
     return replyJson(clientRes, 503, errorBody('api_error', `夜间规则生效中（${nightLabel()}）：这段时间不调用 New API，这个请求没能转发`));
@@ -681,9 +709,10 @@ async function handle(clientReq, clientRes, rawBody) {
   const tracked = !!(isMsg && sKey && isCli);              // 带合法会话 ID 的 Claude Code 请求才建会话状态（count_tokens 只读已有的，不新建、不刷新活跃时间）
   if (sKey && isCli) store.adopt(sKey);                   // 这个会话是旧版本的页面 JSON 转来的（只有 12 位的键）：下一条请求到了就换成完整的键，路由先按它已有的绑定判
   const hasSession = tracked || !!(sKey && isCli && store.peek(sKey));
-  const force = snap.forceOn && allowed && sKey ? store.forceOf(sKey) : null;   // 这个会话的强制记录。强制优先于时段分流
+  const force = snap.forceOn && allowed && sKey ? store.forceOf(sKey) : null;   // 这个会话的强制记录（优先级 800：高峰分流 900 的条件成立时排在它前面，夜间 1000 更高；其余时候强制优先于已有绑定）
   const loadHistory = async () => { if (!parsed) parsed = parseRequest(await whole()); return parsed; };   // 只在要跨模型 / 判断安全点 / 是不是新会话时才解析请求体
-  const decision = await modelRouter.resolveIntent({ now: t0, requested, requestedRaw, hasSession, session: hasSession ? store.peek(sKey) : null, force, count, modelExhausted, loadHistory });
+  const decide = now => modelRouter.resolveIntent({ now, requested, requestedRaw, hasSession, session: hasSession ? store.peek(sKey) : null, force, count, modelExhausted, loadHistory });
+  let decision = await decide(t0);
   if (tracked) {                                          // 这一次请求在途：会话 + 逻辑模型各记各的，结束的时候 store.end
     store.begin(sKey, t0);
     clientRes.once('close', () => store.end(sKey, Date.now()));
@@ -691,21 +720,24 @@ async function handle(clientReq, clientRes, rawBody) {
   if (decision.restore) store.restoreNight(sKey, Date.now());   // 夜间迁移过的会话、窗口结束后的第一个安全点：换回迁移前的绑定
   const entryNow = tracked || hasSession ? store.peek(sKey) : null;
   const binding = entryNow?.bindings.get(requested) || null;
-  if (entryNow && isMsg) { if (decision.pendingSwitch) entryNow.pendingSwitch = { ...decision.pendingSwitch }; else delete entryNow.pendingSwitch; }
-  if (entryNow && isMsg && tracked) { if (decision.deferred) entryNow.deferred = { rule: decision.deferred.ruleId, reason: decision.deferred.reason, at: t0 }; else delete entryNow.deferred; }   // 跨模型的意图这次让步了（工具循环中没验证过…）：会话列表里看得到"在等安全点"，到安全点自动切
-  if (decision.deferred) tr.reason = (({ 'manual-force': '强制', 'weekday-peak': '分流' }[decision.deferred.ruleId] || '切回') + '等安全点：' + decision.deferred.reason).slice(0, 60);
-  tr.requested = decision.recordRequested;                // 夜间规则改发、会话又强制了别的模型时，记录里"要的是哪个"写强制的那个
-  tr.night = decision.night;                              // 1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM（页面"调用"tab 的说明里写）
-  tr.forced = decision.night || decision.intentRuleId === 'manual-force' ? decision.forced : '';
-  tr.model = isMsg ? decision.intentModel : ''; tr.cross = decision.crossModel;
-  const hist = decision.history;                           // inspectHistory 的结果（需要看历史时才有）
-  if (decision.reason && decision.reason !== '时段分流') tr.reason = decision.reason.slice(0, 60);
-  if (decision.intentRuleId === 'weekday-peak' && decision.intentModel !== requested && binding?.by !== 'weekday-peak') tr.reason = '时段分流';
+  const noteDecision = () => {                            // 把这次的决定记到会话和这条记录上（第一次、夜间截止后的重算各调用一次）
+    const d = decision;
+    if (entryNow && isMsg) { if (d.pendingSwitch) entryNow.pendingSwitch = { ...d.pendingSwitch }; else delete entryNow.pendingSwitch; }
+    if (entryNow && isMsg && tracked) { if (d.deferred) entryNow.deferred = { rule: d.deferred.ruleId, reason: d.deferred.reason, at: t0 }; else delete entryNow.deferred; }   // 跨模型的意图这次让步了（工具循环中没验证过…）：会话列表里看得到"在等安全点"，到安全点自动切
+    if (d.deferred) tr.reason = (({ 'manual-force': '强制', 'weekday-peak': '分流' }[d.deferred.ruleId] || '切回') + '等安全点：' + d.deferred.reason).slice(0, 60);
+    tr.requested = d.recordRequested;                     // 夜间规则改发、会话又强制了别的模型时，记录里"要的是哪个"写强制的那个
+    tr.night = d.night;                                   // 1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM（页面"调用"tab 的说明里写）
+    tr.forced = d.night || d.intentRuleId === 'manual-force' ? d.forced : '';
+    tr.model = isMsg ? d.intentModel : ''; tr.cross = d.crossModel;
+    if (d.reason && d.reason !== '时段分流') tr.reason = d.reason.slice(0, 60);
+    if (d.intentRuleId === 'weekday-peak' && d.intentModel !== requested && binding?.by !== 'weekday-peak') tr.reason = '时段分流';
+  };
+  noteDecision();
   let lastCheck = '';                                     // 最近一次跨模型校验没通过的原因（页面"说明"和日志用）
-  const crossCheck = (to, h = hist) => {                    // 跨模型：目标的能力、上下文 / 输出上限、历史里的视觉 / 工具 / 推理块、工具循环 —— 硬校验，过不了就不发
+  const crossCheck = (to, h = decision.history) => {                    // 跨模型：目标的能力、上下文 / 输出上限、历史里的视觉 / 工具 / 推理块、工具循环 —— 硬校验，过不了就不发
     const fm = decision.fromModel, st = entryNow?.stats;
     const fromProv = binding?.model === fm ? binding.providerId : registry.providersOf(fm)[0];
-    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: registry.caps(fm, fromProv) }, policy: snap.policy,
+    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: registry.caps(fm, fromProv) }, policy: snap.policy, forced: decision.forcedByDeadline,
       midLoop: isMsg && !!h && !h.safe, estimate: h ? estimateContext(h, st) || 0 : 0, maxTokens: count ? 0 : (h?.maxTokens || 0), needs: count ? {} : (h ? historyNeeds(h) : {}) });
     if (!v.ok) { lastCheck = (v.code + '：' + v.reason).slice(0, 160); log(`跨模型校验没有通过：${fm} → ${to.logicalModel}@${to.providerId}（${v.code}）${v.reason} ${clientReq.url}`); }
     return v;
@@ -722,50 +754,103 @@ async function handle(clientReq, clientRes, rawBody) {
   // ---- 候选：每个逻辑模型一层，层内按 provider 顺序（会话绑定的 provider 排最前；新会话 / 安全点回到配置里的首选顺序） ----
   const wireHints = {};
   if (force) wireHints[force.model] = force.as;
-  for (const raw of [...(snap.fallbacks[decision.intentModel] || []), ...(snap.chains[decision.intentModel] || [])]) wireHints[canon(raw)] ??= raw;
-  const levels = providerRouter.levels(decision, { binding, preferRegistry: !binding || hist?.safe === true, wireHints });
-  if (!levels.length) return deny({ code: 'unknown', reason: `没有能发 ${decision.intentModel} 的 provider（${decision.allowedProviders ? '夜间只允许 ' + decision.allowedProviders.join('、') : '没有配置'}）` });
-  if (levels.length > 1 && snap.fallbackForce.has(decision.intentModel)) { levels.shift(); log(`联调（fallback_force）：${decision.intentModel} 的请求直接从兜底模型 ${levels[0].model} 开始发 ${clientReq.url}`); }   // 仅供联调：强制从第 1 级兜底模型开始（同 16h 的 --fallback-force），跨模型的硬校验照做
-  if (decision.crossModel || levels[0].targets[0].logicalModel !== decision.fromModel) {
-    if (count && levels[0].targets[0].caps?.count_tokens === false) return replyJson(clientRes, 501, errorBody('not_found_error', `${levels[0].targets[0].providerId} 没有 count_tokens 接口`), { 'x-relay-proxy-reject': 'count-tokens' });
-    const v = crossCheck(levels[0].targets[0]);
-    if (!v.ok) return deny(v);
-    decision.crossModel = true;
-  }
-  levels[0].checked = true;
-  if (isMsg && live && levels[0].targets[0].wireModel !== requestedRaw) {   // 要改 model 而请求体还在收：只换第一块，后面的上传照旧边收边发
-    const first = live.cs[0];
-    if (first && MODEL_HEAD.test(first.subarray(0, 256).toString('utf8'))) {
-      swappedFirst = swapModel(first, levels[0].targets[0].wireModel); origFirst = first;
-      live.cs[0] = swappedFirst; live.len += swappedFirst.length - first.length;
-    }
-  }
+  let levels = [], units = [], fbOn = false, rerouted = false;
+  const quotaGaveUp = new Set();                          // 这个请求因为额度错误放弃了的模型（放弃之后才轮到"只在这种情况下才用"的兜底，见规则的 match.failureKinds）
+  const yielded = new Set();                              // 意图那一层在这个请求里因为别的失败放弃过（现在只有"并发限流退避耗尽"）：只在这种失败之后才用的兜底这时才算数
+  const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
+  let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
+  let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '';   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403（它不能原样交回客户端）
+  const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
   const crossCheckNow = async to => { const o = parseRequest(await whole()); return crossCheck(to, o ? inspectHistory(o) : inspectHistory(null)); };
   const graceBinding = () => { const g = decision.grace, b = g && store.peek(sKey)?.bindings.get(requested); return b && b.providerId === g.provider ? { provider: b.providerId, model: b.model, since: b.since, trusted: b.trusted } : null; };   // 夜间宽限：会话在窗口开始前确认过的那个不在名单里的绑定
   // 由池子出 key 的请求：/v1/messages 一律是；count_tokens 只在"这个请求被规则改了道"的时候是（改发专用上游、夜间改发、会话分流 / 强制改到别的模型），
   // 客户端直接要主站模型的 count_tokens 照旧用它自己的凭证（同 16h：pooled = … && (isMsg || target || night)）
   const pooledFor = u => allowed && poolOf(u.t.providerId).KEYS.length > 0 && (isMsg || (count && (u.t.providerId !== PRIMARY || nightNow || decision.intentModel !== requested)));
-  const units = [];
-  for (const lv of levels) for (const t of lv.targets) units.push({ lv, t, fails: 0, failMs: 0, done: false });
-  const lv = model => decision.intentModel + '|' + model;   // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
-  const fbOn = isMsg && (levels.length > 1 || units.some(pooledFor));   // 能换 key / 能兜底的请求才接管 429 / 503（和 16h 的 fbOn 同义）
-  const quotaGaveUp = new Set();                          // 这个请求因为额度错误放弃了的模型（放弃之后才轮到"只在这种情况下才用"的兜底，如时段分流的 GLM 全池限额 → Flash）
-  const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
-  let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
+  // 决策 → 候选（意图那一层 + 兜底各层，层内按 provider 顺序；会话绑定的 provider 排最前，新会话 / 安全点回到配置里的首选顺序）。
+  // 第一次在请求进来时算；夜间截止跨在排队 / 退避 / 换 key 的中间时带着新的时刻再算一次（reroute）。
+  // 返回 false = 已经给客户端回了（没有能发的候选、第一层过不了硬校验），调用方直接结束
+  const plan = async (now, ready = null) => {             // ready = 已经算好的决定（第一次用请求进来时那一份，不重复算）
+    decision = ready || await decide(now);
+    noteDecision();
+    nightNow = nightActive(now);
+    for (const raw of [...(snap.fallbacks[decision.intentModel] || []), ...(snap.chains[decision.intentModel] || [])]) wireHints[canon(raw)] ??= raw;
+    levels = providerRouter.levels(decision, { binding, preferRegistry: !binding || decision.history?.safe === true, wireHints });
+    if (!levels.length) { deny({ code: 'unknown', reason: `没有能发 ${decision.intentModel} 的 provider（${decision.allowedProviders ? '夜间只允许 ' + decision.allowedProviders.join('、') : '没有配置'}）` }); return false; }
+    if (levels.length > 1 && snap.fallbackForce.has(decision.intentModel)) { levels.shift(); log(`联调（fallback_force）：${decision.intentModel} 的请求直接从兜底模型 ${levels[0].model} 开始发 ${clientReq.url}`); }   // 仅供联调：强制从第 1 级兜底模型开始发（同 16h 的 --fallback-force），跨模型的硬校验照做
+    if (decision.crossModel || levels[0].targets[0].logicalModel !== decision.fromModel) {
+      if (count && levels[0].targets[0].caps?.count_tokens === false) { replyJson(clientRes, 501, errorBody('not_found_error', `${levels[0].targets[0].providerId} 没有 count_tokens 接口`), { 'x-relay-proxy-reject': 'count-tokens' }); return false; }
+      const v = crossCheck(levels[0].targets[0]);       // 第一层要跨模型：硬校验过不了就不发（夜间强制截止的例外由 crossCheck 自己带进去）
+      if (!v.ok) { deny(v); return false; }
+      decision.crossModel = true;
+    }
+    levels[0].checked = true;
+    if (isMsg && live && !sentOnce && levels[0].targets[0].wireModel !== requestedRaw) {   // 要改 model 而请求体还在收：只换第一块，后面的上传照旧边收边发
+      const first = live.cs[0];
+      if (first && MODEL_HEAD.test(first.subarray(0, 256).toString('utf8'))) {
+        swappedFirst = swapModel(first, levels[0].targets[0].wireModel); origFirst = first;
+        live.cs[0] = swappedFirst; live.len += swappedFirst.length - first.length;
+      }
+    }
+    units = [];
+    for (const l of levels) for (const t of l.targets) units.push({ lv: l, t, fails: 0, failMs: 0, done: false });
+    fbOn = isMsg && (levels.length > 1 || units.some(pooledFor));   // 能换 key / 能兜底的请求才接管 429 / 503（和 16h 的 fbOn 同义）
+    quotaGaveUp.clear();
+    return true;
+  };
+  // 夜间截止跨在了排队 / 退避 / 换 key 的中间：这个请求手里还是截止前的决定（宽限里"继续用原绑定"），而原上游现在一个请求都不许发了。
+  // 客户端还没收到任何内容 → 用最新的时刻重算一次意图（现在按夜间规则改发，工具循环中也强制），候选从头再走。
+  // 每个请求最多一次、不递归；重算后没有能发的候选 / 第一层过不了硬校验 → 明确的错误，绝不退回原候选
+  const reroute = async () => {                            // → 'again'（候选重算好了，从头再走）| 'replied'（重算后没有能发的 / 过不了硬校验，已经回了明确错误）| 'no'（不满足重算的条件）
+    if (rerouted || clientRes.headersSent || clientRes.destroyed || clientReq.uploadFailed) return 'no';
+    rerouted = true;
+    log(`夜间截止落在这个请求中间：按当前时刻重算意图，改发夜间规则允许的候选 ${clientReq.method} ${clientReq.url}`);
+    if (!(await plan(Date.now()))) return 'replied';
+    ui = 0; haveKey = false; key = null; probing = false; probeChain = false; waits = 0; body = null; bodyFor = null;
+    return 'again';
+  };
+  // 第一次走到某一层（兜底模型）：这一层的激活条件（规则的 match.failureKinds：只在上一层因为某种失败放弃之后才用）+ 跨模型的硬校验。
+  // checked = 这一层判过了；返回这一层还能不能用。普通请求到这一步才读请求体（平时不解析）：按真实历史校验，读不出来按不安全处理。过不了的整层跳过，也不回探
+  const activate = async l => {
+    if (l.checked) return units.some(x => x.lv === l && !x.done);
+    l.checked = true;
+    const model = l.model, fb = decision.fallbacks.find(f => f.model === model);
+    const on = !fb || fb.kinds.includes('any') || fb.kinds.some(k => k === 'exhausted' ? quotaGaveUp.has(decision.intentModel) || modelExhausted(decision.intentModel, Date.now()) : yielded.has(k));
+    if (on && (model === decision.fromModel || (decision.history ? crossCheck(l.targets[0]) : await crossCheckNow(l.targets[0])).ok)) return true;
+    for (const x of units) if (x.lv === l) x.done = true;
+    log(`${model} 这次不用作兜底（${on ? '跨模型校验没有通过：' + lastCheck : '激活条件不成立'}） ${clientReq.url}`);
+    return false;
+  };
+  // 当前这一层之后还有没有能用的候选：同一层的别的 provider，或者后面某一层（没放弃过、激活条件和硬校验都过）。本地判断，不发任何请求
+  const nextCandidate = async () => {
+    if (units.slice(ui + 1).some(x => x.lv === units[ui].lv && !x.done)) return true;
+    yielded.add('concurrent');                            // 这一层是因为并发限流放弃的：只在这种失败之后才用的兜底（failureKinds）现在才算数
+    for (const l of levels.slice(levels.indexOf(units[ui].lv) + 1)) if (await activate(l)) return true;
+    return false;
+  };
+  // 并发限流退避耗尽、下一层又没能应答时交还客户端的 429（同 16h：Claude Code 拿到 429 会按 Retry-After 自己重试，回合不会被 403 杀死）
+  const concurrent429 = () => { tr.errMsg = quotaMsg(concurrentMsg || 'Upstream concurrent limit', redact); return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' }); };
+
   const kLabel = () => (key ? ` [key ${key.label}]` : '');
   const tag = () => ` [${ui < units.length ? units[ui].t.providerId : PRIMARY}]${via ? ` [模型 ${decision.intentModel}→${via}]` : ` [模型 ${decision.intentModel}]`}${tr.forced ? ' [会话强制]' : ''}${tr.night ? ' [夜间规则]' : ''}${kLabel()}`;
-  const giveUp = why => {                                 // 链走完 / 预算用完 / 一个能发的都没有
-    // 夜间硬规则：整条链上此刻没有任何一个 provider 允许发 → 标准夜间错误（Retry-After = 距离窗口结束），不能把截止前那次上游错误原样带回（403 会被 Claude Code 当成鉴权失败）
+  const giveUp = async (why, noReroute = false) => {       // 链走完 / 预算用完 / 一个能发的都没有。返回 true = 已经给客户端回了（调用方直接结束）；false = 没回 —— 候选按当前时刻重算过了，调用方从头再走
+    // 夜间硬规则：整条链上此刻没有任何一个 provider 允许发 → 标准夜间错误（Retry-After = 距离窗口结束），不能把截止前那次上游错误原样带回（403 会被 Claude Code 当成鉴权失败）。
+    // 截止落在这个请求中间（排队 / 退避 / 换 key）的先按当前时刻重算一次意图（reroute），重算不了 / 已经重算过才回错误
     if (nightActive() && units.length && units.every(x => !providerRouter.checkAdmission({ providerId: x.t.providerId, logicalModel: x.t.logicalModel }, graceBinding(), Date.now()).ok)) {
+      const r = noReroute ? 'no' : await reroute();
+      if (r === 'again') return false;
+      if (r === 'replied') return true;
       const now = Date.now(), end = providerRouter.windowEnd(now);
       const left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
       tr.reason = (`夜间规则生效中（${nightLabel()}）`).slice(0, 60);
       log(`夜间规则：此刻不允许发往任何候选（${why}），回 503${lastErr ? `（截止前的上游错误 ${lastErr.status} 不交回）` : ''} ${clientReq.url}${tag()}`);
-      return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: 此刻没有可用的上游渠道（夜间规则生效中（${nightLabel()}），这段时间不调用 New API）`), { 'retry-after': String(left) });
+      replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: 此刻没有可用的上游渠道（夜间规则生效中（${nightLabel()}），这段时间不调用 New API）`), { 'retry-after': String(left) });
+      return true;
     }
+    if (concurrentGaveUp && (!lastErr || lastErrConcurrent)) { concurrent429(); return true; }   // 并发限流退避耗尽后让给了下一层，而下一层没报自己的错（没轮到 / 都在熔断 / 它也是并发限流）：按并发限流耗尽回 429，不回 503、更不把 403 交回去
     if (lastErr) {
       log(`优先级链走完（${levels.map(l => l.model).join(' → ')}），把最后一次上游错误 ${lastErr.status} 原样带回 ${clientReq.url}${tag()}`);
-      return passError(clientRes, lastErr, tr);
+      passError(clientRes, lastErr, tr);
+      return true;
     }
     const coolEnd = u => { const p = poolOf(u.t.providerId), m = u.t.logicalModel; return pooledFor(u) ? p.earliestCool(m) : p.pairT(NO_KEY, m); };   // 这一层最早什么时候又有可用的候选（自带凭证的请求看它自己那一格的冷却）
     let remembered = null;                                // 一次都没打到上游、全在熔断：不再"强制试一次"。把这个模型最近一次的上游报错原样带回（有的话）
@@ -775,7 +860,8 @@ async function handle(clientReq, clientRes, rawBody) {
       for (const u of units) { const t = coolEnd(u); if (t < until) until = t; }
       const left = Number.isFinite(until) && until > Date.now() ? Math.max(1, Math.ceil((until - Date.now()) / 1000)) : 0;
       log(`${decision.intentModel} 上所有 key 都在熔断中，把最近一次的上游报错 ${remembered.status} 原样带回${left ? `（约 ${left} 秒后有 key 恢复，Retry-After）` : ''} ${clientReq.url}${tag()}`);
-      return passError(clientRes, remembered, tr, left ? { 'retry-after': String(left) } : null);
+      passError(clientRes, remembered, tr, left ? { 'retry-after': String(left) } : null);
+      return true;
     }
     let until = Infinity;
     for (const u of units) { const t = coolEnd(u); if (t < until) until = t; }
@@ -783,31 +869,30 @@ async function handle(clientReq, clientRes, rawBody) {
     if (!tr.reason) tr.reason = why.slice(0, 60);
     log(`没有可用的上游渠道（${why}），回 503${left ? `，${left} 秒后可重试` : ''} ${clientReq.url}${tag()}`);
     replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: 此刻没有可用的上游渠道（${why}）${left ? `，约 ${left} 秒后可重试` : ''}`), { 'retry-after': String(left || snap.retry.finalRetryAfterS) });
+    return true;
   };
+  if (!(await plan(t0, decision))) return;                // 第一次：意图 → 候选（夜间截止后排队 / 退避里的重算见 reroute）
   for (let attempt = 0; ; attempt++) {
     if (clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端已断开（如用户中断），或上传中途出了问题（入口已经应答了），不再重发
     if (attempt >= snap.retry.maxAttempts || (attempt > 0 && Date.now() - t0 > snap.retry.budgetMs)) {   // 代理内部重试的总次数 / 总时长（从第一次尝试算起；换 key 不重置；成功流的生成时间不受限）
       log(`${attempt >= snap.retry.maxAttempts ? `重试次数用完（${snap.retry.maxAttempts} 次）` : `重试预算用完（${snap.retry.budgetMs}ms）`}，不再重试 ${clientReq.url}${tag()}`);
-      giveUp(attempted ? '候选都用完了' : '重试预算用完');
-      return;
+      if (await giveUp(attempted ? '候选都用完了' : '重试预算用完', true)) return;
+      continue;
     }
     probing = false;
     if (clearWaits) { waits = 0; clearWaits = false; }   // 退避序列的下标：上一次上游应答之后换了 key / 换了模型，就从头数（和 16h 的 attempt = -1 同义）；只有 403 并发限流 / 网络错误的连续退避才往下数
     if (live && sentOnce) { await whole(); live = null; body = null; bodyFor = null; if (clientRes.destroyed) return; }   // 重发：用完整的请求体（客户端还没发完就等它发完；等的过程中客户端断了就不发了）
     if (!haveKey) {
-      let found = false;
+      let found = false, again = false;
       while (ui < units.length && !found) {
         const u = units[ui], model = u.t.logicalModel, now = Date.now();
-        if (!u.lv.checked) {                               // 第一次走到这一层（兜底模型）：这一层的激活条件 + 跨模型的硬校验
-          u.lv.checked = true;
-          const fb = decision.fallbacks.find(f => f.model === model);
-          const on = !fb || fb.kinds.includes('any') || (fb.kinds.includes('exhausted') && (quotaGaveUp.has(decision.intentModel) || modelExhausted(decision.intentModel, now)));   // peak-glm-exhausted：只在"全池都有仍然有效的限额证据"时才回 Flash
-          if (!on || (model !== decision.fromModel && !(hist ? crossCheck(u.t) : await crossCheckNow(u.t)).ok)) {   // 普通请求到这一步才读请求体（平时不解析）：按真实历史校验，读不出来按不安全处理
-            for (const x of units) if (x.lv === u.lv) x.done = true;
-            log(`${model} 这次不用作兜底（${on ? '跨模型校验没有通过：' + lastCheck : '激活条件不成立'}） ${clientReq.url}`);
-          }
-        }
-        if (!providerRouter.checkAdmission({ providerId: u.t.providerId, logicalModel: model }, graceBinding(), now).ok) { u.done = true; ui++; continue; }   // 夜间硬准入：这个 provider 此刻不能发
+        if (!(await activate(u.lv))) { ui++; continue; }              // 第一次走到这一层（兜底模型）：激活条件 / 跨模型的硬校验过不了 → 整层跳过（也不回探），见 activate
+        if (!providerRouter.checkAdmission({ providerId: u.t.providerId, logicalModel: model }, graceBinding(), now).ok) {
+          const r = await reroute();                      // 夜间截止落在了这个请求中间（退避 / 换 key 之后过了截止）：按当前时刻重算意图，改发夜间规则允许的候选
+          if (r === 'again') { again = true; break; }
+          if (r === 'replied') return;
+          u.done = true; ui++; continue;
+        }   // 夜间硬准入：这个 provider 此刻不能发
         const pool = poolOf(u.t.providerId), pooled = pooledFor(u);
         const probes = u.lv === levels[0] && decision.intentRuleId === 'weekday-peak' ? Math.max(snap.KEY_PROBES, pool.KEYS.length) : snap.KEY_PROBES;   // 时段分流最多检查一轮活动池，仍受总探测时长限制
         const avail = u.done ? [] : pool.candidates(model, pooled, now, lv(model));   // 这一层这个 provider 现在可用的 key；本请求已放弃它的视为没有
@@ -824,21 +909,29 @@ async function handle(clientReq, clientRes, rawBody) {
         if (!avail.length) pool.noteSkip(model, pooled, now, lv(model));   // 只记"整层都没有可用 key"的情况；"本请求额度用完"上面已经记过
         u.done = true; ui++;                               // 夜间不准发 / 这一个 provider 的 key 都不可用：下一个 provider / 下一层
       }
-      if (!found) return giveUp(attempted ? '候选都用完了' : nightActive() ? `夜间规则生效中（${nightLabel()}）` : 'key 都在熔断中');
+      if (again) continue;
+      if (!found) { if (await giveUp(attempted ? '候选都用完了' : nightActive() ? `夜间规则生效中（${nightLabel()}）` : 'key 都在熔断中')) return;
+        continue;
+      }
     }
     haveKey = false;
     const u = units[ui], model = u.t.logicalModel, providerId = u.t.providerId, dest = transport.endpoint(providerId), pool = poolOf(providerId), pooled = pooledFor(u);
     if (probeChain) { probeChain = false; probing = true; }   // 回探失败后换下一把 key 接着探（同一条回探链）：这一次仍然算回探，不受"它还在熔断"的限制
     via = u.lv === levels[0] ? '' : model;                 // via 非空 = 本次请求已改用兜底模型
     tr.upstream = providerId;                              // 这条记录算在哪个上游头上（没等到 2xx 就被换掉的尝试也要有：页面的色条、统计都按它）
-    if (via && decision.fallbacks.find(f => f.model === via)?.ruleId === 'peak-glm-exhausted') tr.reason = GLM_BACK;   // 时段分流到 GLM 的会话、GLM 全池限额时回到 Flash（页面"调用"tab 的说明、旧页面 JSON 转换都靠这句话认它）
     let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
     const finish = () => { if (!released) { released = true; active.delete(tr); if (probing) pool.probeDone(model); if (slot) transport.release(dest); } };
     try {
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
       slot = true;
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
-      if (!providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok) { finish(); u.done = true; ui++; continue; }   // 排队的这段时间里可能过了夜间截止
+      if (!providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok) {
+        finish();
+        const r = await reroute();                        // 排队的这段时间里过了夜间截止：按当前时刻重算意图，改发夜间规则允许的候选
+        if (r === 'again') continue;
+        if (r === 'replied') return;
+        u.done = true; ui++; continue;
+      }   // 排队的这段时间里可能过了夜间截止
       if (pooled && key && !probing && !pool.usable(pool.indexOf(key.id), model, Date.now())) { finish(); continue; }   // 排队的时候别的请求把它熔断了：重新选
       const sentAt = Date.now();
       tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.keyRaw = key?.key || ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : ''; tr.caps = u.t.caps;   // 这次发往上游用的是哪个 key 和它在中转的分组（页面要显示；key 池随时可能热加载，所以记字符串；keyRaw 只在内存里用来结束时补查 keyInfo，绝不进 RECENT / 日志）
@@ -880,23 +973,36 @@ async function handle(clientReq, clientRes, rawBody) {
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: true });   // 错误应答：有界读完再分类
       finish();                                           // 错误响应已收完，并发槽放掉
       const dec = transport.decodeBody(res.headers, raw), errText = dec.body.toString('utf8');
-      lastErr = { status, headers: res.headers, body: dec.body, decoded: dec.decoded };
+      lastErr = { status, headers: res.headers, body: dec.body, decoded: dec.decoded }; lastErrConcurrent = false;
       pool.rememberError(model, status, res.headers, dec.body);
-      const f = classifyError({ status, body: errText, pooled, primary: dest === primary, fbOn, peakGlm: decision.intentRuleId === 'weekday-peak' && model === GLM, patterns: { KEY: snap.KEY_PATTERN, FB: snap.FB_PATTERN }, now: at, cooldownMs: snap.FB_COOLDOWN_MS, coolUntil: b => coolUntil(b, at, snap.FB_COOLDOWN_MS) });
+      const f = classifyError({ status, body: errText, pooled, primary: dest === primary, fbOn, patterns: { KEY: snap.KEY_PATTERN, FB: snap.FB_PATTERN }, now: at, cooldownMs: snap.FB_COOLDOWN_MS, coolUntil: b => coolUntil(b, at, snap.FB_COOLDOWN_MS) });
       tr.failures[f.kind] = (tr.failures[f.kind] || 0) + 1;
       clearWaits = f.kind !== 'concurrent';
       if (f.kind === 'concurrent') {                      // 403 且是并发限流：按退避序列休眠后自动重试（Claude Code 把 403 当鉴权失败直接终止回合，所以不能交回）
-        tr.reason = '并发限流';
-        if (waits < snap.WAITS.length) {
+        tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;   // 不记熔断、不算额度耗尽：换一把 key 也一样，是这条通道此刻的并发满了
+        // 本地退避要不要接着等：后面还有能用的候选（兜底规则给的别的模型、同模型的别的 provider）时，给它留出至少 1 次尝试和 NEXT_RESERVE_MS 的时间 ——
+        // 退避序列等完了、或者再等这一次就要吃掉这份预留，这一层就不试了，直接换下一层（这个请求里不再回来）。没有下一层照旧把整个序列等完再回 429
+        const hasNext = await nextCandidate(), w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
+        const keepWaiting = !hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - attempt >= 3);   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
+        if (waits < snap.WAITS.length && keepWaiting) {
           waits++;
-          const w = Math.round(snap.WAITS[waits - 1] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0)));   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
           log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${attempt + 1} 次，休眠 ${w}ms${kLabel()}`);
           if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;   // 等的过程中客户端断了就不重发
           continue;
         }
+        if (hasNext) {
+          const next = units.slice(ui + 1).find(x => !x.done), total = snap.WAITS.reduce((a, b) => a + b, 0);
+          tr.errMsg = quotaMsg(errText, redact);
+          log(`403-concurrent ${clientReq.method} ${clientReq.url} → ${waits < snap.WAITS.length ? `再退避 ${w}ms 会挤掉下一层的时间预算（已退避 ${waits} 次）` : `本地重试耗尽(${snap.WAITS.length}次/${total}ms)`}，${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
+          concurrentGaveUp = true;
+          u.done = true; pool.noteLevelDone(model, at, lv(model));
+          waits = 0; ui++;
+          continue;
+        }
         tr.errMsg = quotaMsg(errText, redact);            // 本地退避已耗尽：改成 429 限流交还 Claude Code 原生重试循环，避免回合被 403 杀死
         log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽(${snap.WAITS.length}次/${snap.WAITS.reduce((a, b) => a + b, 0)}ms)，转 429 交给客户端重试${kLabel()}`);
-        return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
+        concurrent429();
+        return;
       }
       if (f.kind === 'key') {                             // 这个 key 自身的问题（被封禁 / 额度用尽 / 分组下没有这个模型 / 令牌没开这个模型…）：熔断它，同一个请求换下一个 key 重发
         if (f.quotaRecord) recordQuota(pool, key, model, 'key', errText, keyIdx);
@@ -979,7 +1085,7 @@ async function handle(clientReq, clientRes, rawBody) {
         log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
       }
-      if (e?.code === 'upstream-aborted' || e?.code === 'upstream-too-large') return lastErr ? passError(clientRes, lastErr, tr) : giveUp('上游的应答不完整');
+      if (e?.code === 'upstream-aborted' || e?.code === 'upstream-too-large') { if (lastErr) return passError(clientRes, lastErr, tr); if (await giveUp('上游的应答不完整')) return; continue; }
       if (waits < snap.WAITS.length && (NET_RETRYABLE.has(e.code) || /idle timeout/.test(e.message))) {   // 网络错误：没给客户端回任何内容之前可以有限地重试（上游可能已经处理 / 计费，记在日志里）
         log(`网络错误 ${e.code || e.message} ${clientReq.url} → 休眠 ${snap.WAITS[waits]}ms 后重试`);
         if (!(await transport.sleep(snap.WAITS[waits++], clientReq.relaySignal)) || clientRes.destroyed) return;
@@ -1265,7 +1371,7 @@ function recentData() {
 // 看板、日志和测试直接消费这一份，不在别处重复计算规则：此刻生效的规则（按阶段）和每个源模型的有效兜底链
 function routingInfo() {
   const r = SNAP.rules;
-  return { policy: SNAP.policy, idleMinutes: SNAP.idleMinutes, rules: [...r.constraint, ...r.intent, ...r.fallback].map(x => ({ id: x.id, phase: x.phase, priority: x.priority, enabled: x.enabled, model: x.action.model || '', providers: x.action.providerIds || null })),
+  return { policy: SNAP.policy, idleMinutes: SNAP.idleMinutes, rules: [...r.constraint, ...r.intent, ...r.fallback].map(x => ({ id: x.id, phase: x.phase, priority: x.priority, enabled: x.enabled, model: x.action.model || '', providers: x.action.providerIds || null, switch: { mode: x.switch.mode, idleMinutes: x.switch.idleMinutes ?? null, forceAfterSeconds: x.switch.forceAfterSeconds ?? null } })),
     chains: Object.fromEntries([...new Set([...Object.keys(SNAP.fallbacks), ...Object.keys(SNAP.chains)])].map(m => [m, (SNAP.fallbacks[m] || SNAP.chains[m] || []).slice()])),
     capabilities: [...registry.providers.keys()].flatMap(p => [...new Set([...Object.keys(CAPABILITIES), ...registry.byModel.keys()])].map(m => ({ model: m, provider: p, ...pickCaps(registry.caps(m, p)) }))).filter(c => registry.dedicated(c.model) ? registry.providersOf(c.model).includes(c.provider) : c.provider === PRIMARY) };
 }
@@ -1408,8 +1514,8 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
   const forcedN = [...sessions.values()].filter(e => e.force && e.stats).length;   // 强制了模型的会话数（"会话"tab 里设的，2026-12-16f）
-  const routeRow = SNAP.routerOn ? `<div class="srow" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型；GLM 全池限额时回 Flash、到了安全点再回来；「会话」tab 里可以给单个会话强制模型，优先于这里的规则"><span class="sk">会话分流</span><span class="sv">${peakNow ? (glmOut ? '高峰 · GLM 限额' : '高峰窗口') : '非高峰'} · 新会话 → <b>${peakNow && !glmOut ? 'GLM' : 'Flash'}</b>${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></div>` : '';
-  const nightRow = SNAP.night.providers.length ? `<div class="srow" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点（上一轮已经结束）的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限做完当前这一轮，截止后不再发任何 New API 请求（含重试、count_tokens、排队和探测）；优先于会话分流和「强制模型」；本来就走夜间 provider 的请求不受影响。右上角「设置」里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActive(d.now) ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></div>` : '';   // 页头的"夜间规则"一行（没有叫 opencode 的模型上游时规则不生效，这一行不显示）
+  const routeRow = SNAP.routerOn ? `<div class="srow" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型（正在执行任务的会话保持原模型，没有强制切换的截止时间）；GLM 额度耗尽时按兜底链走（配了 Kimi 就走 Kimi，不退回 Flash）；高峰期结束后已经转到 GLM 的会话继续用 GLM。分流的条件成立时排在「会话」tab 的强制模型前面，其余时候强制优先"><span class="sk">会话分流</span><span class="sv">${peakNow ? '高峰窗口' : '非高峰'} · 新会话 → <b>${peakNow ? 'GLM' : 'Flash'}</b>${peakNow && glmOut ? '（GLM 全池限额，按兜底链走）' : ''}${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></div>` : '';
+  const nightRow = SNAP.night.providers.length ? `<div class="srow" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点（上一轮已经结束）的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限：宽限内优先在安全点切换，还在工具循环里的可以做完当前这一轮；截止后不再发任何 New API 请求（含重试、兜底、count_tokens、排队后发送和后台探测），没结束的工具循环也强制改发；夜间目标用不了时回明确的错误，不退回 New API；优先于会话分流和「强制模型」；本来就走夜间 provider 的请求不受影响。右上角「设置」里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActive(d.now) ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></div>` : '';   // 页头的"夜间规则"一行（没有叫 opencode 的模型上游时规则不生效，这一行不显示）
   const gRows = d.groups.map(g => {
     const bad = g.keys.filter(k => !k.usable), okN = g.keys.length - bad.length;   // 状态一栏只写不可用的 key，省地方
     const state = !g.keys.length ? '<span class="dim">没有 key</span>' : !bad.length ? '<span class="dim">全部可用</span>' : bad.map(k => `${keyChip(k.label, true, "", g.upstream)} ${esc(k.state)}`).join('；') + (okN ? `<span class="dim">；其余 ${okN} 个可用</span>` : '');
@@ -1486,7 +1592,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     return `<tr class="sr${s.upstream === primary.name ? ' p1' : ' p2'}"><td class="t" title="${when(s.at)}">${fmtClock(s.at)}</td><td class="nc" data-sid="${esc(s.id)}" data-note="${esc(note)}"><code class="sid">${esc(s.id)}</code>${note ? `<span class="snt" title="备注：${esc(note)}">${esc(note)}</span>` : ''}<button type="button" class="nb" title="${note ? '编辑备注' : '给这个会话写一句备注'}" aria-label="${note ? '编辑' : '写'}会话 ${esc(s.id)} 的备注">✎</button></td><td>${upstreamBadge(s.upstream)}</td><td>${modelName(s.model)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n"${tip(s.input)}>${n(s.input)}</td><td class="n"${tip(s.peak)}>${n(s.peak)}</td><td class="n">${s.peak ? s.drops : '无'}</td><td class="n">${avg}</td><td class="n">${s.peak ? Math.max(0,s.drops-1) : '无'}</td><td>${drop ? when(drop.at) : '无'}</td><td class="n"${dropTip}>${drop ? n(drop.before) + ' → ' + n(drop.after) : '无'}</td>${forceCell(s)}</tr>`;
   }).join('');
   const panes = {
-    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2><div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话摘要一栏也跟着显示">会话摘要</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；强制的会话不再按时段 / 空闲切 GLM。选「跟随规则」= 取消">强制模型</th></tr>${sessionRows || '<tr><td colspan="13">无</td></tr>'}</table>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}</div>`,
+    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2><div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话摘要一栏也跟着显示">会话摘要</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消">强制模型</th></tr>${sessionRows || '<tr><td colspan="13">无</td></tr>'}</table>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}</div>`,
     usage: `<h2>用量<span>每 10 分钟一个点 · 每次调用 ≈ $${u.price.toFixed(2)} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>

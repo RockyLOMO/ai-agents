@@ -1,10 +1,11 @@
 // 强制模型（2026-12-16f）的套件。本地假上游、独立时钟（文件控制，想让它是高峰就是高峰）、内存会话，不连接任何真实服务。
 // 覆盖：没强制时和以前一样；POST ?force=1 的格式检查；强制 glm-5.4 / DeepSeek（OpenCode）/ kimi-k3 各自走原本的路由，count_tokens 跟着；
-//       强制优先于时段分流；强制 glm-5.4 的兜底是 kimi-k3（按链成员推导），没强制的直连 glm-5.4 仍然不兜底；取消；
+//       强制和时段分流的次序（2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800 —— 会话满足分流条件时高峰排在手动前面，否则手动照常）；强制 glm-5.4 的兜底是 kimi-k3（按链成员推导），没强制的直连 glm-5.4 仍然不兜底；取消；
 //       模型名按上游那边的原文写（MiniMax-M3.1-Flash 的大小写、glm-5.4[1m] 的后缀）；落盘 + 重启 + 口令 + 状态文件被改坏；
 //       被强制的会话不被上限淘汰；开关 claude_session_force；页面脚本（无头 Edge：下拉框操作期间不换 pane、选了就 POST 并刷新）。
-// 2026-12-17 起的语义（实施计划 5.2 / 5.4）：强制仍然优先于时段分流，但它也是一次跨模型 —— 要过硬限制（目标模型的能力有依据、上下文 / 输出不超限、
+// 2026-12-17 起的语义（实施计划 5.2 / 5.4）：强制也是一次跨模型 —— 要过硬限制（目标模型的能力有依据、上下文 / 输出不超限、
 //       不在工具循环中），过不了回明确的 400、请求不发；取消强制 / 关掉开关以后"跟着规则走"= 延续现在给这个会话答话的模型（不再跳回强制之前的模型）。
+//       2026-12-17b 起的次序（收口计划 §3.1）：夜间 1000 > 高峰分流 900 > 手动 800 > 已有绑定 700。高峰规则只在会话满足它的条件时（新会话、空闲满 switch.idleMinutes、被兜底模型临时接管）才排在手动前面；手动指定不丢，其余时候照常生效。
 //       管理端点一律要口令（本机也一样）、?save=1 只认 POST、清熔断用 POST ?reset=1（重载 key 池不再清）、会话上限是 session_max。
 // 用法：在任务临时目录设置 RELAY_TEST_DIR，在 scripts 下执行 node test_force.mjs（约 25 秒，端口随机）。全过才自己清掉临时目录。
 import assert from 'node:assert/strict';
@@ -98,9 +99,10 @@ const post = (session, model, headers = {}) => raw('POST', '/__relay_proxy_recen
 const remote = { host: 'relay.example' }, auth = pw => ({ authorization: 'Basic ' + Buffer.from(USER + ':' + pw).toString('base64') });
 // 真实 Claude Code 的第一条请求有两条消息：user、system；之后才出现 assistant
 const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: '# Environment' }];
-async function call(id, model = flash, { count = false, agent = AGENT } = {}) {
+const est = [...fresh, { role: 'assistant', content: [{ type: 'text', text: 'hi there' }] }, { role: 'user', content: 'and now' }];   // 已经聊过一轮：上一轮已结束、最后一条是用户的新输入（安全点，不是新会话）
+async function call(id, model = flash, { count = false, agent = AGENT, msgs = fresh } = {}) {
   const n = hits.length;
-  const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: { 'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {}) }, body: JSON.stringify({ model, messages: fresh, max_tokens: 16 }) });
+  const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: { 'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {}) }, body: JSON.stringify({ model, messages: msgs, max_tokens: 16 }) });
   await res.text(); await delay(30);
   return { status: res.status, h: res.headers, sent: hits.slice(n) };
 }
@@ -147,16 +149,21 @@ try {
   const r3 = await html('recent'), s3 = await html('sessions'), hd3 = await html('usage'), h3 = await health();
   check('3e 「调用」tab 的说明写「deepseek-v4.1-flash → glm-5.4（强制）」；「会话」tab 的下拉框变成选中 glm-5.4（高亮，带"自 … 起强制"的提示）；页头会话分流那行多出「强制 1」；健康检查 sessionRouting.forced = 1', r3.includes('deepseek-v4.1-flash → glm-5.4（强制）') && s3.includes(`<select class="fm on" data-sid="${sid(S1)}"`) && s3.includes('<option value="glm-5.4" selected>glm-5.4</option>') && /title="自 [^"]{8,30} 起强制/.test(s3) && hd3.includes('强制 <b>1</b>') && h3.sessionRouting.forced === 1);
 
-  console.log('=== 4 强制优先于时段分流（把时钟拨到周三 15:00 的高峰） ===');
+  console.log('=== 4 强制和时段分流谁先（2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800；高峰规则只在会话满足它的条件时才排到手动前面。把时钟拨到周三 15:00 的高峰） ===');
   setTime('15:00');
   const c4 = await call(S2);
   check('4a 高峰里的新会话按规则走 GLM（没强制）', c4.status === 200 && c4.sent.length === 1 && c4.sent[0].model === glm && c4.sent[0].site === 'new-api', json(c4.sent));
-  const p4 = JSON.parse((await post(sid(S2), flash)).body), c4b = await call(S2), c4c = await call(S1);
-  check('4b 把这个已经绑在 GLM 上的会话强制成 DeepSeek → 高峰里照样走 OpenCode 的 Flash；强制成 glm-5.4 的那个不受高峰影响', p4.ok && c4b.status === 200 && c4b.sent.length === 1 && c4b.sent[0].site === 'opencode' && c4b.sent[0].model === flash && c4c.sent[0].model === glm, json(c4b.sent) + ' ' + models(c4c));
-  setTime('11:30');
-  check('4c 回到非高峰：它还是 Flash（强制的）', (await call(S2)).sent[0].site === 'opencode');
+  const p4 = JSON.parse((await post(sid(S2), flash)).body), c4b = await call(S2), c4c = await call(S1), j4 = await state();
+  check('4b 高峰里把这个会话强制成 DeepSeek：它的请求满足分流条件（历史里还没有 assistant 回合 = 新会话）→ 高峰规则（900）排在手动（800）前面，照样走 New API 的 GLM，一次都不发 OpenCode；强制没有丢（JSON 里还在）；强制成 glm-5.4 的那个（S1）不受高峰影响', p4.ok && c4b.status === 200 && c4b.sent.length === 1 && c4b.sent[0].site === 'new-api' && c4b.sent[0].model === glm && json(sessionOf(j4, S2).force) === json({ model: flash, as: flash, at: p4.at }) && c4c.sent[0].model === glm, json(c4b.sent) + ' ' + models(c4c));
+  const c4d = await call(S2, flash, { msgs: est }), row4 = lastOf(await state(), S2);
+  check('4c 同一个高峰里，这个会话的请求带着已经聊过一轮的历史、空闲不满 10 分钟（不满足分流条件）→ 手动指定继续有效：改走 OpenCode 的 Flash；最近记录 model = Flash、forced = true', c4d.status === 200 && c4d.sent.length === 1 && c4d.sent[0].site === 'opencode' && c4d.sent[0].model === flash && row4.model === flash && row4.forced === true, json(c4d.sent) + ' ' + json([row4.model, row4.forced]));
+  setTime('16:05');                                         // 还在高峰里（14:00–18:00）；上一条请求是 15:00 结束的 → 空闲 65 分钟，满了 switch.idleMinutes（默认 10）
+  const c4e = await call(S2, flash, { msgs: est });
+  check('4d 高峰里空闲满 10 分钟后的下一个请求在安全点 → 分流条件又成立，高峰规则排在手动前面：回 New API 的 GLM；强制记录还在', c4e.status === 200 && c4e.sent.length === 1 && c4e.sent[0].site === 'new-api' && c4e.sent[0].model === glm && sessionOf(await state(), S2).force?.model === flash, json(c4e.sent));
+  setTime('18:30');                                         // 高峰（14:00–18:00）已过
+  const c4f = await call(S2, flash, { msgs: est });
+  check('4e 出了高峰、没有分流规则跟它抢 → 手动指定照常生效：OpenCode 的 Flash', c4f.status === 200 && c4f.sent.length === 1 && c4f.sent[0].site === 'opencode' && c4f.sent[0].model === flash, json(c4f.sent));
   setTime('20:00');
-
   console.log('=== 5 强制 DeepSeek → OpenCode：用的是 OpenCode 自己的令牌 ===');
   const p5 = await post(sid(S3), flash);
   check('5a 会话还没发过请求（没有统计）→ 404，不能强制', p5.status === 404, p5.body);
@@ -166,7 +173,7 @@ try {
 
   console.log('=== 6 取消强制：回到规则 ===');
   const p6 = JSON.parse((await post(sid(S2), '')).body), c6 = await call(S2), p6b = JSON.parse((await post(sid(S3), '')).body), c6b = await call(S3), j6 = await state();
-  check('6a model 传空字符串 = 取消 → 200、model 为空；之后按规则走 = 延续现在给这个会话答话的模型（2026-12-17：S2 强制期间一直是 Flash 在答，取消后还是 Flash，不跳回强制之前的 GLM；要回 GLM 由时段分流在安全点迁）；S3 也回到 Flash / OpenCode；JSON 和下拉框都回到没有强制', p6.ok && p6.model === '' && c6.sent[0].site === 'opencode' && c6.sent[0].model === flash && p6b.ok && c6b.sent[0].site === 'opencode' && c6b.sent[0].model === flash && !sessionOf(j6, S2).force && !sessionOf(j6, S3).force && (await html('sessions')).includes(`<select class="fm" data-sid="${sid(S2)}"`), models(c6) + ' ' + models(c6b));
+  check('6a model 传空字符串 = 取消 → 200、model 为空；之后按规则走 = 延续现在给这个会话答话的模型（2026-12-17：S2 在非高峰是强制成的 Flash 在答，取消后还是 Flash，不跳回高峰时分流到的 GLM；要回 GLM 由时段分流在安全点迁）；S3 也回到 Flash / OpenCode；JSON 和下拉框都回到没有强制', p6.ok && p6.model === '' && c6.sent[0].site === 'opencode' && c6.sent[0].model === flash && p6b.ok && c6b.sent[0].site === 'opencode' && c6b.sent[0].model === flash && !sessionOf(j6, S2).force && !sessionOf(j6, S3).force && (await html('sessions')).includes(`<select class="fm" data-sid="${sid(S2)}"`), models(c6) + ' ' + models(c6b));
   check('6b 别的会话的强制还在（S1 = glm-5.4）', sessionOf(j6, S1).force.model === glm);
 
   console.log('=== 7 强制后的兜底链：配置里写了的照用，没写的按链成员推导；没强化的请求不受影响 ===');

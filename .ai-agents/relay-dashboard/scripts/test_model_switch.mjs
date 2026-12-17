@@ -20,6 +20,7 @@ import { ADMIN_AUTH, adminConfig, call, fakeClock, freePort, health, readBody, s
 
 const sb = sandbox('relay-model-switch');
 const clock = fakeClock(sb.write);
+clock.set('22:55:00', 17);   // 启动前先写一份假时钟（22:55 = 还没进夜间）：第一次 boot 时如果 now 文件还不存在，代理会读真实时间，在 23:00–08:59 真跑就会把启动当成夜间、不发后台探测（A0 会随机挂）
 const T = tally(); const { ok, eq } = T;
 const FLASH = 'deepseek-v4.1-flash', GLM = 'glm-5.4', M4 = 'minimax-m4', CC_WIRE = 'flash-cc-wire';
 const sha12 = id => createHash('sha256').update(String(id).toLowerCase()).digest('hex').slice(0, 12);
@@ -128,10 +129,12 @@ try {
   delete acts['new-api|' + GLM];
   eq([a7.status, /"type":"message_stop"/.test(a7.text), (await recent())[0].outcome], [200, true, 'complete'], 'A8 时钟过了 23:05:00 之后才结束的在途 SSE：照常走完（200、完整、结果 complete），没有被掐断');
   snapNewApi = total('new-api');
-  // 23:05:00 硬截止：老会话在工具循环中 → 标准错误 400（不偷偷用主站）；安全点 → 正常改发
+  // 23:05:00 硬截止：老会话还在工具循环里 → 不再等安全点，强制改发夜间模型（2026-12-17b；17a 是回 400）：请求体原样、New API 一个请求都不发；安全点 → 照常改发
   await setT('23:05:01');
+  const nApi9 = total('new-api'), nOpen9 = hits.opencode.length;
   const a9 = await call(relay, req(GLM, LOOP_OPEN), { session: s1 });
-  eq([a9.status, a9.headers.get('x-relay-proxy-reject'), /夜间规则生效中/.test(a9.text), /不调用 New API/.test(a9.text)], [400, 'history', true, true], 'A9 23:05:01 宽限过了，老会话 s1 还在工具循环里：中途切到没验证过的模型 → 400（x-relay-proxy-reject: history），说明里写着夜间规则生效中、不调用 New API');
+  eq([a9.status, a9.headers.get('x-relay-proxy-reject'), a9.headers.get('x-relay-proxy-upstream'), a9.headers.get('x-relay-proxy-model'), (await recent())[0].reason], [200, null, 'opencode', FLASH, '夜间规则，强制切换'], 'A9 23:05:01 宽限过了，老会话 s1 还在工具循环里：不再等安全点，强制改发 flash → opencode（200；说明：夜间规则，强制切换。2026-12-17b 以前是回 400）');
+  eq([hits.opencode.at(-1)?.model, hits.opencode.at(-1)?.body?.messages, hits.opencode.length - nOpen9], [FLASH, LOOP_OPEN, 1], 'A9b 强制切换过去的那一个请求：model 换成 flash，messages 原样（tool_use / tool_result 的 ID 和顺序都在，没有删改历史），只发了这一个');
   await NO_NEW_API('23:05 工具循环中的老会话');
   const a10 = await call(relay, req(GLM), { session: sid() });
   eq([a10.status, a10.headers.get('x-relay-proxy-upstream'), hits.opencode.at(-1)?.model], [200, 'opencode', FLASH], 'A10 23:05:01 夜间新会话（安全点、没有历史）：正常改发 flash → opencode');
@@ -154,8 +157,11 @@ try {
   eq([a14.headers.get('x-relay-proxy-upstream'), hits.opencode.at(-1)?.model], ['opencode', FLASH], 'A14 次日 08:59:59：还在夜间窗口里，新会话仍然改发 flash@opencode');
   await NO_NEW_API('次日 08:59:59');
   await setT('09:00:00', 18);
+  const nApi15 = total('new-api');
   const a15 = await call(relay, req(GLM, LOOP_OPEN), { session: s1 });
-  eq([a15.status, a15.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model], [200, 'new-api', GLM], 'A15 次日 09:00:00：夜间结束，老会话 s1 回到主站的 glm（绑定还在）');
+  eq([a15.status, a15.headers.get('x-relay-proxy-upstream'), hits.opencode.at(-1)?.model, total('new-api')], [200, 'opencode', FLASH, nApi15], 'A15 次日 09:00:00：夜间结束；s1 昨晚 23:05 被强制迁到了 flash，现在还在工具循环中 → 留在 flash@opencode（不在循环里反向切回主站）');
+  const a15b = await call(relay, req(GLM, LOOP_DONE), { session: s1 });
+  eq([a15b.status, a15b.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model, (await recent())[0].reason], [200, 'new-api', GLM, '夜间结束，恢复原来的模型'], 'A15b s1 到了安全点：恢复夜间之前的绑定（主站 glm）');
   // 恢复原来的意图：s6 夜间迁到 flash 了 → 工具循环中保持 flash，到安全点才恢复主站 glm
   await setT('09:00:10');
   eq((await call(relay, req(GLM, LOOP_OPEN), { session: s6 })).headers.get('x-relay-proxy-upstream'), 'opencode', 'A16 09:00:10 夜间迁走的会话 s6 还在工具循环中：保持 flash@opencode（不在循环里反向切回主站）');
@@ -170,10 +176,11 @@ try {
   console.log('=== B ===');
   await setT('22:59:00');
   await boot({ night_opencode_enabled: true, retry_waits_ms: [1000], max_concurrent: 1 });   // 主站一个并发槽，403 并发退避 1 秒
-  const b1 = sid();
+  const b1 = sid(), b2 = sid();
   eq((await call(relay, req(GLM), { session: b1 })).status, 200, 'B0 22:59:00 老会话 b1 在主站绑定成功（后面宽限里的请求都靠它）');
+  eq((await call(relay, req(GLM), { session: b2 })).status, 200, 'B0b 另一个老会话 b2 也在窗口开始前绑在主站（排队那一段用它：b1 在 B2 里已经被迁到夜间模型）');
   snapNewApi = total('new-api');
-  // 重试跨过截止：23:04:59 主站回 403 并发限流 → 代理退避 1 秒 → 这 1 秒里时钟过了 23:05:00 → 重试前复核夜间准入 → 不再打主站
+  // 重试跨过截止：23:04:59 主站回 403 并发限流 → 代理退避 1 秒 → 这 1 秒里时钟过了 23:05:00 → 重试前复核夜间准入 → 不再打主站，改发夜间模型
   await setT('23:04:59');
   acts['new-api|' + GLM] = '403c';
   const bp = call(relay, req(GLM, LOOP_OPEN), { session: b1 }); bp.catch(() => {});
@@ -181,21 +188,22 @@ try {
   await setT('23:05:01');
   const br = await bp;
   delete acts['new-api|' + GLM];
-  eq([br.status, hits['new-api'].length], [503, snapNewApi + 1], 'B2 退避结束时已经过了 23:05:00：重试前复核夜间准入不通过 → 不再打主站（只打了截止前那一次），回 503');
-  // 排队跨过截止：23:04:45 占着主站唯一的并发槽不放；23:04:50 第二个请求排队；23:05:01 放行 → 拿到槽位后复核夜间准入 → 不发给主站
+  eq([br.status, br.headers.get('x-relay-proxy-upstream'), br.headers.get('x-relay-proxy-model'), hits['new-api'].length], [200, 'opencode', FLASH, snapNewApi + 1], 'B2 退避结束时已经过了 23:05:00：重试前复核夜间准入不通过 → 不再打主站（只打了截止前那一次），按当前时刻重算意图改发 flash → opencode（200；2026-12-17b 以前是回 503）');
+  eq([hits.opencode.at(-1)?.model, hits.opencode.at(-1)?.body?.messages], [FLASH, LOOP_OPEN], 'B2b 跨截止改发的请求体：只有 model 换了，messages 原样');
+  // 排队跨过截止：23:04:45 占着主站唯一的并发槽不放；23:04:50 第二个请求排队；23:05:01 放行 → 拿到槽位后复核夜间准入 → 不发给主站，改发夜间模型
   await setT('23:04:45');
   acts['new-api|' + GLM] = 'hold';
-  const bq1 = call(relay, req(GLM, LOOP_OPEN), { session: b1 }); bq1.catch(() => {});
-  ok(!!(await waitUntil(() => held.length === 1 && held[0].name === 'new-api', { timeoutMs: 3000 })), 'B3 23:04:45 老会话 b1 的请求占住了主站唯一的并发槽（上游压着不应答）');
+  const bq1 = call(relay, req(GLM, LOOP_OPEN), { session: b2 }); bq1.catch(() => {});
+  ok(!!(await waitUntil(() => held.length === 1 && held[0].name === 'new-api', { timeoutMs: 3000 })), 'B3 23:04:45 老会话 b2 的请求占住了主站唯一的并发槽（上游压着不应答）');
   const queuedNew = total('new-api');
   await setT('23:04:50');
-  const bq2 = call(relay, req(GLM, LOOP_OPEN), { session: b1 }); bq2.catch(() => {});
+  const bq2 = call(relay, req(GLM, LOOP_OPEN), { session: b2 }); bq2.catch(() => {});
   ok(!!(await waitUntil(async () => (await H()).resources.queued === 1, { timeoutMs: 3000, stepMs: 20 })), 'B4 23:04:50 第二个请求还在宽限里，排进主站并发槽的队列（queued = 1）');
   await setT('23:05:01');
   held.shift().end();
   const [br1, br2] = await Promise.all([bq1, bq2]);
   delete acts['new-api|' + GLM];
-  eq([br1.status, br2.status, total('new-api')], [200, 503, queuedNew], 'B5 23:05:01 放行占槽的请求（它在截止前就发了，照常 200）；排队那个拿到槽位后复核夜间准入不通过 → 不再发给主站（主站请求数没涨），回 503');
+  eq([br1.status, br2.status, br2.headers.get('x-relay-proxy-upstream'), br2.headers.get('x-relay-proxy-model'), total('new-api')], [200, 200, 'opencode', FLASH, queuedNew], 'B5 23:05:01 放行占槽的请求（它在截止前就发了，照常 200）；排队那个拿到槽位后复核夜间准入不通过 → 不再发给主站（主站请求数没涨），重算意图改发 flash → opencode（2026-12-17b 以前是回 503）');
   // count_tokens：夜间走夜间 provider，不打主站
   await setT('23:05:10');
   snapNewApi = total('new-api');

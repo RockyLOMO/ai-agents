@@ -116,6 +116,13 @@ try {
   eq(vs(caps({ history_compat_group: 'g2' }), { midLoop: true, policy: 'compatible', from: { logicalModel: FLASH, providerId: 'opencode', caps: caps({ history_compat_group: 'g1' }) } }).code, 'history', 'A32b 兼容组不同 → history');
   ok(vs(caps({ midloop_verified: true }), { midLoop: true, policy: 'aggressive' }).ok, 'A33 aggressive + 目标 midloop_verified：工具循环中允许（未验证过的适配默认不开）');
   ok(vs({ ...MR.UNKNOWN, context_window: 100000, max_output_tokens: 32000, vision: true, tool_use: true, thinking: 'enabled' }).ok, 'A34 其余字段缺省（unknown）但历史用不到的项不拦');
+  // forced（2026-12-17b）：夜间强制截止 —— 只越过"等安全点 / 工具循环没验证过"，硬限制照旧
+  ok(vs(caps(), { midLoop: true, policy: 'strict', forced: true }).ok, 'A34b forced + strict + 工具循环中：允许（夜间原上游已经不准发）');
+  ok(vs(caps(), { midLoop: true, policy: 'compatible', forced: true }).ok, 'A34c forced + compatible + 没验证过：允许');
+  eq(vs(caps({ context_window: 'unknown' }), { midLoop: true, forced: true }).code, 'unknown', 'A34d forced 不解除硬限制：目标能力未知照样拒');
+  eq(vs(caps({ vision: 'unknown' }), { needs: { vision: true }, midLoop: true, forced: true }).code, 'vision', 'A34e forced 不解除硬限制：缺视觉照样拒');
+  eq(vs(caps(), { estimate: 90000, maxTokens: 20000, midLoop: true, forced: true }).code, 'context', 'A34f forced 不解除硬限制：超上下文照样拒');
+  eq(vs(caps(), { midLoop: true, policy: 'strict', forced: false }).code, 'strict', 'A34g 没有 forced 时 strict 照旧拒');
 
   // ---- ModelRegistry / capOverrides ----
   const ups = { opencode: { base_url: 'http://127.0.0.1:1/go', models: [FLASH] }, commandcode: { base_url: 'http://127.0.0.1:1', models: [FLASH], wire_models: { [FLASH]: 'flash-cc-wire' } } };
@@ -142,15 +149,19 @@ try {
   const rulesOf = (n = N0, overrides = []) => MR.compileRules(MR.builtinRules(n, { nightWindow: NW, nightProviders: ['opencode'], nightModel: FLASH }), overrides, reg);
   const r0 = rulesOf();
   eq(r0.constraint.map(r => r.id), ['night-limit'], 'B1 内置规则：constraint 只有 night-limit');
-  eq(r0.intent.map(r => r.id), ['night-switch', 'manual-force', 'existing-binding', 'weekday-peak', 'requested-model'], 'B2 intent 按优先级降序：night-switch > manual-force > existing-binding > weekday-peak > requested-model');
+  eq(r0.intent.map(r => r.id), ['night-switch', 'weekday-peak', 'manual-force', 'existing-binding', 'requested-model'], 'B2 intent 按优先级降序：night-switch > weekday-peak > manual-force > existing-binding > requested-model');
+  eq(r0.intent.map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'B2a 默认优先级（2026-12-17b）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
   eq(r0.fallback.map(r => r.id), ['same-model-failover', 'peak-glm-exhausted', 'configured-model-chain'], 'B3 fallback 按优先级降序');
+  eq(r0.fallback.map(r => [r.id, r.enabled]), [['same-model-failover', true], ['peak-glm-exhausted', false], ['configured-model-chain', true]], 'B3a peak-glm-exhausted（GLM 限额退回 Flash 的特殊兜底）默认停用，只列出来不参与评估');
+  eq([r0.intent.find(r => r.id === 'night-switch').switch, r0.constraint[0].switch], [{ mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }], 'B3b 夜间两条规则的 switch 相同：mode = force、forceAfterSeconds = 300（夜里到了截止即使还在工具循环里也强制切换）');
+  eq(r0.intent.find(r => r.id === 'weekday-peak').switch, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, 'B3c 高峰分流：prefer-safe、已有会话空闲满 10 分钟才迁（来自 claude_session_idle_minutes）、没有强制截止');
   eq(r0.constraint[0].action.providerIds, ['opencode'], 'B4 night-limit 的允许名单来自 nightProviders');
-  eq(r0.constraint[0].switch.graceSeconds, 300, 'B4b night-limit 的宽限来自 night_switch_grace_seconds');
+  eq([r0.constraint[0].switch.forceAfterSeconds, r0.constraint[0].switch.graceSeconds], [300, undefined], 'B4b night-limit 的强制截止（switch.forceAfterSeconds）来自 night_switch_grace_seconds；旧字段 graceSeconds 不再保留');
   eq(r0.constraint[0].match.timeWindows[0], NW, 'B4c 旧字段 night_opencode_from/to 只编译一次成分钟窗口');
   const rOff = rulesOf(CS.validateConfig({}));
   eq([rOff.intent.find(r => r.id === 'weekday-peak').enabled, rOff.intent.find(r => r.id === 'night-switch').enabled], [false, true], 'B5 claude_session_routing 默认关 → weekday-peak 停用（仍列出来）；夜间规则默认开');
-  const rOv = rulesOf(N0, [{ id: 'weekday-peak', priority: 950 }, { id: 'night-switch', enabled: false }, { id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: ['minimax-m4'] } }]);
-  eq(rOv.intent.map(r => r.id), ['night-switch', 'weekday-peak', 'manual-force', 'existing-binding', 'requested-model'], 'B6 routing_rules 按 id 归并覆盖 priority 后重新排序');
+  const rOv = rulesOf(N0, [{ id: 'weekday-peak', priority: 1500 }, { id: 'night-switch', enabled: false }, { id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: ['minimax-m4'] } }]);
+  eq(rOv.intent.map(r => r.id), ['weekday-peak', 'night-switch', 'manual-force', 'existing-binding', 'requested-model'], 'B6 routing_rules 按 id 归并覆盖 priority 后重新排序');
   eq(rOv.intent.find(r => r.id === 'night-switch').enabled, false, 'B6b 覆盖 enabled = false 的规则只列出来不参与评估');
   ok(rOv.fallback.some(r => r.id === 'flash-chain' && r.priority === 600), 'B6c 新 id 的规则（flash-chain）追加进规则表');
   eq(rOv.intent.find(r => r.id === 'weekday-peak').action, r0.intent.find(r => r.id === 'weekday-peak').action, 'B6d 只覆盖给出的字段：没写的 match / action 保留内置的');
@@ -173,6 +184,14 @@ try {
     [[{ id: 'a', phase: 'constraint', action: { type: 'restrictProviders', providerIds: ['nope'] } }], /没有叫 nope 的 provider/, 'B7p 规则里的 provider 要存在'],
     [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM }, switch: { graceSeconds: 601 } }], /graceSeconds 要是 0 ~ 600/, 'B7q 宽限超范围'],
     [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM }, switch: { mode: 'x' } }], /switch\.mode 只能是/, 'B7r switch.mode 不对'],
+    [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM }, switch: { idleMinutes: 1441 } }], /idleMinutes 要是 0 ~ 1440/, 'B7t switch.idleMinutes 超范围'],
+    [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM }, switch: { idleMinutes: 1.5 } }], /idleMinutes 要是 0 ~ 1440/, 'B7t2 switch.idleMinutes 不是整数'],
+    [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM }, switch: { forceAfterSeconds: 30 } }], /forceAfterSeconds 只能写在带时间窗/, 'B7u 没有时间窗的规则不能有强制截止（截止只能从时间窗开始算）'],
+    [[{ id: 'a', phase: 'intent', match: { timeWindows: [{ from: '10:00', toExclusive: '11:00' }] }, action: { type: 'preferModel', model: GLM }, switch: { forceAfterSeconds: 30 } }], /switch\.mode = force/, 'B7v prefer-safe 的规则不能有强制截止'],
+    [[{ id: 'a', phase: 'intent', match: { timeWindows: [{ from: '10:00', toExclusive: '11:00' }] }, action: { type: 'preferModel', model: GLM }, switch: { mode: 'force', forceAfterSeconds: 601 } }], /forceAfterSeconds 要是 0 ~ 600/, 'B7w 强制截止超范围'],
+    [[{ id: 'night-switch', switch: { forceAfterSeconds: null } }], /夜间必须有一个硬截止/, 'B7x 夜间规则不接受"永不强制"'],
+    [[{ id: 'night-switch', switch: { mode: 'prefer-safe' } }], /switch\.mode = force/, 'B7y 夜间规则必须保持 force'],
+    [[{ id: 'night-switch', switch: { forceAfterSeconds: '300' } }], /forceAfterSeconds 要是 0 ~ 600/, 'B7z 强制截止要是整数'],
     [[{ id: 'a', phase: 'intent', action: { type: 'preferModel', model: GLM, whenUnavailable: 'yes' } }], /whenUnavailable 要是 true \/ false/, 'B7s whenUnavailable 不是布尔'],
   ];
   for (const [ovs, re, what] of ruleErrs) throws(() => rulesOf(N0, ovs), re, what);
@@ -203,8 +222,13 @@ try {
   eq([d.intentModel, d.intentRuleId, d.crossModel, d.allowedProviders, d.night, d.nightApplied, d.orderedModels], [GLM, 'requested-model', false, null, 0, false, [GLM]], 'B10 白天午休：没有会话的 glm 请求按请求的模型走主站，不跨模型');
   d = await resolve({ now: at('10:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('10:00:00')), body: bodyOf(FRESH) });
   eq([d.intentModel, d.intentRuleId, d.crossModel, d.fromModel, d.deferred], [GLM, 'weekday-peak', true, FLASH, undefined], 'B11 工作日 10:00 新会话要 flash：时段分流到 glm（跨模型），安全点直接过');
-  d = await resolve({ now: at('10:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('10:00:00')), body: bodyOf(FRESH), force: { model: GLM, as: GLM, at: at('09:00:00') } });
-  eq([d.intentModel, d.intentRuleId, d.forced], [GLM, 'manual-force', GLM], 'B12 手动强制优先于时段分流（manual-force 900 > weekday-peak 700）');
+  const KIMI = 'kimi-k3';
+  d = await resolve({ now: at('10:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('10:00:00')), body: bodyOf(FRESH), force: { model: KIMI, as: KIMI, at: at('09:00:00') } });
+  eq([d.intentModel, d.intentRuleId, d.forced], [GLM, 'weekday-peak', KIMI], 'B12 高峰期新会话：高峰分流（900）排在手动指定（800）前面 → glm（记录里仍记着这个会话强制的是 kimi，强制没有丢）');
+  d = await resolve({ now: at('13:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('13:00:00')), body: bodyOf(FRESH), force: { model: KIMI, as: KIMI, at: at('12:00:00') } });
+  eq([d.intentModel, d.intentRuleId, d.forced], [KIMI, 'manual-force', KIMI], 'B12b 午休（不在高峰窗里）：高峰规则不匹配，手动指定照常生效 → kimi（manual-force）');
+  d = await resolve({ now: at('10:00:00'), requested: KIMI, hasSession: true, session: mkSession(at('10:00:00')), body: bodyOf(FRESH), force: { model: FLASH, as: FLASH, at: at('09:00:00') } });
+  eq([d.intentModel, d.intentRuleId], [FLASH, 'manual-force'], 'B12c 高峰期请求的是 kimi（不是 Flash 会话）：高峰规则不匹配，手动指定 flash 照常生效');
   const boundFlash = mkSession(at('14:06:00'), { [FLASH]: mkB(FLASH, 'opencode') });
   d = await resolve({ now: at('14:06:00'), requested: FLASH, hasSession: true, session: boundFlash, body: bodyOf(LOOP_OPEN) });
   eq([d.intentModel, d.intentRuleId, d.crossModel, d.deferred, d.midLoop], [FLASH, 'existing-binding', false, { ruleId: 'weekday-peak', reason: 'history' }, true], 'B13 工具循环中想时段分流到 glm、没验证过：这次退回原绑定 flash，等安全点（deferred.reason = history）');
@@ -226,13 +250,20 @@ try {
   d = await resolve({ now: at('23:00:01'), hasSession: true, session: boundGlm, body: bodyOf(LOOP_DONE) });
   eq([d.intentModel, d.nightApplied, d.grace, d.pendingSwitch], [FLASH, true, null, null], 'B20 老会话到了安全点：宽限不用等，立即按夜间规则改发 flash');
   d = await resolve({ now: at('23:05:00'), hasSession: true, session: boundGlm, body: bodyOf(LOOP_OPEN) });
-  eq([d.intentModel, d.nightApplied, d.grace, d.reason], [FLASH, true, null, '夜间规则'], 'B21 23:05:00 整（宽限到期）：不再宽限，按夜间规则改发 flash');
+  eq([d.intentModel, d.nightApplied, d.grace, d.reason, d.forcedByDeadline], [FLASH, true, null, '夜间规则，强制切换', true], 'B21 23:05:00 整（宽限到期）：不再宽限，按夜间规则改发 flash —— 工具循环中也不等（forcedByDeadline：handle 发送前的 crossCheck 只越过"等安全点 / 没验证过"两道门槛）');
+  eq(d.switchPolicy, { ruleId: 'night-switch', priority: 1000, idleMinutes: 0, deadline: startN + 300000, forcedByDeadline: true }, 'B21b switchPolicy：哪条规则、优先级、空闲门槛、截止时刻（= 窗口开始 + 300 秒，同一个窗口里不随请求重置）');
+  d = await resolve({ now: at('23:05:00'), hasSession: true, session: boundGlm, body: bodyOf(LOOP_OPEN), snap: mkSnap({ policy: 'strict' }) });
+  eq([d.intentModel, d.forcedByDeadline], [FLASH, true], 'B21c strict 模式下到了截止同样强制：夜间原上游已经不准发，不留"等安全点"的余地');
   d = await resolve({ now: at('23:04:59.999'), hasSession: true, session: boundGlm, body: bodyOf(LOOP_OPEN) });
   eq([d.intentModel, d.grace && d.grace.until], [GLM, startN + 300000], 'B22 23:04:59.999 还在宽限里');
   d = await resolve({ now: at('23:00:01'), hasSession: true, session: mkSession(at('23:00:01'), { [GLM]: mkB(GLM, 'new-api', { since: startN }) }), body: bodyOf(LOOP_OPEN) });
   eq([d.intentModel, d.grace], [FLASH, null], 'B23 绑定不是在窗口开始前确认的（since = 23:00:00）：不享受宽限');
   d = await resolve({ now: at('23:00:01'), hasSession: true, session: mkSession(at('23:00:01'), { [GLM]: mkB(GLM, 'new-api', { since: startN - 1000, trusted: false }) }), body: bodyOf(LOOP_OPEN) });
   eq([d.intentModel, d.grace], [FLASH, null], 'B24 不可信的绑定（trusted = false）：不享受宽限');
+  d = await resolve({ now: at('23:00:30'), hasSession: true, session: mkSession(at('23:00:30')), body: bodyOf(LOOP_OPEN) });
+  eq([d.intentModel, d.nightApplied, d.grace, d.pendingSwitch, d.forcedByDeadline], [FLASH, true, null, null, true], 'B24b 夜里才来的会话（没有窗口开始前的绑定）在工具循环中：没有宽限，立即按夜间规则改发 flash（新会话不宽限）');
+  d = await resolve({ now: at('10:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('10:00:00')), body: bodyOf(FRESH) });
+  eq([d.intentRuleId, d.forcedByDeadline, d.switchPolicy], ['weekday-peak', false, null], 'B24c 普通的时段分流不带 forced：工具循环中的让步照旧（夜间例外不会全局放开）');
   d = await resolve({ now: at('23:00:00'), hasSession: false, body: bodyOf(FRESH), snap: mkSnap({ fallbacks: { [GLM]: [FLASH], [FLASH]: ['minimax-m4'] } }) });
   eq(d.orderedModels, [FLASH], 'B25 兜底链不能放宽夜间白名单：flash 的兜底 minimax-m4（只配了主站）夜间不进候选');
   d = await resolve({ now: at('12:30:00'), requested: 'minimax-m4', body: bodyOf(FRESH), snap: mkSnap({ fallbacks: { 'minimax-m4': [GLM, 'kimi-k3'] } }) });
@@ -244,6 +275,60 @@ try {
   eq([d.restore, d.reason, d.intentModel, d.intentRuleId, d.crossModel, d.currentModel], [true, '夜间结束，恢复原来的模型', GLM, 'existing-binding', false, GLM], 'B27 夜间迁到 flash 的会话：窗口结束后的第一个安全点恢复原来的绑定（glm），说明"夜间结束，恢复原来的模型"');
   d = await resolve({ now: at('09:00:10', 18), hasSession: true, session: nightMig, body: bodyOf(LOOP_OPEN) });
   eq([d.restore, d.intentModel, d.intentRuleId], [false, FLASH, 'existing-binding'], 'B28 夜里迁走的会话早上还在工具循环中：留在 flash（不在循环里反向切回主站）');
+  // ---- 2026-12-17b：迁移策略 evaluateSwitchPolicy、按规则的空闲门槛、双向兜底不循环 ----
+  const PEAK = mkSnap().rules.intent.find(r => r.id === 'weekday-peak'), NIGHT = mkSnap().rules.intent.find(r => r.id === 'night-switch'), PW = PEAK.match.timeWindows[0];
+  const pol = (rule, hm, extra = {}) => MR.evaluateSwitchPolicy(rule, { now: at('10:00:00'), hasBinding: true, active: 0, lastCompleted: at(hm), win: PW, ...extra });   // 现在 10:00，最后一次请求结束在 hm
+  let p1 = pol(PEAK, '09:59:00');
+  eq([p1.idleMs, p1.idleOk, p1.idleMinutes, p1.deadline, p1.forcedByDeadline], [60000, false, 10, 0, false], 'B30 evaluateSwitchPolicy：高峰规则 idleMinutes = 10，空闲 60 秒不够；没有强制截止');
+  p1 = pol(PEAK, '09:50:00');
+  eq([p1.idleMs, p1.idleOk], [600000, true], 'B30b 空闲等于阈值即满足（600 秒）');
+  p1 = pol(PEAK, '09:49:59.001');
+  eq([p1.idleMs, p1.idleOk], [600999, true], 'B30c 600.999 秒够');
+  p1 = pol(PEAK, '09:50:00.001');
+  eq([p1.idleMs, p1.idleOk], [599999, false], 'B30d 599.999 秒不够（按毫秒比，不取整）');
+  p1 = pol(PEAK, '08:00:00', { active: 1 });
+  eq([p1.idleMs, p1.idleOk], [null, false], 'B30e 在途（active > 0）的会话不算空闲：持续运行再久也不主动迁');
+  p1 = pol(PEAK, '10:00:00', { hasBinding: false, lastCompleted: 0 });
+  eq([p1.idleMs, p1.idleOk], [null, true], 'B30f 没有绑定（新会话）：不看空闲，idleOk = true');
+  p1 = MR.evaluateSwitchPolicy(NIGHT, { now: at('23:04:59.999'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN + 300000, false], 'B31 夜间规则的截止 = 窗口开始 + 300 秒；截止前 1ms 还没到');
+  p1 = MR.evaluateSwitchPolicy(NIGHT, { now: at('23:05:00'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN + 300000, true], 'B31b 23:05:00 整：到了截止');
+  p1 = MR.evaluateSwitchPolicy(NIGHT, { now: at('23:02:00'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN + 300000, false], 'B31c 同一个窗口里截止不随请求重置（23:02 看到的截止和 23:04:59 一样）');
+  p1 = MR.evaluateSwitchPolicy(NIGHT, { now: at('08:00:00', 18), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN + 300000, true], 'B31d 跨零点：次日 08:00 的截止还是前一晚 23:05');
+  p1 = MR.evaluateSwitchPolicy({ ...NIGHT, switch: { ...NIGHT.switch, forceAfterSeconds: 0 } }, { now: at('23:00:00'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN, true], 'B31e forceAfterSeconds = 0：规则一生效（23:00:00）就强制');
+  p1 = MR.evaluateSwitchPolicy({ ...NIGHT, switch: { ...NIGHT.switch, forceAfterSeconds: 30 } }, { now: at('23:00:29.999'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq([p1.deadline, p1.forcedByDeadline], [startN + 30000, false], 'B31f 自定义 30 秒：23:00:29.999 还没到');
+  p1 = MR.evaluateSwitchPolicy({ ...NIGHT, switch: { ...NIGHT.switch, forceAfterSeconds: 30 } }, { now: at('23:00:30'), hasBinding: true, active: 0, lastCompleted: 0, win: NW });
+  eq(p1.forcedByDeadline, true, 'B31g 自定义 30 秒：23:00:30 整强制');
+  p1 = MR.evaluateSwitchPolicy(PEAK, { now: at('10:00:00'), hasBinding: true, active: 0, lastCompleted: 0, win: PW });
+  eq([p1.deadline, p1.forcedByDeadline], [0, false], 'B31h 高峰规则 forceAfterSeconds = null：永不强制');
+  // 空闲门槛按规则自己的 switch.idleMinutes（M20）：覆盖成 2 分钟 → 119 秒不迁、120 秒迁；覆盖成 0 → 不要求等待，但仍然要是安全点
+  const boundAt = (idleMs, snap) => ({ now: at('10:00:00'), requested: FLASH, hasSession: true, session: mkSession(at('10:00:00'), { [FLASH]: mkB(FLASH, 'opencode', { since: at('08:00:00') }) }, { lastCompleted: at('10:00:00') - idleMs }), body: bodyOf(LOOP_DONE), snap });
+  const snap2 = mkSnap({ overrides: [{ id: 'weekday-peak', switch: { idleMinutes: 2 } }] }), snap0 = mkSnap({ overrides: [{ id: 'weekday-peak', switch: { idleMinutes: 0 } }] });
+  d = await resolve(boundAt(119000, snap2));
+  eq([d.intentModel, d.intentRuleId], [FLASH, 'existing-binding'], 'B32 门槛改成 2 分钟：既有 Flash 会话空闲 119 秒、在安全点 → 不迁');
+  d = await resolve(boundAt(120000, snap2));
+  eq([d.intentModel, d.intentRuleId, d.crossModel], [GLM, 'weekday-peak', true], 'B32b 门槛改成 2 分钟：空闲 120 秒整、在安全点 → 迁到 glm');
+  d = await resolve(boundAt(1000, snap0));
+  eq([d.intentModel, d.intentRuleId], [GLM, 'weekday-peak'], 'B32c 门槛改成 0：空闲 1 秒、在安全点 → 迁到 glm');
+  d = await resolve({ ...boundAt(3600000, snap0), body: bodyOf(LOOP_OPEN) });
+  eq([d.intentModel, d.intentRuleId, d.deferred?.reason], [FLASH, 'existing-binding', 'history'], 'B32d 门槛改成 0、但还在工具循环里：仍然等安全点（0 只是不要求等待，不是绕过安全点）');
+  d = await resolve(boundAt(120000, mkSnap()));
+  eq([d.intentModel, d.intentRuleId], [FLASH, 'existing-binding'], 'B32e 默认门槛 10 分钟没被别的规则的覆盖带动：空闲 120 秒不迁（每个规则各算各的）');
+  // 双向兜底（M09 的路由部分）：glm → kimi、kimi → glm 可以同时配；一次请求的候选里每个模型最多出现一次，不会 A → B → A
+  const both = mkSnap({ fallbacks: { [GLM]: [KIMI], [KIMI]: [GLM] } });
+  d = await resolve({ now: at('12:30:00'), requested: GLM, body: bodyOf(FRESH), snap: both });
+  eq([d.orderedModels, d.fallbacks.map(f => [f.model, f.kinds])], [[GLM, KIMI], [[KIMI, ['any']]]], 'B33 双向配置下请求 glm：候选 glm → kimi，只有两个');
+  d = await resolve({ now: at('12:30:00'), requested: KIMI, body: bodyOf(FRESH), snap: both });
+  eq(d.orderedModels, [KIMI, GLM], 'B33b 双向配置下请求 kimi：候选 kimi → glm（不顺着链再拼回 kimi）');
+  d = await resolve({ now: at('12:30:00'), requested: 'minimax-m4', body: bodyOf(FRESH), snap: mkSnap({ fallbacks: { 'minimax-m4': [GLM, FLASH, KIMI, GLM], [FLASH]: [KIMI] } }) });
+  eq(d.orderedModels, ['minimax-m4', GLM, FLASH, KIMI], 'B33c 链里出现过的模型不重复进候选（glm 写了两次只算一次）');
+  d = await resolve({ now: at('12:30:00'), requested: GLM, body: bodyOf(FRESH), snap: mkSnap() });
+  eq(d.orderedModels, [GLM], 'B33d 没配兜底链的模型（如去掉旧链的 minimax-m4、或这里的 glm）只有自己一层');
   // ================= C ProviderRouter =================
   console.log('=== C ProviderRouter ===');
   let prNow = at('12:00:00');
@@ -629,12 +714,17 @@ try {
     [{ retry_waits_ms: [-1] }, /retry_waits_ms/, 'H4k 退避毫秒数不能为负'],
     [{ routing_rules: {} }, /routing_rules/, 'H4l routing_rules 不是数组'],
     [{ model_capabilities: [] }, /model_capabilities/, 'H4m model_capabilities 不是对象'],
-    [{ fallbacks: { a: ['b'], b: ['a'] } }, /成环/, 'H4n 兜底链成环'],
+    [{ fallbacks: { a: ['b', 'a'] } }, /不能指向自己/, 'H4n 兜底链不能指向自己'],
+    [{ fallbacks: { a: ['b', 'B'] } }, /重复/, 'H4n2 兜底链里归一后重复的候选（b 和 B）拒绝'],
+    [{ fallbacks: { 'GLM-5.4[1m]': ['glm-5.4'] } }, /不能指向自己/, 'H4n3 带后缀的键归一后和候选同名 = 指向自己'],
     [{ fallback_error_pattern: '(' }, /fallback_error_pattern/, 'H4o 非法正则'],
     [{ recent_page_pass_sha256: 'abc' }, /recent_page_pass_sha256/, 'H4p 口令哈希不是 64 位十六进制'],
     [{ night_opencode_enabled: 'yes' }, /night_opencode_enabled/, 'H4q 布尔项写成了字符串'],
   ];
   for (const [cc, re, what] of cfgErrs) throws(() => CS.validateConfig(cc), re, what);
+  const fb2 = CS.validateConfig({ fallbacks: { 'GLM-5.4': 'kimi-k3', 'kimi-k3': ['glm-5.4'], 'MiniMax-M3.1-Flash': ['glm-5.3-flash'] } });
+  eq([fb2.fallbacks['glm-5.4'], fb2.fallbacks['kimi-k3'], fb2.fallbacks['minimax-m3.1-flash'], fb2.warnings.length], [['kimi-k3'], ['glm-5.4'], ['glm-5.3-flash'], 0], 'H4n4 双向兜底（glm-5.4 ↔ kimi-k3）合法：2026-12-17b 起不再当成环；值保留上游那边的写法');
+  eq(Object.keys(CS.validateConfig({ fallbacks: {} }).fallbacks), [], 'H4n5 fallbacks 里不写 minimax-m4 = 它没有兜底链（模型本身照常能请求、照常换 key）');
   eq(CS.validateConfig({ persist_interval_s: 1 }).persist_interval_s, 300, 'H5 persist_interval_s = 1（小于 2）→ 用默认 300');
   eq(CS.parseCli(['--port=123', '--retry-waits=10,20', '--night-opencode-enabled=false', '--fallbacks=a:b,c:d1:d2', '--night_providers=opencode,commandcode']), { port: 123, retry_waits_ms: [10, 20], night_opencode_enabled: false, fallbacks: { a: 'b', c: ['d1', 'd2'] }, night_providers: ['opencode', 'commandcode'] }, 'H6 parseCli：--key=value，- 当 _，--retry-waits 简写，布尔 false，列表');
   const tmp = path.join(sb.dir, 'cfg'); fs.mkdirSync(tmp, { recursive: true });
@@ -769,7 +859,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这八个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-17a', '2026-12-17a'], 'J2b buildOf 从入口读出当前版本号（2026-12-17a）');
+  eq([buildOf(), buildIdEntry], ['2026-12-17b', '2026-12-17b'], 'J2b buildOf 从入口读出当前版本号（2026-12-17b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

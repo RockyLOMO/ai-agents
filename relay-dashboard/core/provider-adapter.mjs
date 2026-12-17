@@ -67,13 +67,13 @@ export const RE = {
   group: /分组\s*(\S+?)\s*下模型|under\s+group\s+(\S+)/i,
   quota: /额度|quota|请求数限制|rate.?limit|速率限制|频率/i,   // KEY_PATTERN 命中的报文里，哪些是"这个 key 的额度 / 频率限额"（令牌无效、被封、没权限、没渠道不算额度限制）
   code: /\[(\d{4})\]| \((\d{4})\)/,
-  peakGlm: /1308|quota|限额|额度|rate.?limit/i,           // 时段分流到 GLM 的会话：GLM 上的额度类 429（兜底回 Flash 用）
+  peakGlm: /1308|quota|限额|额度|rate.?limit/i,           // 时段分流到 GLM 的会话：GLM 上的额度类 429（2026-12-17b 起入口不再传 peakGlm —— "退回 Flash"特例已停用，额度类错误只看 fallback_error_pattern；这个开关留在 RE 里给分类测试用）
   streamReject: /json|请求体|request body|media type|length required|chunked/i,
   gzipReject: /json|请求体|request body|media type/i,
 };
 export const KEY_INVALID_MS = 60 * 60e3, KEY_BANNED_MS = 30 * 60e3, KEY_NOMODEL_MS = 30 * 60e3;
 // 一次上游应答 → 结论。o = { status, body（已读完的报错原文，字符串）, pooled（是不是池子出的 key）, primary（是不是主站）, fbOn（这个请求能不能兜底 / 换 key）,
-//        peakGlm（时段分流到 GLM 的请求）, patterns: { KEY, FB }（两份配置的正则）, now, cooldownMs, coolUntil(body, now) }
+//        peakGlm（时段分流到 GLM 的请求；2026-12-17b 起入口不再传）, patterns: { KEY, FB }（两份配置的正则）, now, cooldownMs, coolUntil(body, now) }
 // 返回 AttemptResult：kind ∈ concurrent / key / key-invalid / no-channel / key-limit / model-quota / pass；
 //   scope = 这次失败该记在谁头上（key / key-model）；until = 冷却到期；quotaRecord = 要不要记进"额度限制"（'key' / 'quota'）；reason = 最近记录里的说明
 export function classifyError(o) {

@@ -1,7 +1,8 @@
 // 本地假上游、独立时钟和内存会话，不连接真实服务。
 // 2026-12-17 起的语义（实施计划 5.2 / 5.4）：跨模型只在安全点做（上一轮已经结束、最后一条是用户的新输入）；工具循环中一律不跨（没验证过的适配不开）。
-// 空闲时长只是"既有 Flash 会话要不要迁到 GLM"的辅助条件，不再是理由（禁止只因空闲 10 分钟跨模型）；被 GLM 全池限额挤到 Flash 的会话到了安全点自己回 GLM；
+// 空闲时长只是"既有 Flash 会话要不要迁到 GLM"的辅助条件，不再是理由（禁止只因空闲 10 分钟跨模型）；被 GLM 全池限额挤到兜底模型的会话到了安全点自己回 GLM（2026-12-17b 起：不再特殊退回 Flash，按配置里的普通兜底链走 glm-5.4 → kimi-k3，Flash 一次都不发）；
 // 路由里的会话上限是 session_max（默认 10000）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
+// 2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800 > 已有绑定 700；空闲阈值是 weekday-peak 规则自己的 switch.idleMinutes（旧配置 claude_session_idle_minutes 编译进去）。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -11,7 +12,7 @@ import { FRESH, ADMIN_AUTH, adminConfig, fakeClock, freePort, health, readBody, 
 withAdminAuth();                                            // 这一套里零散的 fetch(...)：管理路径自动带上口令（2026-12-17 起管理端点一律要口令）
 
 const sb = sandbox('relay-sessions', { entryName: 'proxy.mjs' });
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', hits = [];
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', hits = [];
 const mock = await serve(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) { req.resume(); res.end('{}'); return; }
   const { json: body } = await readBody(req);
@@ -27,11 +28,11 @@ const mock = await serve(async (req, res) => {
 });
 const port = await freePort(), relay = 'http://127.0.0.1:' + port;
 const clock = fakeClock(sb.write), setTime = clock.set;
-const config = { upstream: mock.url, port, max_concurrent: 2, claude_session_routing: true, night_opencode_enabled: false, retry_waits_ms: [],   // 夜间规则关着（2026-12-16h 起默认开着；这一套把假时钟拨到过 08:59）
+const config = { upstream: mock.url, port, max_concurrent: 2, claude_session_routing: true, night_opencode_enabled: false, retry_waits_ms: [], fallback_error_pattern: '1308', fallbacks: { 'glm-5.4': [kimi] },   // GLM 的额度错误算兜底错误、GLM → Kimi 一条普通兜底链（2026-12-17b：高峰分流的 GLM 额度耗尽不再特殊退回 Flash）   // 夜间规则关着（2026-12-16h 起默认开着；这一套把假时钟拨到过 08:59）
   key_pool_file: sb.write('main.json', { keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] }),
   model_upstreams: { opencode: { base_url: mock.url + '/go', models: [flash], token_file: sb.write('go.token', 'alternate-1234') } }, ...adminConfig() };
 sb.write('relay-proxy.config.json', config);
-let child, held, failed = false;
+let child, held, failed = false, poolSize = 1;                // poolSize = 主站 key 池里现在有几把 key（兜底到 Kimi 时用哪把由池子按权重选，只断言它在池子里）
 const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { connection: 'close' } })).json();
 async function start() {
   child = spawn(process.execPath, [...clock.args, sb.script], { windowsHide: true, stdio: 'inherit' });
@@ -46,6 +47,7 @@ const old = [...fresh, { role: 'assistant', content: 'ok' }, { role: 'user', con
 const done = [...old, { role: 'assistant', content: 'done' }, { role: 'user', content: 'next question' }];                                              // 安全点：这一轮已经结束，最后一条是用户的新输入
 const sha12 = id => createHash('sha256').update(id).digest('hex').slice(0, 12);
 async function call(id, expected, { messages = fresh, agent = 'claude-cli/2.1.347 (external, sdk-cli)', count = false, extra = {}, status = 200, encode = JSON.stringify } = {}) {
+  const onMain = expected !== flash;                   // glm-5.4 / kimi-k3 走主站（New API 的 key 池）；Flash 走 OpenCode
   const req = { model: flash, messages, ...extra };
   const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: {
     'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {})
@@ -53,11 +55,11 @@ async function call(id, expected, { messages = fresh, agent = 'claude-cli/2.1.34
   const text = await res.text(); await delay(30);
   assert.equal(res.status, status, 'HTTP ' + res.status + ' ' + text.slice(0, 300) + ' | 最近的上游请求 ' + JSON.stringify(hits.slice(-3).map(h => [h.uri, h.auth, Object.assign({}, h.body, { messages: h.body.messages.length + ' 条消息，最后一条 ' + h.body.messages.at(-1).role })])));
   const hit = extra.hold ? hits.find(h => h.body.hold) : hits.at(-1);
-  assert.equal(res.headers.get('x-relay-proxy-upstream'), expected === glm ? 'new-api' : 'opencode');
+  assert.equal(res.headers.get('x-relay-proxy-upstream'), onMain ? 'new-api' : 'opencode');
   assert.deepEqual(hit.body, { ...req, model: expected });
-  if (!config.model_upstreams.opencode.key_pool_file) assert.equal(hit.auth, expected === glm ? 'Bearer main-1234' : 'Bearer alternate-1234', '上游收到的凭证：' + JSON.stringify(hits.slice(-3)));
-  if (expected === glm) assert.match(hit.api, /^main-12(3[4-9]|4[0-2])$/); else assert.equal(hit.api, undefined);
-  assert.equal(hit.uri, (expected === glm ? '' : '/go') + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true');
+  if (!config.model_upstreams.opencode.key_pool_file) { if (onMain && poolSize > 1) assert.match(hit.auth, /^Bearer main-(123[4-9]|124[0-2])$/, '上游收到的凭证（9 把 key 的池子里的任意一把）：' + hit.auth); else assert.equal(hit.auth, onMain ? 'Bearer main-1234' : 'Bearer alternate-1234', '上游收到的凭证：' + JSON.stringify(hits.slice(-3))); }
+  if (onMain) assert.match(hit.api, /^main-12(3[4-9]|4[0-2])$/); else assert.equal(hit.api, undefined);
+  assert.equal(hit.uri, (onMain ? '' : '/go') + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true');
 }
 try {
   setTime('08:59'); await start();
@@ -108,15 +110,22 @@ try {
   for (const day of [14, 15, 16, 17, 18, 19, 20]) { setTime('10:00', day); await call(randomUUID(), day < 19 ? glm : flash); }
   setTime('09:30', 21);
   const denied = randomUUID(), sent = hits.length;
-  await call(denied, flash, { extra: { deny: true, big: 'q'.repeat(60000) } });
-  assert.deepEqual(hits.slice(sent).map(h => h.model), [glm, flash]);
-  await call(denied, flash, { messages: old });                                    // GLM 还在限额里：工具循环中的这一条照样由 Flash 答
+  await call(denied, kimi, { extra: { deny: true, big: 'q'.repeat(60000) } });      // 高峰里的新会话 → 分流到 GLM；GLM 回额度错误：同一个 key 池试完了按普通兜底链走 Kimi（2026-12-17b：不再退回 Flash）
+  assert.deepEqual(hits.slice(sent).map(h => h.model), [glm, kimi]);
+  assert.deepEqual(hits.slice(sent).map(h => h.uri), ['/v1/messages?beta=true', '/v1/messages?beta=true'], '两次都发主站（Kimi 也在 New API 的 key 池上）');
+  { const st0 = await state(), s0 = st0.sessions.find(s => s.id === sha12(denied));
+    assert.deepEqual([s0.model, s0.upstream, st0.recent[0].model, st0.recent[0].via, st0.recent[0].upstream, st0.recent[0].requested], [kimi, 'new-api', glm, kimi, 'new-api', flash], 'Kimi 接管：会话记实际应答的 Kimi（同一个会话 ID，统计接着记）；最近记录 model = 规则想要的 GLM、via = 实际答话的 Kimi'); }
+  await call(denied, kimi, { messages: old });                                     // 工具循环中的这一条由正在答话的 Kimi 接着答（不在工具循环里换模型，也不去试还在限额里的 GLM）
   assert.equal(hits.length, sent + 3);
   setTime('10:01', 21);
-  await call(denied, flash, { messages: old });                                    // 空闲 30 分钟也不在工具循环中回 GLM
+  await call(denied, kimi, { messages: old });                                     // 空闲 30 分钟也不在工具循环中回 GLM
   assert.equal(hits.length, sent + 4);
-  await call(denied, glm, { messages: done });                                     // 到了安全点：回到时段分流想要的 GLM
+  await call(denied, glm, { messages: done });                                     // 到了安全点：回到时段分流想要的 GLM（限额已过）
   assert.equal(hits.length, sent + 5);
+  {
+    const sRow = (await state()).sessions.find(s => s.id === sha12(denied)), last = (await state()).recent[0];
+    assert.deepEqual([sRow.model, sRow.upstream, last.model, last.upstream, last.requested], [glm, 'new-api', glm, 'new-api', flash], '接管期间记的是实际应答的模型 / 上游，回到 GLM 以后绑定跟着更新');
+  }
   const before = hits.length; await call(null, flash, { extra: { force429: true }, status: 429 });
   assert.equal(hits.length, before + 1);
   const d = await state();
@@ -129,7 +138,7 @@ try {
   assert.ok(!JSON.stringify(d).includes('alternate-1234'));
   await stop();
   const many = Array.from({ length: 9 }, (_, i) => ({ key: 'main-' + (1234 + i), group: 'a', weight: i === 0 ? 1 : 10 }));
-  sb.write('main.json', { keys: many, allow: ['client'] });
+  sb.write('main.json', { keys: many, allow: ['client'] }); poolSize = many.length;
   await start();
   const partial = hits.length;
   await call(randomUUID(), glm, { extra: { partial: true } });
@@ -137,12 +146,13 @@ try {
   assert.ok(hits.slice(partial).every(h => h.model === glm));
   setTime('11:01', 21);
   const all = hits.length;
-  await call(randomUUID(), flash, { extra: { deny: true } });
-  assert.deepEqual(hits.slice(all).map(h => h.model), [...Array(9).fill(glm), flash]);
+  await call(randomUUID(), kimi, { extra: { deny: true } });                        // 高峰里的新会话：GLM 在 9 把 key 上都回额度错误 → 同模型 key 池试完，再按兜底链走 Kimi
+  assert.deepEqual(hits.slice(all).map(h => h.model), [...Array(9).fill(glm), kimi]);
   assert.equal(new Set(hits.slice(all, all + 9).map(h => h.auth)).size, 9);
+  assert.ok(!hits.slice(all).some(h => h.model === flash), "Flash 一次都不发（2026-12-17b 起没有特殊回退）");
   const quotaState = await state();
   assert.equal(quotaState.usage.upstreams[0].quotaErrors, 17);
-  assert.equal(quotaState.recent[0].upstream, 'opencode');
+  assert.deepEqual([quotaState.recent[0].upstream, quotaState.recent[0].model, quotaState.recent[0].via, quotaState.recent[0].requested], ['new-api', glm, kimi, flash], '最近记录：请求的是 Flash、按分流规则该用 GLM、实际是 Kimi 在 New API 上答的话');
   await stop();
   const goFile = sb.write('other.json', { keys: [{ key: 'alternate-1234', group: 'a' }, { key: 'alternate-2345', group: 'b' }], group_weights: { a: 1, b: 3 } });
   config.model_upstreams.opencode = { base_url: mock.url + '/go', models: [flash], key_pool_file: goFile };
@@ -207,6 +217,6 @@ try {
   assert.ok((await sessionsPage()).includes('共 3 个（上限 10000'), '上限恢复成默认 10000 以后标题跟着变');
   await call(oldest, flash, { messages: old });                                      // 被淘汰的会话再来：绑定没了，带历史的请求不算新会话（工具循环中也不会被切走）→ 走 Flash
   await call(oldest, flash, { messages: done });                                     // 到了安全点也不切：没有绑定的会话只在"新会话"时才分到 GLM
-  console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota return + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');
+  console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota in peak: GLM → Kimi by the ordinary chain (no Flash retreat, 2026-12-17b; Kimi takeover recorded on the same session) + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');
 } catch (e) { failed = true; throw e; }                                    // 没过时留着目录看日志
 finally { await stop(); await mock.close(); if (failed) console.error('sandbox: ' + sb.dir); else sb.rm(); }

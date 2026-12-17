@@ -8,7 +8,9 @@ import path from 'node:path';
 export const DEFAULTS = Object.freeze({
   recent_refresh_s: 10,                                          // 查询页面自动刷新间隔（秒）
   night_opencode_enabled: true, night_opencode_from: '23:00', night_opencode_to: '08:59',   // 夜间规则的开关和时段（to 那一分钟算在内；归一后是 09:00 不含）
-  night_switch_grace_seconds: 300, night_model: 'deepseek-v4.1-flash',   // 夜间宽限（0 ~ 600 秒）和夜间改用的模型
+  // 夜间宽限（0 ~ 600 秒）= 夜间规则 night-limit / night-switch 的 switch.forceAfterSeconds；夜间改用的模型。routing_rules 里显式改了那两条规则的 forceAfterSeconds 时以规则为准（见入口 compile）
+  night_switch_grace_seconds: 300, night_model: 'deepseek-v4.1-flash',
+  // claude_session_idle_minutes = 高峰规则 weekday-peak 的 switch.idleMinutes（既有 Flash 会话空闲满这么多分钟、而且到了安全点才迁到 GLM）；routing_rules 里显式改了同样以规则为准
   claude_session_routing: false, claude_session_force: true, claude_session_idle_minutes: 10,
   key_pick: 'session-sticky', key_hold_seconds: 300,             // 组内选 key 的策略；sticky 的保持时长
   session_max: 10000, session_ttl_minutes: 4320,                 // 路由里的会话最多留多少个、多久没活动算过期（和 recent_page_count 无关）
@@ -107,18 +109,25 @@ export function validateConfig(c) {
   regex('key_error_pattern', 'invalid token|无效的令牌|令牌已过期|令牌额度|用户额度|预付费额度|已被封禁|请求数限制|速率限制|rate.?limit|无权访问|无权使用|无可用渠道|token (?:has been |is )?expired|insufficient (?:token|user|pre-?paid) quota|(?:has been |is )banned|no permission|access denied|no available channel|model_not_found|no access to model');
   try { n.FB_PATTERN = new RegExp(n.fallback_error_pattern); } catch (e) { throw Error('invalid fallback_error_pattern（不是合法的正则表达式：' + e.message + '）'); }
   try { n.KEY_PATTERN = new RegExp(n.key_error_pattern, 'i'); } catch (e) { throw Error('invalid key_error_pattern（不是合法的正则表达式：' + e.message + '）'); }
-  // ---- 兜底链：{ "模型": "下一个" | ["下一个", …] }，键归一成小写、值统一成数组；不能成环 ----
+  // ---- 兜底链：{ "模型": "下一个" | ["下一个", …] }，键归一成小写、值统一成数组。每个模型的那一项是有序、有限的"直接候选"：名字非空、不指向自己、归一后不重复。
+  //      不顺着链往下拼别的模型的链，所以 glm-5.4 → kimi-k3 和 kimi-k3 → glm-5.4 可以同时写（双向兜底）；一次请求里每个模型最多走一遍（不会 A → B → A）由 ModelRouter / 入口保证
+  //      （2026-12-17b 以前这里把双向写成当成"成环"拒掉）
   const fb = c.fallbacks;
   if (fb !== undefined && fb !== null && !isObj(fb)) throw Error('fallbacks 要是一个对象：{ "模型": ["兜底模型", …] }');
+  const fbName = s => String(s).trim().toLowerCase().replace(/\[[^\]]*\]$/, '');   // 和 model-router 的 canon 是同一个写法（这里不 import 它：config-store 不认识模型规则）
   n.fallbacks = {};
   for (const [k, v] of Object.entries(fb || {})) {
     const chain = Array.isArray(v) ? v : [v];
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
+    const src = fbName(k), seen = new Set();
+    for (const x of chain) {
+      const m = fbName(x);
+      if (m === src) throw Error('invalid fallbacks.' + k + '（兜底链不能指向自己）');
+      if (seen.has(m)) throw Error('invalid fallbacks.' + k + '（兜底模型 ' + m + ' 重复了）');
+      seen.add(m);
+    }
     n.fallbacks[k.trim().toLowerCase()] = chain.map(x => x.trim());
   }
-  const seenAt = new Map();
-  const walk = (m, trail) => { if (trail.includes(m)) throw Error('invalid fallbacks（兜底链成环了：' + [...trail.slice(trail.indexOf(m)), m].join(' → ') + '）'); if (seenAt.has(m)) return; seenAt.set(m, 1); for (const nx of n.fallbacks[m] || []) walk(nx.toLowerCase(), [...trail, m]); };   // 先查当前路径再查全局：全局访问过不等于不在环上
-  for (const k of Object.keys(n.fallbacks)) walk(k, []);
   n.fallback_force = c.fallback_force === undefined || c.fallback_force === null ? [] : (Array.isArray(c.fallback_force) ? c.fallback_force : [c.fallback_force]).map(x => String(x).trim().toLowerCase());
   if (n.fallback_force.some(x => !x)) throw Error('invalid fallback_force');
   // ---- 查询页面 / 落盘 ----

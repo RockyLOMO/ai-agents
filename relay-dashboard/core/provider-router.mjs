@@ -21,6 +21,8 @@ export class ProviderRouter {
     return out;
   }
   // 夜间硬准入。grace = { provider, model, trusted, since }（会话在窗口开始前确认过的、不在名单里的绑定）；没宽限就只认名单里的 provider。
+  // night.graceMs 就是夜间规则 night-limit / night-switch 的 switch.forceAfterSeconds（编译后只有这一个值，三条地方 —— 规则评估、这里、入口 —— 用的是同一个数）；
+  // 宽限只到 windowStart + graceMs 为止，之后无论会话在不在工具循环里都不再放行（能不能切过去由 ModelRouter 的 forcedByDeadline 决定，这里只管"原上游还能不能发"）
   // 返回 { ok: true } 或 { ok: false, reason, until }（until = 这条限制什么时候解除，给 Retry-After / 错误文字用）
   checkAdmission(target, grace = null, now = this.now()) {
     const s = this.getSnapshot(), night = s?.night;

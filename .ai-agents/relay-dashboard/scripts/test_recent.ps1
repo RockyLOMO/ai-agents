@@ -68,7 +68,7 @@ Start-Process node -ArgumentList "`"$mockDir\mock_chain.mjs`" 4018" -WindowStyle
 Start-Proxy
 Set-Mock 'glm=up'; Set-Mock 'kimi=up'; Set-Mock 'm4=down'
 $h = Get-Health
-Check 'S1 proxy up: build 2026-12-17a, 4 keys in 3 groups, health shows recent max=5 count=0, usage 0' ($h.ok -and $h.build -eq '2026-12-17a' -and @($h.keyPool.keys).Count -eq 4 -and $h.recent.max -eq 5 -and $h.recent.count -eq 0 -and $h.usage.hours -eq 24 -and $h.usage.step_min -eq 10 -and $h.usage.calls -eq 0 -and $h.usage.failed -eq 0) ($h | ConvertTo-Json -Compress -Depth 4)
+Check 'S1 proxy up: build 2026-12-17b, 4 keys in 3 groups, health shows recent max=5 count=0, usage 0' ($h.ok -and $h.build -eq '2026-12-17b' -and @($h.keyPool.keys).Count -eq 4 -and $h.recent.max -eq 5 -and $h.recent.count -eq 0 -and $h.usage.hours -eq 24 -and $h.usage.step_min -eq 10 -and $h.usage.calls -eq 0 -and $h.usage.failed -eq 0) ($h | ConvertTo-Json -Compress -Depth 4)
 
 "=== R1 带口令打开页面（2026-12-17 起本机也要口令；R9 测不带口令 / 没配口令）==="
 $p = Page $Au $PageUrl
@@ -92,7 +92,7 @@ $tb = Page $Au "$PageUrl`?tab=bogus"; $tx = Page $Au "$PageUrl`?tab=recentx"
 Check 'T4 tab 参数不认识（bogus / recentx）时回到默认' ($tb.Body.Contains("${on}usage`">") -and -not $tb.Body.Contains("${on}recent`">") -and $tx.Body.Contains("${on}usage`">") -and $tx.Body.Contains('<svg')) ''
 $order = @([regex]::Matches($tu.Body, '<a(?: class="on")? href="\?tab=(\w+)">([^<]*)</a>') | ForEach-Object { $_.Groups[1].Value + '=' + $_.Groups[2].Value })
 $js = @([regex]::Matches($tu.Body, '(?s)<script>(.*?)</script>') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_.Contains('?ajax=1') })[0]
-Check 'T5 tab 的顺序是 用量 → 调用 → 会话 → 分组负载；tab 都是普通链接（网址里带 ?tab=）；页面不再整页刷新（没有 5 秒的 meta refresh），改成一段内联脚本按刷新间隔（默认 10 秒，2026-12-16h）取 ?ajax=1；没有脚本时退回 <noscript> 里的 30 秒整页刷新；页面一共两段脚本：记 build 的一行引导 + 主脚本' ((($order -join ',') -eq 'usage=用量,recent=调用,sessions=会话,groups=分组负载') -and ([regex]::Matches($tu.Body, '<script>')).Count -eq 2 -and $tu.Body.Contains('<script>window.__rb="2026-12-17a";window.__ri=10</script>') -and -not $tu.Body.Contains('http-equiv="refresh" content="5"') -and $tu.Body.Contains('<noscript><meta http-equiv="refresh" content="30"></noscript>') -and $js.Contains("'?ajax=1&tab='") -and $js.Contains('history.pushState') -and $tu.Body.Contains('<div id="head">') -and $tu.Body.Contains('<nav id="tabs" class="tabs">') -and $tu.Body.Contains('<div id="pane">') -and $tr.Body.Contains('href="?tab=usage"') -and $tg.Body.Contains('href="?tab=recent"') -and $tg.Body.Contains('href="?tab=groups"')) ($order -join ',')
+Check 'T5 tab 的顺序是 用量 → 调用 → 会话 → 分组负载；tab 都是普通链接（网址里带 ?tab=）；页面不再整页刷新（没有 5 秒的 meta refresh），改成一段内联脚本按刷新间隔（默认 10 秒，2026-12-16h）取 ?ajax=1；没有脚本时退回 <noscript> 里的 30 秒整页刷新；页面一共两段脚本：记 build 的一行引导 + 主脚本' ((($order -join ',') -eq 'usage=用量,recent=调用,sessions=会话,groups=分组负载') -and ([regex]::Matches($tu.Body, '<script>')).Count -eq 2 -and $tu.Body.Contains('<script>window.__rb="2026-12-17b";window.__ri=10</script>') -and -not $tu.Body.Contains('http-equiv="refresh" content="5"') -and $tu.Body.Contains('<noscript><meta http-equiv="refresh" content="30"></noscript>') -and $js.Contains("'?ajax=1&tab='") -and $js.Contains('history.pushState') -and $tu.Body.Contains('<div id="head">') -and $tu.Body.Contains('<nav id="tabs" class="tabs">') -and $tu.Body.Contains('<div id="pane">') -and $tr.Body.Contains('href="?tab=usage"') -and $tg.Body.Contains('href="?tab=recent"') -and $tg.Body.Contains('href="?tab=groups"')) ($order -join ',')
 [IO.File]::WriteAllText("$t\page-inline.js", $js, $utf8); $jc = & node --check "$t\page-inline.js" 2>&1; $jx = $LASTEXITCODE
 Check 'T5b 页面里的脚本能通过 node --check；里面没有反引号和美元号加花括号（它嵌在服务端脚本的模板字符串里）' ($jx -eq 0 -and -not $js.Contains([string][char]96) -and -not $js.Contains('${')) (($jc -join ' ') + ' len=' + $js.Length)
 
@@ -110,11 +110,11 @@ Check 'A4 ?ajax=1&tab=groups：tab=groups，pane 是分组表' ($a.tab -eq 'grou
 $a = Get-Ajax 'bogus'; $a0 = Get-Ajax ''
 Check 'A5 ?ajax=1 的 tab 参数不认识 / 不带：都是 usage' ($a.tab -eq 'usage' -and $a0.tab -eq 'usage' -and $a.pane.Contains('<svg')) ('tab=' + $a.tab + '/' + $a0.tab)
 $pa = Page $Au "$PageUrl`?ajax=1&tab=recent"
-Check 'A6 ajax 的响应头是 application/json + no-store，带版本头' ($pa.Code -eq '200' -and $pa.Hdr -match '(?im)^content-type:\s*application/json' -and $pa.Hdr -match '(?im)^cache-control:\s*no-store' -and $pa.Hdr -match '(?im)^x-relay-proxy:\s*2026-12-17a' -and $pa.Body -match '"tab"\s*:\s*"recent"') "code=$($pa.Code) hdr=$($pa.Hdr -replace "`r?`n", ' | ')"
+Check 'A6 ajax 的响应头是 application/json + no-store，带版本头' ($pa.Code -eq '200' -and $pa.Hdr -match '(?im)^content-type:\s*application/json' -and $pa.Hdr -match '(?im)^cache-control:\s*no-store' -and $pa.Hdr -match '(?im)^x-relay-proxy:\s*2026-12-17b' -and $pa.Body -match '"tab"\s*:\s*"recent"') "code=$($pa.Code) hdr=$($pa.Hdr -replace "`r?`n", ' | ')"
 $pj = Page $Au "$PageUrl`?ajax=1&json=1"
-Check 'A7 同时带 ajax=1 和 json=1：按数据 JSON 处理（有 build，没有 pane）' ($pj.Code -eq '200' -and $pj.Body -match '"build"\s*:\s*"2026-12-17a"' -and $pj.Body -notmatch '"pane"') "code=$($pj.Code)"
+Check 'A7 同时带 ajax=1 和 json=1：按数据 JSON 处理（有 build，没有 pane）' ($pj.Code -eq '200' -and $pj.Body -match '"build"\s*:\s*"2026-12-17b"' -and $pj.Body -notmatch '"pane"') "code=$($pj.Code)"
 $a8 = Get-Ajax ''
-Check 'A8 ajax 的 JSON 带 build = 当前版本：页面脚本拿它和载入时记的 window.__rb 比，不一样就整页重载（换版后旧样式配新 HTML 的兜底）；引导脚本和主脚本里的判断都在' ($a8.build -eq '2026-12-17a' -and $tf.Body.Contains('window.__rb="2026-12-17a"') -and $js.Contains('d.build !== window.__rb') -and $js.Contains('location.reload()')) ('build=' + $a8.build)
+Check 'A8 ajax 的 JSON 带 build = 当前版本：页面脚本拿它和载入时记的 window.__rb 比，不一样就整页重载（换版后旧样式配新 HTML 的兜底）；引导脚本和主脚本里的判断都在' ($a8.build -eq '2026-12-17b' -and $tf.Body.Contains('window.__rb="2026-12-17b"') -and $js.Contains('d.build !== window.__rb') -and $js.Contains('location.reload()')) ('build=' + $a8.build)
 
 "=== R2 只留最近 N 条，新的在前 ==="
 $null = 1..8 | ForEach-Object { $null = Send-Glm $ClientOk }

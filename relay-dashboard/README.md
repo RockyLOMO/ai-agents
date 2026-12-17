@@ -1,6 +1,6 @@
 # relay-dashboard（入口版）
 
-开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17b，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -14,7 +14,70 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-17a：核心模块拆分、统一规则表、夜间硬约束、管理端点统一口令（**只在分支 `relay-core-routing`，未提交上线**）
+## 2026-12-17b：路由收口（统一优先级 / 迁移策略 / 双向兜底 / 并发退避；**只在分支 `relay-core-routing`，未提交上线**）
+
+> 在 17a（和 16h）的基础上只收口路由合同，**八个 core 模块和目录结构不变**，没有新依赖、没有新页面。方案与验收矩阵见 `docs/2026-12-17-relay-core-routing-release-plan.md`。和 17a 那一节说法不一样的地方（§13 强制与分流的先后、含 `minimax-m4` 的兜底链样例、高峰 GLM 限额的退路）**以本节为准**。线上仍是 2026-12-16h，没有动；真实昼夜切换 / 真实模型能力（R18 等）按计划暂缓，Mock 通过只说明路由和协议结构转发是对的。
+
+**规则优先级（全部在 `routing_rules` 一张表里，大的先）**
+
+| phase | rule id | priority | 作用 |
+|---|---|---:|---|
+| constraint | `night-limit` | 1000 | 北京时间夜间只允许 `night_providers`（默认 opencode） |
+| intent | `night-switch` | 1000 | 夜间改发夜间模型（默认 `deepseek-v4.1-flash`） |
+| intent | `weekday-peak` | 900 | 高峰期（工作日 09:00–12:00、14:00–18:00）把符合条件的 Flash 会话切到 GLM-5.4 |
+| intent | `manual-force` | 800 | 手动指定（「会话」tab 的下拉框）；非更高优先级规则接管时保持 |
+| intent | `existing-binding` | 700 | 已有绑定（同一个会话接着用上次应答的模型） |
+| intent | `requested-model` | 0 | 客户端请求的模型 |
+| fallback | `same-model-failover` | 900 | 同模型换 key / provider |
+| fallback | `configured-model-chain` | 700 | 配置 `fallbacks` 的直接候选 |
+
+- **手动指定和高峰分流的先后**：高峰规则（900）只在会话**确实满足它的条件**时（新会话没有 assistant 回合；或既有绑定空闲满 `switch.idleMinutes` 且在安全点；或刚从兜底模型回来）排在手动指定（800）前面；其余时候手动指定照常生效（出高峰也照常）。手动指定的记录不会因为被高峰压过而丢。夜间（1000）始终最高。这一条按计划 §3.1 / §10.4 的"高峰次优先级"解释。
+- **规则的 `switch` 统一成 `{ mode, idleMinutes, forceAfterSeconds }`**（`core/model-router.mjs` 的 `evaluateSwitchPolicy`，纯函数，时钟 / 会话状态由调用方传入）：
+  - `mode`：`prefer-safe`（只在安全点切，越过不了任何门槛）或 `force`（到了强制截止就连"等安全点 / 工具循环没验证过"也越过，硬能力照查）。
+  - `idleMinutes`：整数 0 ~ 1440（默认 0）。只管已有绑定的会话要**空闲满多久**才主动迁（从最后一次请求结束算起，在途不算；等于即满足；新会话不等）。旧的 `claude_session_idle_minutes` 现在编译成 `weekday-peak` 的 `switch.idleMinutes`，不再有独立的 10 分钟常量。
+  - `forceAfterSeconds`：整数 0 ~ 600 或 `null`（默认 `null`，永不强制）。从规则时间窗"这一轮"的起点（`windowStart`）算，同一条规则的会话共用一个截止，**不随请求 / 会话重置**；只能写在带时间窗、`mode: "force"` 的规则上。旧的 `night_switch_grace_seconds` / `switch.graceSeconds` 就是夜间规则的这一项。
+  - 夜间两条规则（`night-limit` / `night-switch`）必须带时间窗、`mode: "force"`、`forceAfterSeconds` 是 0 ~ 600 的整数；`routing_rules` 里改哪一条都行，两条写得不一样或写成 `null` = 配置冲突，拒绝保存（不会半生效）。
+  - 内置高峰规则：`{ mode: "prefer-safe", idleMinutes: 10, forceAfterSeconds: null }`；夜间：`{ mode: "force", idleMinutes: 0, forceAfterSeconds: 300 }`。健康检查 / JSON 的 `routing.rules[].switch` 就是这个形状。
+  - 以后加"什么时段、哪些会话、等多久再强制"的规则只改配置（`routing_rules` 加一条或覆盖内置 id）。
+- **高峰分流**（和 17a 的判定一致，优先级改了）：工作日 09:00–12:00、14:00–18:00，新的 DeepSeek Flash 会话直接 GLM-5.4；已有 Flash 会话空闲满 10 分钟并且到了安全点，下一条请求才迁；在途的、工具循环没结束的保持原模型等安全点（不强制）；GLM 成功接管后绑定保持，高峰结束也不切回。**GLM 额度耗尽不再退回 Flash**：`peak-glm-exhausted` 停用，GLM 额度耗尽走配置里给 `glm-5.4` 写的普通兜底链（推荐的 `glm-5.4 → kimi-k3`），和直接请求 GLM 一样；`fallback_error_pattern` 命中才按额度类错误处理（推荐把 `1308` 这类 GLM 额度报文写进去，见下"发布前配置核对"）。
+- **双向兜底链**：`fallbacks` 的每一项是有序、有限的**直接候选**（不再要求"不能成环"）；`glm-5.4 → kimi-k3` 和 `kimi-k3 → glm-5.4` 可以同时写。校验每条列表：非空、不指向自己、归一化后不重复（`glm-5.4` 和 `glm-5.4[1m]` 算重复）。一次请求里**每个模型最多走一遍**（不会 A → B → A），候选按意图模型选、去重；手动强制仍按链成员推导候选（不重复）。
+- **403 并发限流 + 兜底**：退避按原序列（3/6/12/24/30 秒，默认累计 75 秒），但后面还有能用的下一层候选时，给下一层留至少 1 次尝试和 **10 秒**预算（`NEXT_RESERVE_MS`）——再等一次就要吃掉这份预留、或退避序列等完了，就直接放下这一层换下一层；没有下一层照旧等完整个序列再回 429。并发限流不记熔断、不算额度耗尽。
+- **夜间截止（`forcedByDeadline`）**：宽限期内优先在安全点切；过了截止（默认 23:05）即使会话还在工具循环里也**强制尝试**改发 OpenCode，不再因为"中途切换没验证过"只等安全点。越过的只有"等安全点 / 工具循环没验证过"两道门槛，**硬校验照旧**（目标能力未知、超上下文 / 输出上限、缺视觉 / 工具、`mcp_tool_use`、thinking 关不掉 → 明确 400，不删改历史）。截止落在排队 / 退避 / 换 key 中间的请求，拿到发送机会时复核准入不通过 → 用当前时刻重算一次意图（每个请求最多一次）；已经在输出的 SSE 不打断、不重放。截止后的新请求、重试、count_tokens、后台探测一律不打 New API。夜间目标不可用照旧回明确错误，不逃回 New API。
+- **兜底层激活 / 跳过**：兜底那一层过不了激活条件（`match.failureKinds`：如只在额度耗尽后才用）或跨模型硬校验时整层跳过，不再被当成"回探"打一遍（17a 的漏洞）。
+- **推荐的线上有效配置**（计划 §6.1；只列路由相关字段，不动 Key / 上游）：
+
+  ```json
+  {
+    "claude_session_routing": true,
+    "claude_session_idle_minutes": 10,
+    "night_opencode_enabled": true,
+    "night_opencode_from": "23:00",
+    "night_opencode_to": "08:59",
+    "night_switch_grace_seconds": 300,
+    "night_model": "deepseek-v4.1-flash",
+    "night_providers": ["opencode"],
+    "fallbacks": {
+      "glm-5.4": ["kimi-k3"],
+      "kimi-k3": ["glm-5.4"],
+      "minimax-m3.1-flash": ["glm-5.3-flash"]
+    },
+    "retry_waits_ms": [3000, 6000, 12000, 24000, 30000],
+    "retry_budget_ms": 120000,
+    "max_attempts": 12
+  }
+  ```
+
+  - 删掉 `fallbacks.minimax-m4`（旧链 `minimax-m4 → glm-5.4 → kimi-k3`）；M4 本身仍可直接请求、正常换 key（`minimax-m4` 不进入任何链）。
+  - `fallback_error_pattern` 要覆盖 GLM 的额度类 429（例如含 `1308`；默认只有 `2056|Token Plan|使用上限|公平使用`）。17b 起 GLM 的额度错误算不算"可兜底"只看这一项，不再有"高峰分流的 GLM 特殊认 1308"的分支。
+  - 线上配置没有在本轮读取；发布前按上面清单和 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17b 一节核对实际值（不打印 Key / 口令）。
+  - **规则生效后的实际路由关系**（单次请求的最大模型候选顺序）：M4 → M4；GLM-5.4 → GLM-5.4 → Kimi-K3；Kimi-K3 → Kimi-K3 → GLM-5.4；MiniMax M3.1 Flash → MiniMax M3.1 Flash → GLM-5.3 Flash；高峰分流的 Flash → GLM-5.4 → Kimi-K3；夜间 → OpenCode 的 DeepSeek V4.1 Flash。
+
+**测试与脚本**
+
+- 新套件 `test_release_routing.mjs`（176 项，收口计划 §8 的 M01–M34 矩阵；见 `.ai-agents/relay-dashboard/测试套件.md`）；`run_all.ps1` 现在十五个套件全过：chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 102、release_routing 176、resources 78、routing_core 439。`tplcheck.mjs` 26/26；`mirror_local.mjs` 四个变体（off / default / pending / active，带 persist + live）各 55 PASS（verify_page 46 + test_live 8 + 合计行）。
+- 新快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17b/`（入口 + `core/` 8 个 + `manifest.json`，SHA256 清单核对一致；入口 SHA256 前 16 位 `0FC6BDF1B38B5CC4`，271,998 字节）；17a 的快照原样保留。
+
+## 2026-12-17a：核心模块拆分、统一规则表、夜间硬约束、管理端点统一口令（**只在分支 `relay-core-routing`，已被 17b 接替**）
 
 > 这一节的改动**还没发布**，线上仍是 2026-12-16h（单文件）。拆分方案与验收见 `docs/2026-12-17-relay-claude-routing-plan.md`；回滚 / 切换步骤见 `.ai-agents/relay-dashboard/部署与回滚.md`。
 
@@ -111,7 +174,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - `?tab=sessions` 按会话显示成功调用、最近输入 token（含缓存）、峰值、疑似压缩次数、平均压缩间隔、压缩间隔数、最近压缩及压缩前 → 后。build `2026-12-16d` 起「调用」tab 有单独一列会话摘要（和这里的是同一个），行样式也和「调用」tab 一致：时间灰字、左侧色条（这里 = 上游的颜色）。16e 起第一列叫「时间」只写时刻（日期在鼠标提示里），最近输入 / 峰值 / 压缩前 → 后带 K / M（精确数在鼠标提示里）。可识别 ID 的请求才有记录，统计不保存正文。没有可靠的客户端窗口上限，输入量仅代表这次调用。
 - **强制模型（build `2026-12-16f` 起）**：「会话」tab 每行最后一个下拉框，默认「跟随规则」。给会话选了模型之后，它的请求（`count_tokens` 也算）都改用这个模型发出去，再走这个模型**原本的路由**——上游、key 池、兜底链全部复用，不另写一套：DeepSeek（`deepseek-v4.1-flash`）→ OpenCode；`glm-5.4` → New API，兜底 `kimi-k3`；`kimi-k3` → New API，兜底 `glm-5.4`。表格下面一行「强制后各走哪里」列出了能选的模型和各自的走法（别的上游的模型 + 主站这边认识的模型，常用的排在前面，最多 60 项）。
   - 模型名按上游那边的**原文**写：中转报出来的模型名带大小写（key 清单里有 `Kimi-K2.6`、`MiniMax-M3.1`、`MiniMax-M3.1-Flash`），写成小写不保证它认；`[1m]` 这类后缀对上游也有意义（`glm-5.4[1m]`）。所以下拉框里列的是原文——同一个模型有几种写法的各算一项（`glm-5.4`、`glm-5.4[1m]`），归一后的名字（小写、去掉后缀）只用来选路、记统计、认兜底链。
-  - 强制优先于上面的分流规则：强制的会话不再按时段 / 空闲切 GLM，也不因 GLM 全池限额回 Flash；选回「跟随规则」就取消、回到规则。
+  - 强制优先于上面的分流规则：强制的会话不再按时段 / 空闲切 GLM，也不因 GLM 全池限额回 Flash；选回「跟随规则」就取消、回到规则。（2026-12-17b 改：手动 800 低于匹配的高峰分流 900，见上面 17b 一节；其余时候（含非高峰）强制仍优先于已有绑定。）
   - 兜底链的口径：配置 `fallbacks` 里给这个模型写了的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分（`glm-5.4` 没写链，它在 `minimax-m4` 的 `[glm-5.4, kimi-k3]` 里 → 兜底 `kimi-k3`）。**这一条只对强制的会话生效**，没强制的请求兜底链还是只认配置里写的那几条。
   - 被强制的会话不被会话上限淘汰（全是强制的才淘汰最久的）；强制跟着落盘，重启不丢（读回时只核对「像个模型名」，不核对可选清单——刚启动时 key 清单还没探测回来）。配置或上游变了以后，模型不在可选范围里的，下拉框里会标「已不在可选范围」，选回「跟随规则」即可。
   - 见过的写法跟着落盘（build `2026-12-16g` 起；16g 没有单独发布，随 16h 一起于 2026-12-16 23:44 发布）：状态文件多一项 `models`（只有模型名），重启后下拉框里照样有这些写法；强制记录里的写法也算进清单，代理重启不会把强制成 `glm-5.4[1m]` 的会话换成 `glm-5.4`。
@@ -130,7 +193,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 ## 默认上游处理流程
 
 1. **403 并发限流自动重试**：中转回 `403 You've reached your concurrent request limit` 时，按 3/6/12/24/30 秒退避重试；仍不行就转成 429 交给客户端自己重试，不让回合直接死掉。
-2. **跨模型兜底**：某一级模型报额度类 429（MiniMax 的 2056 Token Plan、glm 的 1308/1310 使用上限、1313 公平使用）时，同一请求先**换一个 key** 再试，不行才改用链上下一个模型。当前链（`kimi-k3` → `glm-5.4` 是 2026-12-11 晚新增的，m4 的链一直没变）：
+2. **跨模型兜底**：某一级模型报额度类 429（MiniMax 的 2056 Token Plan、glm 的 1308/1310 使用上限、1313 公平使用）时，同一请求先**换一个 key** 再试，不行才改用链上下一个模型。当前链（`kimi-k3` → `glm-5.4` 是 2026-12-11 晚新增的，m4 的链一直没变；**2026-12-17b 起的目标配置是删掉 `minimax-m4` 的链、`glm-5.4` ↔ `kimi-k3` 双向、`MiniMax-M3.1-Flash` → `glm-5.3-flash`，见上面 17b 一节和 `fallbacks` 的推荐值**）：
    - `minimax-m4` → `glm-5.4` → `kimi-k3`
    - `kimi-k3` → `glm-5.4`
    - `MiniMax-M3.1-Flash` → `glm-5.3-flash`

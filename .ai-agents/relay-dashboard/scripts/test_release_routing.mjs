@@ -1,0 +1,592 @@
+// test_release_routing.mjs — 2026-12-17b 收口计划的 Mock 验收矩阵 M01–M34（docs/2026-12-17-relay-core-routing-release-plan.md §8）。
+// 全部是本地假上游（new-api 主站、opencode）+ 假时钟 + 假 key：不连真实服务、不调用任何生产 key、不消耗真实额度。
+// 查的是真正发到上游的请求（provider、wire model、请求体、次数、顺序）、状态码、会话绑定和统计，不只看 200。
+//   A 模型路由与兜底（M01–M11）   B 高峰期分流（M12–M20）   C 优先级与夜间（M21–M30）   D 并发 / 断开 / 未验证 / 状态与管理端（M31–M34）
+// 真实模型的能力、真实 Claude Code 的昼夜切换不在这里（R18 等按计划暂缓，由用户上线后在日常使用里验证）；这里通过只说明路由和协议结构转发是对的。
+// 用法：在 scripts 下执行 node test_release_routing.mjs（约 1 分钟；端口随机，临时目录在 %TEMP%\ai\<当天>\relay-release-routing 下，全过才自己清掉）。
+//       环境变量 RELAY_MATRIX_ONLY=AC 只跑某几段（排查用；每一段都从重新启动代理副本开始，互不依赖）。
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ADMIN_AUTH, ADMIN_USER, adminConfig, basicAuth, call, fakeClock, freePort, health, readBody, sandbox, serve, sid, startProxy, waitUntil, tally, FRESH, SINGLE, LOOP_OPEN, LOOP_DONE, text } from './lib/relay-test-kit.mjs';
+
+const sb = sandbox('relay-release-routing');
+const clock = fakeClock(sb.write), nowFile = path.join(sb.dir, 'now');
+let nowMs = 0;
+const T = tally(); const { ok, eq } = T;
+const FLASH = 'deepseek-v4.1-flash', GLM = 'glm-5.4', KIMI = 'kimi-k3', M4 = 'minimax-m4', M31 = 'minimax-m3.1-flash', G53 = 'glm-5.3-flash';
+const sha12 = id => createHash('sha256').update(String(id).toLowerCase()).digest('hex').slice(0, 12);
+const ADMIN = { authorization: ADMIN_AUTH };
+const CHAINS = { [GLM]: [KIMI], [KIMI]: [GLM], [M31]: [G53] };   // 生产有效配置（计划 §6.1）：glm ↔ kimi 双向、M3.1 Flash → GLM-5.3 Flash，没有 minimax-m4
+const KEYS = [{ key: 'main-1111', group: 'a' }, { key: 'main-2222', group: 'a' }, { key: 'main-3333', group: 'b' }];
+
+// ---- 假上游 ----
+// acts[provider|模型] = 这类请求的回法：'ok'（默认）| '429'（额度 2056）| '429rate'（非额度 429）| '400' | '403auth'（真鉴权 403）| '500' | '403c'（并发限流）| 'hold' | 'sse-hold'；
+// 写成数组 = 每来一个请求用一项（用完最后一项保持）
+const acts = {}, hits = { 'new-api': [], opencode: [] }, probes = { 'new-api': [], opencode: [] }, held = [];
+const ERR = { 429: [429, '{"error":{"message":"[2056] Token Plan 用量上限"}}'], '429rate': [429, '{"error":{"message":"Too many requests, slow down"}}'], 400: [400, '{"error":{"message":"bad request"}}'],
+  '403auth': [403, '{"error":{"message":"Forbidden"}}'], 500: [500, '{"error":{"message":"internal"}}'], '403c': [403, '{"error":{"message":"You have reached your concurrent request limit"}}'] };
+const SSE_HEAD = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n';
+const SSE_TAIL = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
+const makeMock = name => serve(async (req, res) => {
+  if (req.headers['x-relay-proxy-probe']) {
+    probes[name].push(req.url); req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(req.method === 'GET' ? '{"data":[]}' : '{}'); return;
+  }
+  if (req.method !== 'POST') { req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return; }
+  let r; try { r = await readBody(req); } catch { return; }
+  const body = r.json || {}, h = { at: Date.now(), path: req.url, model: body.model, messages: body.messages, maxTokens: body.max_tokens, system: body.system, tools: body.tools, body, auth: req.headers.authorization };
+  hits[name].push(h);
+  const a = acts[name + '|' + body.model], what = Array.isArray(a) ? (a.length > 1 ? a.shift() : a[0]) : a || 'ok';
+  if (ERR[what]) { res.writeHead(ERR[what][0], { 'content-type': 'application/json' }); res.end(ERR[what][1]); return; }
+  if (what === 'hold') { held.push({ name, h, res, end: () => { if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); } } }); return; }
+  if (what === 'sse-hold') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(SSE_HEAD); held.push({ name, h, res, end: () => { if (!res.destroyed) res.end(SSE_TAIL); } }); return; }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, model: body.model, usage: { input_tokens: 10, output_tokens: 2 } }));
+});
+const MAIN = await makeMock('new-api'), OPEN = await makeMock('opencode');
+const port = await freePort(), relay = 'http://127.0.0.1:' + port;
+const mainKeys = sb.write('main.json', { keys: KEYS, allow: ['client'] });
+const baseCfg = {
+  upstream: MAIN.url, port, max_concurrent: 0, retry_waits_ms: [], night_opencode_enabled: false, claude_session_routing: true,
+  key_pool_file: mainKeys, log_file: sb.dir + '/proxy.log', ...adminConfig(),
+  model_upstreams: { opencode: { base_url: OPEN.url + '/go', models: [FLASH], token_file: sb.write('go.token', 'alt-1234') } },
+};
+let proc = null, cfg = null;
+const clearRuns = () => { for (const k of Object.keys(hits)) { hits[k].length = 0; probes[k].length = 0; } for (const k of Object.keys(acts)) delete acts[k]; held.length = 0; };
+const boot = async (extra = {}, ready) => {              // ready = 自己判"起好了"（默认等健康检查 ok；没配管理口令的那次启动健康检查是 403）
+  await proc?.stop();
+  clearRuns();
+  cfg = { ...baseCfg, ...extra };
+  sb.write('relay-proxy.config.json', cfg);
+  proc = await startProxy(sb.script, relay, { args: clock.args, ready });
+};
+const settle = async pred => waitUntil(async () => pred(await health(relay)), { timeoutMs: 9000, stepMs: 100 });   // 等热加载落定（时钟是假的，这里的超时走真实时间）
+const reconfig = async patch => {
+  const before = (await H()).config.reloads;
+  cfg = { ...cfg, ...patch };
+  sb.write('relay-proxy.config.json', cfg);
+  if (!(await settle(h => h.config.reloads > before && h.config.state === 'ok'))) throw Error('hot reload failed: ' + JSON.stringify((await H()).config));
+};
+// 写一份不合法的配置：必须被拒绝（状态 invalid、错误文字对得上、内存里还是原来那一份），然后把原来的配置写回去
+const reconfigBad = async (patch, re, what) => {
+  const was = cfg, before = (await H()).config.reloads, good = (await H()).fallbacks;
+  sb.write('relay-proxy.config.json', { ...cfg, ...patch });
+  if (!(await settle(h => h.config.state === 'invalid'))) throw Error('config should be rejected: ' + JSON.stringify((await H()).config));
+  const h = await H();
+  ok(re.test(h.config.error), what + '：错误文字说清楚了原因');
+  eq([h.config.reloads, h.fallbacks], [before, good], what + '：被拒的配置没有半生效（reloads 不加，内存里还是原来那份兜底链）');
+  sb.write('relay-proxy.config.json', was);
+  if (!(await settle(x => x.config.state === 'ok' && x.config.reloads > before))) throw Error('restore failed: ' + JSON.stringify((await H()).config));
+};
+const setT = async (hm, day = 17) => { await delay(40); nowMs = Number(clock.set(hm, day)); };   // 让上一条应答的收尾（记 lastCompleted）先落定再拨表
+const bump = ms => { nowMs += ms; fs.writeFileSync(nowFile, String(nowMs)); };                  // 在退避 / 排队这些真实等待里把假时钟往前拨
+const H = () => health(relay);
+const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
+const post = (p, body) => fetch(relay + p, { method: 'POST', headers: { 'content-type': 'application/json', ...ADMIN, connection: 'close' }, body: JSON.stringify(body) });
+const recent = async () => (await state()).recent;
+const row = async id => (await state()).sessions.find(s => s.id === sha12(id));
+const reset = async () => { const r = await post('/__relay_proxy_recent?reset=1', {}); if (r.status !== 200) throw Error('reset failed ' + r.status); };
+const req = (model, messages = FRESH, extra = {}) => ({ model, max_tokens: 256, messages, ...extra });
+const up = r => r.headers.get('x-relay-proxy-upstream'), viaHeader = r => r.headers.get('x-relay-proxy-model');
+const total = name => hits[name].length, since = (name, n) => hits[name].slice(n).map(h => h.model);   // since = 第 n 个请求之后主站 / opencode 收到的模型顺序
+const seq = (name, n) => hits[name].slice(n).map(h => h.auth.replace(/^Bearer /, '') + ':' + h.model);   // 同上，连用的是哪把 key 一起写（断言失败时一眼看得出顺序）
+const clearAct = model => { delete acts['new-api|' + model]; delete acts['opencode|' + model]; };
+const TOOL_STEP = [...LOOP_OPEN, { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_02', name: 'Read', input: { file_path: 'b.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_02', content: 'next' }] }];   // 工具循环又走了一步（仍然是最后一条带 tool_result）
+const noNewApi = async (n, what) => eq(total('new-api'), n, what);
+
+const ONLY = (process.env.RELAY_MATRIX_ONLY || 'ABCD').toUpperCase().split('');   // 只跑哪几段（排查用）；默认全跑
+let failed = false;
+try {
+  // ================= A 模型路由与兜底（M01–M11） =================
+  console.log('=== A ===');
+  if (ONLY.includes('A')) {
+  await setT('12:30:00');                                  // 周四午休：不是高峰、不是夜间
+  await boot({ fallbacks: CHAINS });
+  { const h = await H(), pk = h.routing.rules.find(r => r.id === 'weekday-peak'), ns = h.routing.rules.find(r => r.id === 'night-switch');
+    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-17b', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
+    eq(h.routing.rules.filter(r => r.phase === 'intent').map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'M01b 规则表（健康检查 routing.rules）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
+    eq([pk.enabled, pk.switch, ns.switch, h.routing.rules.find(r => r.id === 'peak-glm-exhausted')?.enabled], [true, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, false], 'M01c 高峰规则 prefer-safe / 10 分钟 / 不强制；夜间规则 force / 300 秒；peak-glm-exhausted（GLM 限额退回 Flash）停用'); }
+  await reconfig({ fallbacks: { ...CHAINS, [M31]: [G53, M4] } });
+  eq((await H()).fallbacks[M31], [G53, M4], 'M01d 兜底链热加载：改了就生效');
+  await reconfigBad({ fallbacks: { ...CHAINS, [GLM]: [KIMI, GLM] } }, /不能指向自己/, 'M01e 兜底链指向自己');
+  await reconfigBad({ fallbacks: { ...CHAINS, [GLM]: [KIMI, 'Kimi-K3'] } }, /重复/, 'M01f 兜底链里归一后重复的候选');
+  await reconfig({ fallbacks: CHAINS });
+  { const s = sid(); const r = await call(relay, req(M4), { session: s });
+    eq([r.status, up(r), viaHeader(r), since('new-api', 0)], [200, 'new-api', null, [M4]], 'M02 MiniMax M4 正常请求：直接发主站的 M4（配置里没有它的兜底链）');
+    acts['new-api|' + M4] = '429';
+    const n0 = total('new-api');
+    const r2 = await call(relay, req(M4), { session: sid() });
+    eq([r2.status, up(r2), since('new-api', n0), since('new-api', n0).filter(m => m === GLM || m === KIMI).length], [429, 'new-api', [M4, M4, M4], 0], 'M02b M4 额度耗尽：三把 key 各试一次（换 key 保留）后把 429 交回；GLM / Kimi 一次都没调（旧兜底链已删）');
+    eq(new Set(hits['new-api'].slice(n0).map(h => h.auth)).size, 3, 'M02c M4 额度耗尽时三把 key 轮着试了（不是一把 key 打三次）'); }
+  clearAct(M4); await reset();
+  { acts['new-api|' + GLM] = ['429', 'ok'];
+    const n0 = total('new-api');
+    const r = await call(relay, req(GLM), { session: sid() });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'new-api', null, [GLM, GLM]], 'M03 GLM 第一把 key 报额度错误：换一把 key 成功，仍由 GLM 应答');
+    eq((await recent())[0].switches, 1, 'M03b 记录里换 key 1 次'); }
+  clearAct(GLM); await reset();
+  { acts['new-api|' + GLM] = '429';
+    const s = sid(), n0 = total('new-api');
+    const r = await call(relay, req(GLM), { session: s });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'new-api', KIMI, [GLM, GLM, GLM, KIMI]], 'M04 GLM 所有 key 都报额度错误 → 兜底 Kimi 成功（GLM → Kimi，每个模型只走一遍）');
+    eq([hits['new-api'].at(-1).model, (await row(s))?.model, (await recent())[0].via], [KIMI, KIMI, KIMI], 'M04b 同一个会话记的是实际应答的模型 kimi（会话统计、最近记录都记在 kimi 上）');
+    const r2 = await call(relay, req(GLM, LOOP_DONE), { session: s });
+    eq([r2.status, viaHeader(r2), since('new-api', n0).slice(4)], [200, KIMI, [KIMI]], 'M04c 同一会话的下一条请求（GLM 还在熔断里）：继续由 Kimi 应答，没有回头乱打 GLM'); }
+  clearAct(GLM); await reset();
+  await reconfig({ retry_waits_ms: [100, 200] });          // 并发限流的本地退避：100ms、200ms（真实时间）
+  { acts['new-api|' + KIMI] = ['403c', 'ok'];
+    const n0 = total('new-api');
+    const r = await call(relay, req(KIMI), { session: sid() });
+    const got = hits['new-api'].slice(n0);
+    eq([r.status, viaHeader(r), got.map(h => h.model), (await H()).keyPool.keys.every(k => k.state === 'active'), (await recent())[0].reason], [200, null, [KIMI, KIMI], true, '并发限流'], 'M05 Kimi 第一次 403 并发限流 → 本地退避后重试成功：只有 Kimi（GLM 0 次）；key 没有被熔断（并发限流不算额度耗尽）');
+    ok(got[1].at - got[0].at >= 95, `M05b 退避了 100ms 才重试（两次相隔 ${got[1].at - got[0].at}ms）`);
+    eq([(await recent())[0].attempts, (await H()).keyPool.keys.every(k => k.state === 'active')], [2, true], 'M05c 记录里 attempts = 2；之后 key 仍然全部可用（没有长时间熔断）');
+  }
+  clearAct(KIMI);
+  { acts['new-api|' + KIMI] = '403c';
+    const n0 = total('new-api');
+    const r = await call(relay, req(KIMI), { session: sid() });
+    eq([r.status, viaHeader(r), up(r), since('new-api', n0)], [200, GLM, 'new-api', [KIMI, KIMI, KIMI, GLM]], 'M06 Kimi 持续 403 并发限流：退避 100ms、200ms 都重试失败（共 3 次）→ 本地重试耗尽后换 GLM，GLM 成功；客户端拿到 200（不是 403 / 429）');
+    eq([(await recent())[0].status, (await recent())[0].reason], [200, '并发限流'], 'M06b 最近记录：200，说明里写并发限流（看得出是并发限流后退到 GLM 的）'); }
+  clearAct(KIMI); await reset();
+  // M07：总预算较短时提前把机会让给下一层（预算按假时钟算：退避是真实等待，这里在等待里拨表）
+  await reconfig({ retry_waits_ms: [500, 1000, 2000], retry_budget_ms: 13000 });
+  { acts['new-api|' + KIMI] = '403c';
+    const n0 = total('new-api');
+    const p = call(relay, req(KIMI), { session: sid() }); p.catch(() => {});
+    ok(!!(await waitUntil(() => total('new-api') === n0 + 1, { timeoutMs: 3000, stepMs: 5 })), 'M07 第一次 403 并发限流已到');
+    // 等代理真的决定退避并写进日志（"重试第 1 次，休眠 500ms"）以后再拨表：不然拨表可能抢在它的决策前面，变成"一次都不退避"
+    ok(!!(await waitUntil(() => fs.readFileSync(sb.dir + '/proxy.log', 'utf8').includes('403-concurrent POST /v1/messages?beta=true → 重试第 1 次，休眠 500ms'), { timeoutMs: 3000, stepMs: 5 })), 'M07a 代理决定本地退避 500ms');
+    bump(4000);                                            // 退避的这段时间里（按代理的时钟）已经过去 4 秒
+    const r = await p;
+    eq([r.status, viaHeader(r), since('new-api', n0)], [200, GLM, [KIMI, KIMI, GLM]], 'M07b 剩余预算 13s − 4s，再退避 1000ms 就挤掉留给下一层的 10s → 不再等，直接换 GLM（Kimi 只试了 2 次）');
+    eq((await recent())[0].reason, '并发限流', 'M07c 最近记录的说明'); }
+  clearAct(KIMI); await reset();
+  await reconfig({ retry_waits_ms: [500, 1000], retry_budget_ms: 10000 });
+  { acts['new-api|' + KIMI] = '403c';
+    const n0 = total('new-api'), t = Date.now();
+    const r = await call(relay, req(KIMI), { session: sid() });
+    eq([r.status, viaHeader(r), since('new-api', n0), Date.now() - t < 400], [200, GLM, [KIMI, GLM], true], 'M07d 预算只有 10s（正好是留给下一层的量）：第一次 403 后一次也不退避，立刻换 GLM'); }
+  clearAct(KIMI); await reset();
+  await reconfig({ retry_waits_ms: [] });
+  { acts['new-api|' + KIMI] = '429';
+    const n0 = total('new-api');
+    const r = await call(relay, req(KIMI), { session: sid() });
+    eq([r.status, viaHeader(r), since('new-api', n0)], [200, GLM, [KIMI, KIMI, KIMI, GLM]], 'M08 Kimi 额度耗尽：先换同一模型的 key（三把各一次），再兜底到 GLM'); }
+  clearAct(KIMI); await reset();
+  { acts['new-api|' + GLM] = '429'; acts['new-api|' + KIMI] = '429';
+    const n0 = total('new-api');
+    const r = await call(relay, req(GLM), { session: sid() });
+    eq([r.status, up(r), since('new-api', n0)], [429, 'new-api', [GLM, GLM, GLM, KIMI, KIMI, KIMI]], 'M09 从 GLM 起、GLM 和 Kimi 都额度耗尽：GLM 三次 → Kimi 三次 → 有界错误（最后一个上游报错 429）；没有 GLM → Kimi → GLM 的来回');
+    }
+  await reset();
+  { acts['new-api|' + GLM] = '429'; acts['new-api|' + KIMI] = '429';
+    const n0 = total('new-api');
+    const r = await call(relay, req(KIMI), { session: sid() });
+    eq([r.status, up(r), since('new-api', n0)], [429, 'new-api', [KIMI, KIMI, KIMI, GLM, GLM, GLM]], 'M09b 从 Kimi 起、两个模型都额度耗尽：Kimi 三次 → GLM 三次 → 429；同样没有绕回 Kimi'); }
+  clearAct(GLM); clearAct(KIMI); await reset();
+  { acts['new-api|' + M31] = '429';
+    const n0 = total('new-api');
+    const r = await call(relay, req(M31), { session: sid() });
+    eq([r.status, viaHeader(r), since('new-api', n0)], [200, G53, [M31, M31, M31, G53]], 'M10 MiniMax M3.1 Flash 额度耗尽 → 兜底 GLM-5.3 Flash 成功；没有 Kimi / M4 / GLM-5.4');
+    eq(hits['new-api'].slice(n0).at(-1).model, G53, 'M10b 发到主站的 wire model 是 glm-5.3-flash'); }
+  clearAct(M31); await reset();
+  for (const [what, status, name] of [['403auth', 403, '真鉴权 403'], ['400', 400, '普通 400'], ['429rate', 429, '非额度 429']]) {
+    acts['new-api|' + GLM] = what;
+    const n0 = total('new-api');
+    const r = await call(relay, req(GLM), { session: sid() });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [status, 'new-api', null, [GLM]], `M11 GLM 回${name}：原样交回客户端（${status}），只打了这一次，不盲目跨到 Kimi`);
+  }
+  clearAct(GLM); await reset(); }
+
+  // ================= B 高峰期分流（M12–M20） =================
+  console.log('=== B ===');
+  if (ONLY.includes('B')) {
+  await boot({ fallbacks: CHAINS });
+  await setT('10:00:00', 14);
+  eq([up(await call(relay, req(FLASH), { session: sid() })), hits['new-api'].at(-1).model], ['new-api', GLM], 'M12 周一 10:00 高峰：新的 Flash 会话 → GLM-5.4（主站）');
+  await setT('15:00:00', 18);
+  eq([up(await call(relay, req(FLASH), { session: sid() })), hits['new-api'].at(-1).model], ['new-api', GLM], 'M12b 周五 15:00 高峰：新的 Flash 会话 → GLM');
+  await setT('10:00:00', 19);
+  eq([up(await call(relay, req(FLASH), { session: sid() })), hits.opencode.at(-1).model], ['opencode', FLASH], 'M12c 周六 10:00（同一时刻、不是工作日）：留在 Flash → OpenCode');
+  await setT('15:00:00', 20);
+  eq(up(await call(relay, req(FLASH), { session: sid() })), 'opencode', 'M12d 周日 15:00：留在 Flash → OpenCode');
+  let bi = 0;
+  for (const [hm, want] of [['08:59:59', 'opencode'], ['09:00:00', 'new-api'], ['11:59:59', 'new-api'], ['12:00:00', 'opencode'], ['13:59:59', 'opencode'], ['14:00:00', 'new-api'], ['17:59:59', 'new-api'], ['18:00:00', 'opencode']]) {
+    await setT(hm, 17);
+    const r = await call(relay, req(FLASH), { session: sid() });
+    eq(up(r), want, `M13 高峰边界 ${hm}（左闭右开）→ ${want === 'new-api' ? 'GLM' : 'Flash'}`);
+    bi++;
+  }
+  eq(bi, 8, 'M13b 八个边界时刻都测到了');
+  await setT('13:59:59');
+  const a = sid(), b = sid();
+  eq([up(await call(relay, req(FLASH), { session: a })), up(await call(relay, req(FLASH), { session: b }))], ['opencode', 'opencode'], 'M14 午休末尾两个新 Flash 会话都留在 OpenCode（13:59:59 绑定）');
+  await setT('14:09:58');                                  // 空闲 599 秒（已经在高峰窗里）
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: a });
+    eq([r.status, up(r), since('new-api', n0)], [200, 'opencode', []], 'M14b 已有 Flash 会话空闲 599 秒、在安全点：不切，还是 Flash → OpenCode（主站一个请求都没收到）'); }
+  await setT('14:09:59');                                  // 空闲正好 600 秒
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: b });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0), hits['new-api'].at(-1).messages, hits['new-api'].at(-1).maxTokens], [200, 'new-api', GLM, [GLM], LOOP_DONE, 256], 'M14c 已有 Flash 会话空闲 600 秒整、在安全点：在下一条请求里迁到 GLM（同一个会话；请求体只有 model 换了，历史原样继承）');
+    eq((await row(b))?.id, sha12(b), 'M14d 会话 ID 没变（继承原有会话）'); }
+  await setT('13:59:59');
+  const c = sid(), d = sid(), i = sid(), j = sid();
+  for (const s of [c, d, i, j]) eq(up(await call(relay, req(FLASH), { session: s })), 'opencode', `午休末尾绑定 Flash → OpenCode（${s.slice(0, 8)}）`);
+  await setT('14:10:00');
+  acts['opencode|' + FLASH] = ['hold', 'ok'];
+  const p1 = call(relay, req(FLASH, LOOP_OPEN), { session: c }); p1.catch(() => {});   // 工具循环中 → 让步留在 Flash（空闲满了也不切）
+  ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M15 会话 c 的一个请求在途（上游压着不应答）');
+  await setT('15:10:00');                                  // 整整 60 分钟以后（还在高峰窗里），那个请求还在途
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: c });
+    eq([r.status, up(r), since('new-api', n0)], [200, 'opencode', []], 'M15b 在途（active > 0）的 Flash 会话，哪怕持续运行 60 分钟：不主动切（空闲时间是在途就不算）；主站没有新请求'); }
+  acts['opencode|' + FLASH] = 'ok'; held.shift().end();
+  eq((await p1).status, 200, 'M15c 压着的那个请求照常完成');
+  await setT('14:20:00');
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_OPEN), { session: d });
+    eq([r.status, up(r), since('new-api', n0), (await row(d))?.deferred], [200, 'opencode', [], { rule: 'weekday-peak', reason: 'history', at: nowMs }], 'M16 已有 Flash 会话空闲满了、但最后一条是 tool_result（工具循环没结束）：继续 Flash，不因空闲误判安全点（会话列表里：分流等安全点：history）'); }
+  await setT('14:21:00');
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: d });
+    eq([r.status, up(r), since('new-api', n0), (await row(d))?.deferred], [200, 'opencode', [], undefined], 'M16b 这一轮结束了（安全点），可上一条请求 14:20 才完成、才空闲 1 分钟：空闲满 10 分钟和安全点要同时成立 → 还不迁；"分流等安全点"的标记已清掉'); }
+  await setT('14:31:00');                                  // 14:21 那条（还是 Flash）完成以后满 10 分钟：空闲从最后一次请求结束算
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: d });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'new-api', GLM, [GLM]], 'M16c 空闲也满 10 分钟了、又在安全点：这时才迁到 GLM'); }
+  await setT('17:50:00');
+  const e = sid();
+  { const r = await call(relay, req(FLASH), { session: e });
+    eq([r.status, up(r), viaHeader(r)], [200, 'new-api', GLM], 'M17 17:50（高峰末尾）新 Flash 会话 → GLM'); }
+  await setT('18:10:00');
+  { const nOpen = hits.opencode.length, n0 = total('new-api');
+    const r = await call(relay, req(FLASH, LOOP_DONE), { session: e });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0), hits.opencode.length], [200, 'new-api', GLM, [GLM], nOpen], 'M17b 高峰结束（18:10）以后再请求：继续用 GLM（绑定保持，不切回 Flash、不让缓存失效）'); }
+  await setT('10:00:00');
+  { acts['new-api|' + GLM] = '429';
+    const f = sid(), nOpen = hits.opencode.length, n0 = total('new-api');
+    const r = await call(relay, req(FLASH), { session: f });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0), hits.opencode.length], [200, 'new-api', KIMI, [GLM, GLM, GLM, KIMI], nOpen], 'M18 高峰期 GLM 全池额度耗尽：GLM → Kimi；Flash / OpenCode = 0（不再走"退回 DeepSeek"的特殊逻辑）');
+    { const fr = (await recent())[0], fs2 = await row(f);
+      eq([fs2?.model, fs2?.upstream, fr.model, fr.via, fr.requested, fr.upstream, fr.forced, /额度错误 2056/.test(fr.reason)], [KIMI, 'new-api', GLM, KIMI, FLASH, 'new-api', false, true], 'M18b 会话记在实际应答的 kimi 上；最近记录：请求的是 Flash、规则想要的（model）是 glm-5.4、实际答话的（via）是 kimi-k3、不是手动强制，说明里写额度错误'); }
+    eq(((await row(f))?.calls), 1, 'M18c 这个会话记了 1 次调用（统计只记在实际应答的那一个请求上）');
+    acts['new-api|' + GLM] = 'ok';
+    await setT('10:06:00');                                // GLM 的熔断（300 秒）过了
+    const r2 = await call(relay, req(FLASH, LOOP_DONE), { session: f });
+    eq([r2.status, up(r2), viaHeader(r2), since('new-api', n0).slice(4)], [200, 'new-api', GLM, [GLM]], 'M18d GLM 恢复以后到了安全点：回到 GLM（时段分流想要的模型），不在工具循环里来回换');
+    eq((await row(f))?.model, GLM, 'M18e 会话记的实际模型回到 glm'); }
+  await reset();
+  { const nG = total('new-api'), nO = hits.opencode.length;
+    eq(up(await call(relay, req(FLASH), { session: sid(), agent: 'curl/8.5.0' })), 'opencode', 'M19 不是 Claude Code 的客户端（UA 不是 claude-cli）：不当作新 Flash 会话分流，留在 Flash → OpenCode');
+    eq(up(await call(relay, req(FLASH))), 'opencode', 'M19b 没有合法会话 ID：不分流');
+    const first = sid();
+    { const n1 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: first });
+      eq([up(r), viaHeader(r), since('new-api', n1)], ['opencode', null, []], 'M19c 第一次见到、但请求里已经有 assistant 回合的会话：不冒充新会话，保持原路由'); }
+    eq([total('new-api'), hits.opencode.length], [nG, nO + 3], 'M19d 以上三种情况主站都没有新请求');
+    const x4 = sid(), cc = await call(relay, req(FLASH), { session: x4, count: true });
+    eq([cc.status, up(cc), hits.opencode.at(-1).path, (await state()).sessions.some(s => s.id === sha12(x4))], [200, 'opencode', '/go/v1/messages/count_tokens?beta=true', false], 'M19e count_tokens（高峰、新会话）：不替会话发起分流，走 Flash → OpenCode 的 count_tokens；不新建会话');
+    eq([up(await call(relay, req(FLASH), { session: x4 })), since('new-api', nG)], ['new-api', [GLM]], 'M19f 计数之后第一条正式请求：会话还是新的 → 这时才分流到 GLM'); }
+  await setT('13:59:00');
+  const g = sid(), h20 = sid();
+  for (const s of [g, h20]) eq(up(await call(relay, req(FLASH), { session: s })), 'opencode', `M20 午休末尾绑定 Flash（${s.slice(0, 8)}）`);
+  await reconfig({ routing_rules: [{ id: 'weekday-peak', switch: { idleMinutes: 2 } }] });
+  { const h = await H(); eq([h.routing.rules.find(r => r.id === 'weekday-peak').switch, h.sessionRouting.idleMinutes], [{ mode: 'prefer-safe', idleMinutes: 2, forceAfterSeconds: null }, 2], 'M20b 规则里把空闲门槛改成 2 分钟：健康检查里规则和有效值都是 2'); }
+  await setT('14:00:59');
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: g });
+    eq([up(r), since('new-api', n0)], ['opencode', []], 'M20c 门槛 2 分钟：空闲 119 秒 → 不迁'); }
+  await setT('14:01:00');
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: h20 });
+    eq([up(r), viaHeader(r), since('new-api', n0)], ['new-api', GLM, [GLM]], 'M20d 门槛 2 分钟：空闲 120 秒整 → 迁到 GLM（精确按规则阈值，不读旧的 10 分钟）'); }
+  await reconfig({ routing_rules: [{ id: 'weekday-peak', switch: { idleMinutes: 0 } }] });
+  await setT('14:05:00');
+  { const n0 = total('new-api');
+    { const r = await call(relay, req(FLASH, LOOP_DONE), { session: i });
+      eq([r.status, up(r), viaHeader(r)], [200, 'new-api', GLM], 'M20e 门槛 0 分钟：不要求等待，安全点上直接迁'); }
+    const r = await call(relay, req(FLASH, LOOP_OPEN), { session: j });
+    eq([up(r), since('new-api', n0).filter(m => m === GLM).length, (await row(j))?.deferred?.reason], ['opencode', 1, 'history'], 'M20f 门槛 0 分钟、但还在工具循环里：仍然等安全点（0 只是不要求空闲，不是绕过安全点）'); }
+  await reconfig({ routing_rules: [], claude_session_idle_minutes: 20 });
+  eq((await H()).sessionRouting.idleMinutes, 20, 'M20g 旧字段 claude_session_idle_minutes = 20（没有规则覆盖时）：有效值跟着是 20');
+  await reconfig({ claude_session_idle_minutes: 10 }); }
+
+  // ================= C 优先级与夜间（M21–M30） =================
+  console.log('=== C ===');
+  if (ONLY.includes('C')) {
+  // M21：人为把"夜间"窗和高峰窗叠在一起（周四 10:00–10:59 算夜间）
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true, night_opencode_from: '10:00', night_opencode_to: '10:59' });
+  await setT('13:00:00', 16);                              // 周三午休：先把几个会话绑好
+  const P = sid(), Q = sid();
+  eq(up(await call(relay, req(FLASH), { session: P })), 'opencode', 'M21 会话 P 绑在 Flash → OpenCode');
+  eq([up(await call(relay, req(KIMI), { session: P })), up(await call(relay, req(GLM), { session: Q }))], ['new-api', 'new-api'], 'M21b 会话 P 再请求 kimi、会话 Q 请求 glm：都绑在主站');
+  eq((await post('/__relay_proxy_recent?force=1', { session: sha12(P), model: KIMI })).status, 200, 'M21c 给 P 指定强制模型 kimi');
+  await setT('10:30:00', 17);                              // 周四 10:30：既在"夜间"窗里、也在高峰窗里
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: P });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0), (await row(P))?.force?.model], [200, 'opencode', null, [], KIMI], 'M21d 夜间 + 高峰 + 手动指定叠在一起：夜间最高 —— P 这条请求走夜间模型 flash → OpenCode；高峰分流、强制 kimi 都暂不生效（强制没有丢）');
+    const n1 = total('new-api'), r2 = await call(relay, req(GLM, LOOP_OPEN), { session: Q });
+    eq([r2.status, up(r2), viaHeader(r2), since('new-api', n1), (await recent())[0].reason], [200, 'opencode', FLASH, [], '夜间规则，强制切换'], 'M21e 绑在主站 GLM 的 Q（过了截止、还在工具循环里）：同样被夜间规则强制迁到 flash → OpenCode，主站一个请求都不发'); }
+  await setT('11:30:00', 17);                              // 夜间窗（人为的）结束，只剩高峰窗
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: P });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'new-api', GLM, [GLM]], 'M21f 只剩高峰（P 空闲早满、在安全点）：高峰分流排在手动指定前面 → GLM（不是 kimi）'); }
+  await setT('12:30:00', 17);                              // 午休：高峰规则不匹配
+  { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: P });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'new-api', KIMI, [KIMI]], 'M21g 高峰规则不匹配时：手动指定照常生效 → kimi'); }
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: Q });
+    eq([r.status, up(r), since('new-api', n0)], [200, 'new-api', [GLM]], 'M21h 夜间结束、Q 到了安全点：恢复原来的绑定（主站 GLM）'); }
+  // M22–M30：默认夜间窗 23:00–08:59
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true });
+  { const h = await H(); eq([h.night.enabled, h.night.graceSeconds, h.night.from, h.night.to], [true, 300, '23:00', '08:59'], 'M22 夜间规则：默认 23:00–08:59、宽限 300 秒'); }
+  await setT('22:59:59');
+  const s1 = sid(), s2 = sid(), s3 = sid(), s4 = sid(), s5 = sid(), s6 = sid(), k1 = sid();
+  eq([up(await call(relay, req(GLM), { session: s1 })), up(await call(relay, req(GLM), { session: s2 })), up(await call(relay, req(GLM), { session: s3 })), up(await call(relay, req(GLM), { session: s4 })), up(await call(relay, req(GLM), { session: s5 })), up(await call(relay, req(GLM), { session: s6 })), up(await call(relay, req(KIMI), { session: k1 }))].every(x => x === 'new-api'), true, 'M22b 22:59:59（还差 1 秒进夜间）：几个老会话在主站绑定成功（GLM ×6、Kimi ×1）');
+  { const r = await call(relay, req(GLM), { session: sid() }); eq([r.status, up(r)], [200, 'new-api'], 'M22c 22:59:59 新会话要 glm：还是平常的日间规则 → 主站'); }
+  await setT('23:00:00');
+  { const n0 = total('new-api'), r = await call(relay, req(GLM), { session: sid() });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, []], 'M23 23:00:00 夜间新会话（要 glm）：立即改发 flash → OpenCode，不等宽限'); }
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: s1 });
+    eq([r.status, up(r), since('new-api', n0), (await recent())[0].reason, (await row(s1))?.pendingSwitch], [200, 'new-api', [GLM], '夜间宽限', { target: FLASH, deadline: '2026-12-17T15:05:00.000Z' }], 'M22d 23:00:00 老会话 s1 在工具循环里：宽限内继续主站完成这一轮；待切换的截止 = 23:05:00（北京时间）'); }
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: s2 });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, []], 'M23b 老会话 s2 到了安全点：宽限不用等，立即迁到 flash → OpenCode'); }
+  await setT('23:04:59');
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: s1 });
+    eq([r.status, up(r), since('new-api', n0), (await row(s1))?.pendingSwitch?.deadline], [200, 'new-api', [GLM], '2026-12-17T15:05:00.000Z'], 'M22e 23:04:59（截止前 1 秒）：s1 还在工具循环里 → 仍走主站；截止时刻没有因为这条请求往后挪'); }
+  await setT('23:05:00');
+  { const caps = (await H()).routing.capabilities.find(c => c.model === FLASH && c.provider === 'opencode'), n0 = total('new-api'), nO = hits.opencode.length;
+    const r = await call(relay, req(GLM, LOOP_OPEN), { session: s1 });
+    const sent = hits.opencode.slice(nO);
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0), (await recent())[0].reason], [200, 'opencode', FLASH, [], '夜间规则，强制切换'], 'M22f / M24 23:05:00 整（宽限到期）：s1 还在工具循环里 → 强制改发 flash → OpenCode（200），主站一个请求都不发');
+    eq([caps.midloop_verified, caps.history_compat_group], [false, null], 'M24b 这不是靠伪造能力标记放行的：deepseek-v4.1-flash@opencode 的 midloop_verified 仍是 false、没有兼容组（能力表没被改动）');
+    eq([sent.length, sent[0].model, sent[0].messages, sent[0].maxTokens, sent[0].tools], [1, FLASH, LOOP_OPEN, 256, undefined], 'M24c 发到 OpenCode 的只有这一个请求：只换了 model；messages 原样（toolu_01 的 tool_use / tool_result、顺序都在），max_tokens 不变，没有删改或伪造历史'); }
+  // M25：截止时主站的 SSE 正在输出 → 正常结束；客户端下一步工具调用只走 OpenCode
+  await setT('23:04:50');
+  acts['new-api|' + GLM] = 'sse-hold';
+  { const n0 = total('new-api'), sp = call(relay, req(GLM, LOOP_OPEN), { session: s4 }); sp.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1 && held[0].name === 'new-api', { timeoutMs: 3000, stepMs: 10 })), 'M25 23:04:50 老会话 s4 的流式请求已在主站开始应答（宽限内）');
+    await setT('23:05:30');
+    held.shift().end();
+    const r = await sp; delete acts['new-api|' + GLM];
+    eq([r.status, /"type":"message_stop"/.test(r.text), (await recent())[0].outcome, total('new-api') - n0], [200, true, 'complete', 1], 'M25b 时钟过了 23:05 才结束的在途 SSE：照常走完（200、完整、complete），没有被打断，也没有重放（主站只收到那一个请求）');
+    const n1 = total('new-api'), nO = hits.opencode.length, r2 = await call(relay, req(GLM, TOOL_STEP), { session: s4 });
+    eq([r2.status, up(r2), viaHeader(r2), since('new-api', n1), hits.opencode.length - nO, hits.opencode.at(-1).messages], [200, 'opencode', FLASH, [], 1, TOOL_STEP], 'M25c 客户端带着这一轮的工具结果再发下一步：只走 OpenCode（New API = 0 新请求），请求体原样'); }
+  // M26：截止后别的入口也不打 New API
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true, retry_waits_ms: [800] });
+  await setT('22:59:00');
+  const b1 = sid(), b2 = sid(), b3 = sid();
+  eq([up(await call(relay, req(GLM), { session: b1 })), up(await call(relay, req(GLM), { session: b2 })), up(await call(relay, req(GLM), { session: b3 }))].every(x => x === 'new-api'), true, 'M26 22:59:00 三个老会话在主站绑定');
+  await setT('23:04:59');
+  { const n0 = total('new-api');
+    acts['new-api|' + GLM] = '403c';
+    const p = call(relay, req(GLM, LOOP_OPEN), { session: b1 }); p.catch(() => {});
+    ok(!!(await waitUntil(() => total('new-api') === n0 + 1, { timeoutMs: 3000, stepMs: 10 })), 'M26b 23:04:59 宽限内 b1 的请求打到主站一次，拿到 403 并发限流，进入 800ms 退避');
+    await setT('23:05:01');
+    const r = await p; delete acts['new-api|' + GLM];
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, [GLM]], 'M26c 退避结束时已经过了截止：不再打主站，按当前时刻重算意图改发 flash → OpenCode（主站只有截止前那一次）'); }
+  { const n0 = total('new-api'), nP = probes['new-api'].length;
+    const cc = await call(relay, req(GLM, LOOP_OPEN), { session: b1, count: true });
+    eq([cc.status, up(cc), hits.opencode.at(-1).path, since('new-api', n0)], [200, 'opencode', '/go/v1/messages/count_tokens?beta=true', []], 'M26d 截止后的 count_tokens：走 OpenCode，不打主站');
+    const np = await fetch(relay + '/v1/models', { headers: { authorization: 'Bearer client', 'user-agent': 'claude-cli/2.2.0 (external, cli)', connection: 'close' } });
+    eq([np.status, total('new-api')], [503, n0], 'M26e 截止后不是 Anthropic 格式的请求：回 503 + 夜间说明，不转发主站');
+    sb.write('main.json', { keys: [...KEYS, { key: 'main-7777', group: 'a' }], allow: ['client'] });
+    await delay(3200);
+    eq([probes['new-api'].length, total('new-api')], [nP, n0], 'M26f 夜间池子里加了一把新 key：后台探测（问 key 的分组 / 清单）也没有打主站');
+    sb.write('main.json', { keys: KEYS, allow: ['client'] }); }   // 池子文件改回三把 key（下一次启动代理副本时生效），后面各段的 key 数不变
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true, max_concurrent: 1 });
+  await setT('22:59:00');
+  const q1 = sid(), q2 = sid();
+  eq([up(await call(relay, req(GLM), { session: q1 })), up(await call(relay, req(GLM), { session: q2 }))], ['new-api', 'new-api'], 'M26g（主站只有 1 个并发槽）两个老会话绑定');
+  await setT('23:04:45');
+  { const n0 = total('new-api');
+    acts['new-api|' + GLM] = 'hold';
+    const r1 = call(relay, req(GLM, LOOP_OPEN), { session: q1 }); r1.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M26h 23:04:45 q1 的请求占住了主站唯一的并发槽');
+    await setT('23:04:50');
+    const r2 = call(relay, req(GLM, LOOP_OPEN), { session: q2 }); r2.catch(() => {});
+    ok(!!(await settle(h => h.resources.queued === 1)), 'M26i 23:04:50 q2 的请求还在宽限里，排进队列');
+    await setT('23:05:01');
+    held.shift().end(); acts['new-api|' + GLM] = 'ok';
+    const [x1, x2] = await Promise.all([r1, r2]);
+    eq([x1.status, up(x1), x2.status, up(x2), viaHeader(x2), total('new-api') - n0], [200, 'new-api', 200, 'opencode', FLASH, 1], 'M26j 23:05:01 放行：占槽的那个（截止前就发了）照常 200；排队的那个拿到槽位后复核不通过 → 改发 OpenCode（主站没有新增请求）'); }
+  // M27：夜间 OpenCode 持续失败 / 额度耗尽 → 明确失败，不逃回 New API
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true });
+  await setT('23:10:00');
+  { const n0 = total('new-api'), nO = hits.opencode.length;
+    acts['opencode|' + FLASH] = '429';
+    const r1 = await call(relay, req(GLM), { session: sid() });
+    acts['opencode|' + FLASH] = '500';
+    const r2 = await call(relay, req(GLM), { session: sid() });
+    delete acts['opencode|' + FLASH];
+    eq([r1.status, r2.status, total('new-api') - n0, hits.opencode.slice(nO).every(h => h.model === FLASH)], [429, 500, 0, true], 'M27 夜间 OpenCode 回 429（额度用尽）/ 500：把明确的错误交回客户端（429 / 500），绝不逃回 New API（主站 0 个请求）');
+    const h = await H(); ok(h.keyPool.keys.every(k => k.state === 'active'), 'M27b New API 的 key 没有因为夜间目标失败而被熔断'); }
+  // M28：强制截止的目标已知硬能力不足 → 明确拒绝，不删历史、不打 New API
+  await boot({ fallbacks: CHAINS, night_opencode_enabled: true });
+  await setT('22:59:00');
+  const w = sid();
+  eq(up(await call(relay, req(GLM), { session: w })), 'new-api', 'M28 老会话 w 在主站绑定');
+  await reconfig({ model_capabilities: { [FLASH + '@opencode']: { context_window: 10000 } } });
+  await setT('23:05:01');
+  { const n0 = total('new-api'), nO = hits.opencode.length, r = await call(relay, req(GLM, LOOP_DONE, { system: 'x'.repeat(500000) }), { session: w });
+    eq([r.status, r.headers.get('x-relay-proxy-reject'), /夜间规则生效中/.test(r.text), total('new-api') - n0, hits.opencode.length - nO], [400, 'context', true, 0, 0], 'M28b 截止后老会话 w 的新请求：夜间目标的上下文放不下这段历史（已知硬能力不足）→ 400 + x-relay-proxy-reject: context，说明里写着夜间规则生效中；既不打 New API，也不往 OpenCode 发'); }
+  await reconfig({ model_capabilities: {} });
+  // M29：强制截止可以配置
+  eq((await post('/__relay_proxy_recent?settings=1', { night: { graceSeconds: 30 } })).status, 200, 'M29 设置接口保存夜间宽限 30 秒');
+  { const h = await H(), ns = h.routing.rules.filter(r => r.id === 'night-limit' || r.id === 'night-switch');
+    eq([h.night.graceSeconds, ns.map(r => r.switch.forceAfterSeconds)], [30, [30, 30]], 'M29b 健康检查：宽限 30 秒，夜间两条规则的 forceAfterSeconds 都是 30'); }
+  await setT('22:59:00');
+  const g30 = sid(), g0 = sid();
+  eq([up(await call(relay, req(GLM), { session: g30 })), up(await call(relay, req(GLM), { session: g0 }))], ['new-api', 'new-api'], 'M29c 窗口开始前（22:59:00）：两个老会话 g30、g0 都在主站绑定');
+  await setT('23:00:29');
+  eq(up(await call(relay, req(GLM, LOOP_OPEN), { session: g30 })), 'new-api', 'M29d 23:00:29（30 秒截止前 1 秒）：还在宽限里');
+  await setT('23:00:30');
+  { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: g30 });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, []], 'M29e 23:00:30 整（30 秒的截止到了）：g30 还在工具循环里也迁到 OpenCode（主站 0 个新请求）'); }
+  await setT('22:59:30');
+  eq((await post('/__relay_proxy_recent?settings=1', { night: { graceSeconds: 0 } })).status, 200, 'M29f 设置接口把宽限改成 0');
+  { const h = await H(); eq([h.night.graceSeconds, h.routing.rules.find(r => r.id === 'night-switch').switch.forceAfterSeconds], [0, 0], 'M29g 宽限 0：规则生效即强制'); }
+  { const n0 = total('new-api');
+    await setT('23:00:00');
+    const r = await call(relay, req(GLM, LOOP_OPEN), { session: g0 });
+    eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, []], 'M29h 宽限 0 时 23:00:00 老会话在工具循环里：立即强制改发（主站 0 个新请求）'); }
+  await reconfig({ routing_rules: [{ id: 'night-limit', switch: { forceAfterSeconds: 45 } }] });
+  { const h = await H(); eq([h.night.graceSeconds, h.routing.rules.filter(r => r.id === 'night-limit' || r.id === 'night-switch').map(r => r.switch.forceAfterSeconds)], [45, [45, 45]], 'M29i routing_rules 里只改 night-limit 一条的 forceAfterSeconds = 45：两条夜间规则都用它（只有一个有效截止）'); }
+  await reconfigBad({ routing_rules: [{ id: 'night-limit', switch: { forceAfterSeconds: 60 } }, { id: 'night-switch', switch: { forceAfterSeconds: 30 } }] }, /写得不一样/, 'M29j 夜间两条规则的截止写得不一样');
+  await reconfigBad({ routing_rules: [{ id: 'night-switch', switch: { forceAfterSeconds: null } }] }, /硬截止/, 'M29k 夜间规则写 null（永不强制）');
+  await reconfigBad({ routing_rules: [{ id: 'weekday-peak', switch: { forceAfterSeconds: 60 } }] }, /mode = force/, 'M29l 高峰规则（prefer-safe）写强制截止');
+  await reconfigBad({ routing_rules: [{ id: 'night-switch', switch: { mode: 'prefer-safe' } }] }, /mode = force/, 'M29m 把夜间规则改成 prefer-safe');
+  eq((await H()).night.graceSeconds, 45, 'M29n 一连串被拒的配置之后，生效的还是 45 秒（没有半生效）');
+  await reconfig({ routing_rules: [], night_switch_grace_seconds: 300 });
+  // M30：夜间结束，原绑定是 GLM 或 Kimi 的会话在安全点恢复；工具循环中不反向切
+  await setT('22:59:00');
+  const g1 = sid(), k2 = sid();
+  eq([up(await call(relay, req(GLM), { session: g1 })), up(await call(relay, req(KIMI), { session: k2 }))], ['new-api', 'new-api'], 'M30 夜里之前：g1 绑主站 GLM、k2 绑主站 Kimi');
+  await setT('23:06:00');
+  eq([up(await call(relay, req(GLM, LOOP_DONE), { session: g1 })), up(await call(relay, req(KIMI, LOOP_DONE), { session: k2 }))], ['opencode', 'opencode'], 'M30b 夜间：两个会话都迁到 flash → OpenCode');
+  await setT('09:00:00', 18);
+  eq([up(await call(relay, req(GLM, LOOP_OPEN), { session: g1 })), up(await call(relay, req(KIMI, LOOP_OPEN), { session: k2 }))], ['opencode', 'opencode'], 'M30c 次日 09:00 夜间结束，两个会话还在工具循环里：留在 OpenCode（不在循环里反向切）');
+  await setT('09:00:10', 18);
+  { const n0 = total('new-api');
+    const r1 = await call(relay, req(GLM, LOOP_DONE), { session: g1 }), r2 = await call(relay, req(KIMI, LOOP_DONE), { session: k2 });
+    eq([r1.status, up(r1), viaHeader(r1), r2.status, up(r2), viaHeader(r2), since('new-api', n0), (await recent())[1].reason], [200, 'new-api', null, 200, 'new-api', null, [GLM, KIMI], '夜间结束，恢复原来的模型'], 'M30d 到了安全点：各自恢复夜间之前的绑定（g1 → 主站 GLM，k2 → 主站 Kimi），说明"夜间结束，恢复原来的模型"'); } }
+
+  // ================= D 并发 / 断开 / 未验证 / 状态与管理端（M31–M34） =================
+  console.log('=== D ===');
+  if (ONLY.includes('D')) {
+  await boot({ fallbacks: CHAINS });
+  await setT('13:59:59');
+  const X = sid(), Y = sid();
+  eq([up(await call(relay, req(FLASH), { session: X })), up(await call(relay, req(FLASH), { session: Y }))], ['opencode', 'opencode'], 'M31 两个 Flash 会话 X、Y 绑在 OpenCode');
+  await setT('14:30:00');
+  acts['opencode|' + FLASH] = 'hold';
+  { const r1 = call(relay, req(FLASH, LOOP_OPEN), { session: X }); r1.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M31b 14:30（高峰）会话 X 的一个请求（工具循环中）留在 OpenCode 并被压着');
+    eq((await post('/__relay_proxy_recent?force=1', { session: sha12(X), model: GLM })).status, 200, 'M31c 给 X 强制 GLM');
+    await reconfig({ recent_refresh_s: 7 });
+    { const h = await H(); eq([h.config.state, h.refreshS], ['ok', 7], 'M31d 中间做一次无关的热加载：整份生效，没有半生效的状态'); }
+    await setT('14:30:05');
+    acts['opencode|' + FLASH] = 'ok';
+    held.shift().end();
+    eq((await r1).status, 200, 'M31e 先压着的那个请求完成（它开始时的绑定是旧的）');
+    await setT('14:30:10');
+    const r2 = await call(relay, req(FLASH, LOOP_DONE), { session: X });
+    eq([r2.status, up(r2), hits['new-api'].at(-1).model], [200, 'new-api', GLM], 'M31f X 到了安全点：按强制切到 GLM（主站）并确认新绑定');
+    eq((await post('/__relay_proxy_recent?force=1', { session: sha12(X), model: '' })).status, 200, 'M31g 取消 X 的强制：后面只看绑定');
+    await setT('12:45:00');
+    eq([up(await call(relay, req(FLASH, LOOP_DONE), { session: X })), viaHeader(await call(relay, req(FLASH, LOOP_DONE), { session: X }))], ['new-api', GLM], 'M31h 午休时 X 仍然走主站 GLM（绑定没被别的请求盖回去）');
+    eq(up(await call(relay, req(FLASH, LOOP_DONE), { session: Y })), 'opencode', 'M31i 另一个会话 Y 没受影响（午休，仍绑在 OpenCode）');
+    await reconfig({ recent_refresh_s: 10 }); }
+  { acts['new-api|' + GLM] = ['429', 'ok'];
+    const n0 = total('new-api');
+    eq((await call(relay, req(GLM), { session: sid() })).status, 200, 'M31j 让一把 key 在 GLM 上进入熔断（第一把 key 额度错误、第二把成功）');
+    const got = hits['new-api'].slice(n0), hot = got[0].auth;   // hot = 在 glm-5.4 上报了额度错误的那把 key（熔断按"key × 模型"记，假时钟不走 → 一直有效）
+    eq([got.length, got[1].auth !== hot], [2, true], 'M31k 确实换过 key');
+    delete acts['new-api|' + GLM];
+    eq((await H()).refreshS === 10, true, 'M31l 改之前刷新间隔是 10 秒（基线）');
+    await reconfig({ recent_refresh_s: 9 });
+    const n1 = total('new-api'), statuses = [];
+    for (let i = 0; i < KEYS.length; i++) statuses.push((await call(relay, req(GLM), { session: sid() })).status);   // 三条无会话的 GLM 请求：没有 session 粘着的 key，按组权重 / 组内轮询把三把 key 各选一遍
+    const keysUsed = hits['new-api'].slice(n1).map(h => h.auth), h9 = await H();
+    eq([statuses, h9.refreshS, keysUsed.length, new Set(keysUsed).size, keysUsed.includes(hot)], [[200, 200, 200], 9, 3, KEYS.length - 1, false], 'M31m 无关的热加载（刷新间隔改成 9 秒，整份生效）没有把熔断清掉：三笔 GLM 请求都 200，只在剩下两把可用的 key 上轮（两把都用到了），报过额度错误的那把 key 一次都没被选（还在 key × 模型的熔断里）'); }
+  clearAct(GLM); await reset();
+  // M32：客户端断开、SSE 已输出、排队取消
+  await boot({ fallbacks: CHAINS, retry_waits_ms: [3000] });
+  await setT('12:30:00');
+  { acts['new-api|' + KIMI] = '403c';
+    const n0 = total('new-api'), ac = new AbortController();
+    const p = fetch(relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': sid() }, body: JSON.stringify(req(KIMI)) });
+    p.catch(() => {});
+    ok(!!(await waitUntil(() => total('new-api') === n0 + 1, { timeoutMs: 3000, stepMs: 10 })), 'M32 Kimi 的请求拿到 403 并发限流，代理进入 3 秒退避');
+    ac.abort(); await p.catch(() => {});
+    await delay(3400);
+    eq(total('new-api') - n0, 1, 'M32b 客户端在退避里断开了：没有再发第二次（重试在客户端断开后停止）');
+    { const h = await H(); eq([h.inFlight, h.queued], [0, 0], 'M32c 并发槽和队列都放干净了'); } }
+  clearAct(KIMI);
+  { acts['new-api|' + GLM] = 'sse-hold';
+    const n0 = total('new-api'), ac = new AbortController(), s = sid();
+    const p = fetch(relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': s }, body: JSON.stringify(req(GLM)) });
+    p.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M32d GLM 的流式应答已经开始输出');
+    ac.abort(); await p.catch(() => {});
+    await delay(150); held.shift().end(); await delay(300);
+    delete acts['new-api|' + GLM];
+    eq([total('new-api') - n0, ((await state()).recent)[0].status], [1, 499], 'M32e SSE 已经输出后客户端断开：不重放（主站只收到 1 个请求），这条记成 499');
+    eq((await call(relay, req(GLM), { session: s })).status, 200, 'M32f 之后同一会话的请求照常'); }
+  await boot({ fallbacks: CHAINS, max_concurrent: 1 });
+  await setT('12:30:00');
+  { acts['new-api|' + GLM] = 'hold';
+    const n0 = total('new-api');
+    const r1 = call(relay, req(GLM), { session: sid() }); r1.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M32g 一个请求占住主站唯一的并发槽');
+    const ac = new AbortController(), s2 = sid();
+    const p = fetch(relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': s2 }, body: JSON.stringify(req(GLM)) });
+    p.catch(() => {});
+    ok(!!(await settle(h => h.resources.queued === 1)), 'M32h 第二个请求在排队');
+    ac.abort(); await p.catch(() => {});
+    ok(!!(await settle(h => h.resources.queued === 0)), 'M32i 排队的请求被客户端取消：从队列里撤掉');
+    held.shift().end(); acts['new-api|' + GLM] = 'ok';
+    eq([(await r1).status, total('new-api') - n0], [200, 1], 'M32j 被取消的那个请求没有发给上游（主站只收到占槽的那一个）'); }
+  // M33：普通跨模型历史没验证过 → 仍然拒绝 / 延后（夜间的例外不会全局放开）
+  await boot({ fallbacks: CHAINS, model_switch_policy: 'strict' });
+  await setT('12:30:00');
+  { const z = sid(), nk = total('new-api');
+    eq(up(await call(relay, req(GLM), { session: z })), 'new-api', 'M33 会话 z 先绑在主站 GLM');
+    acts['new-api|' + GLM] = '429';
+    const r = await call(relay, req(GLM, LOOP_OPEN), { session: z });
+    const got = seq('new-api', nk);                         // 第 1 个 = z 绑定时的那次成功，其余 = 这次请求在 GLM 上换 key 的尝试
+    eq([r.status, up(r), viaHeader(r), got.length, new Set(got.slice(1)).size, got.every(x => x.endsWith(':' + GLM))], [429, 'new-api', null, 1 + KEYS.length, KEYS.length, true], 'M33b strict + 工具循环中：GLM 额度耗尽后不许切到没验证过的 Kimi → Kimi 一次都没调（也没有被当成"回探"打一遍；每把 key 只试一次），把 GLM 的 429 交回'); }
+  await boot({ fallbacks: CHAINS, model_switch_policy: 'compatible' });
+  await setT('13:59:59');
+  { const s = sid(), nk = total('new-api');
+    eq(up(await call(relay, req(FLASH), { session: s })), 'opencode', 'M33c 会话绑在 Flash → OpenCode（compatible）');
+    await setT('14:20:00');
+    const r = await call(relay, req(FLASH, LOOP_OPEN), { session: s });
+    eq([r.status, up(r), viaHeader(r), since('new-api', nk), (await row(s))?.deferred?.reason], [200, 'opencode', null, [], 'history'], 'M33d 高峰、空闲满了、但工具循环没结束：compatible 下没验证过的 Flash → GLM 照旧不切（等安全点）'); }
+  // M34：新版状态保存 / 重启、管理端认证
+  await boot({ fallbacks: CHAINS, persist_file: sb.dir + '/state.json' });
+  await setT('17:50:00');
+  { const ps = sid(), pk = sid();
+    eq([up(await call(relay, req(FLASH), { session: ps })), up(await call(relay, req(KIMI), { session: pk }))], ['new-api', 'new-api'], 'M34 高峰末尾：ps 分流到 GLM、pk 绑在 Kimi');
+    eq((await post('/__relay_proxy_recent?save=1', {})).status, 200, 'M34b 立刻存一份（POST ?save=1）');
+    const raw = fs.readFileSync(path.join(sb.dir, 'state.json'), 'utf8'), o = JSON.parse(raw);
+    ok(raw.length > 100 && !raw.includes('main-1111') && !raw.includes('main-2222') && !raw.includes('alt-1234'), 'M34c 状态文件里有内容，但没有 key 明文');
+    eq(o.v, 2, 'M34d 状态文件是 v2');
+    await proc.stop(); proc = await startProxy(sb.script, relay, { args: clock.args });
+    { const h = await H(), st = await state();
+      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-17b', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-17b，两个会话和它们的统计 / 实际模型都读回来了'); }
+    await setT('18:20:00');
+    eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
+    const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
+    eq([(await plain('/__relay_proxy_health')).status, (await plain('/__relay_proxy_recent')).status, (await wrong('/__relay_proxy_health')).status, (await fetch(relay + '/__relay_proxy_recent?save=1', { headers: { ...ADMIN, connection: 'close' } })).status, (await post('/__relay_proxy_recent?force=1', { session: 'abcdef012345', model: GLM, pad: 'x'.repeat(9000) })).status], [401, 401, 401, 405, 413], 'M34g 管理端点：不带口令 / 口令错 = 401；带着口令用 GET ?save=1 = 405（改变状态只认 POST）；请求体太大 = 413');
+    ok(!/main-1111|main-2222|main-3333|alt-1234/.test(JSON.stringify(await state())), 'M34h 页面 JSON 里没有 key 明文');
+    ok((await call(relay, req(GLM), { session: sid() })).status === 200, 'M34i 管理端点要口令不影响转发'); }
+  await boot({ fallbacks: CHAINS, recent_page_user: '', recent_page_pass_sha256: '' }, async () => (await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } })).status === 403);
+  { const r = await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } });
+    eq([r.status, (await call(relay, req(GLM), { session: sid() })).status], [403, 200], 'M34j 没配口令：管理端点关闭（403），转发照常'); }
+  }   // D 段结束
+  await proc?.stop(); proc = null;
+} catch (e) {
+  failed = true; console.error('FAIL ' + ((e && e.stack) || e));
+} finally {
+  // 收尾：压着没回的假上游应答先放掉（不然代理副本和假上游之间还连着，关不掉），代理副本停掉，假上游最多等 3 秒
+  for (const x of held) { try { x.end(); } catch { /* 已经断了 */ } }
+  await proc?.stop();
+  for (const m of [MAIN, OPEN]) m.server.closeAllConnections?.();
+  await Promise.race([Promise.all([MAIN.close(), OPEN.close()]), delay(3000)]);
+  if (failed) console.error('sandbox: ' + sb.dir); else sb.rm();
+}
+if (failed) process.exit(1);
+console.log(`PASS ${T.n} checks（收口矩阵 M01–M34：模型路由 / 双向兜底 / 并发退避 / 高峰分流 / 夜间强制与截止 / 优先级 / 状态与管理端）`);
