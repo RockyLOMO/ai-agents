@@ -1,0 +1,36 @@
+# 发布工具（2026-12-18，发布 2026-12-17f 时写的）
+
+都在 AnZhi-PC 上跑或为它准备，凭据只在运行时从 `D:\home\.envKeys\relay-retry\` 读，这里没有任何 key / 口令。流程总览见 [部署与回滚.md](../部署与回滚.md)。
+
+| 文件 | 干什么 | 什么时候用 |
+|---|---|---|
+| `gen_switch.mjs` + `switch-pre.tpl.ps1` + `switch-guard.tpl.ps1` | 生成某一次发布**实际执行**的切换脚本：`deploy-switch.tpl.ps1` 原文（填好 `__SH__`）+ 插在 Stop 之前的预检 + 接在 `DONE` 之后的守卫。模板本身不改 | 每次切换 |
+| `guardtest.mjs` | 在本机沙箱里把生成的切换脚本真跑一遍（Stop / 换文件 / Start，PowerShell 5.1 `-File`，和线上同一种跑法），五种情形：预检中止、正常切换、新 build 起不来 → 自动回滚、起来的不是预期 build → 自动回滚、用手动回滚脚本回到旧 build | 改了模板 / 预检 / 守卫之后，以及每次切换之前 |
+| `start_detached.ps1` | 在 AnZhi-PC 上把一个脚本放进独立的隐藏 PowerShell 跑，stdout / stderr 落成文件，不依赖 SSH 会话的管道；可以顺手等它结束 | 彩排、切换、迁移预检，凡是长的或会改东西的远端脚本 |
+| `../builds/deploy-2026-12-17f/` | 这一次发布用过的一次性脚本：配置最小合并（`c1c_patch.ps1`）、状态迁移预检（`c5_mig.ps1`）、手动回滚（`rollback-to-16h.ps1`）、切换参数（`switch_params.json`） | 留档；下次发布照着改 |
+
+## 切换脚本比模板多出来的两段
+
+模板 `deploy-switch.tpl.ps1` 自己**没有回滚**：`Start` 之后只打一行 `LIVE_AFTER`。发起切换的会话（本机 Claude Code）自己就走这个代理，新 build 起不来的话它连下一句命令都发不出去，所以回滚必须在同一份脚本里：
+
+1. **预检（pre-block，Stop 之前）**：`SAVE_BEFORE_STOP` 之后立刻把旧 build 的状态文件留一份副本（新 build 会按自己的格式重写它）；再核对线上还是交接过来的那个 build、入口哈希对得上、备份都在、没有上次留下的 `.old` / `core\`。任何一项不对 → `SWITCH_END aborted`，什么都不停。
+2. **守卫（guard，`DONE` 之后）**：最多等 10 次（每次 2 秒）健康检查的 build 变成新版本；再核对健康检查是 JSON、`inFlight` / `queued` 不为负、管理页 200、线上入口哈希 = 暂存哈希、`core\` 里 8 个文件、暂存文件没剩下。都对着 → `SWITCH_END ok`；有一项不对就在同一份脚本里回滚：Stop → 失败的文件留作 `*.failed` → 旧入口 / core 回位 → 原配置和状态副本回位 → Start → 等 build 回到旧版本 → `SWITCH_END rolledback`（回滚也没起来是 `SWITCH_END rollback-failed`）。
+
+```bash
+# 1) 本机沙箱先跑一遍（Bash 工具，带 NO_PROXY）
+NO_PROXY=127.0.0.1,localhost node guardtest.mjs <仓库>/.ai-agents/relay-hub/scripts <仓库>/relay-hub <旧 build 单文件快照> T:/TEMP/ai/<日期>/guardtest
+# 2) 生成这一版的切换脚本
+node gen_switch.mjs <仓库>/.ai-agents/relay-dashboard/scripts <输出目录>/switch.ps1 <参数 JSON>    # { sh, bk, wantBuild, oldBuild, oldHash }，例见 builds/deploy-2026-12-17f/switch_params.json
+# 3) scp switch.ps1 和 start_detached.ps1 到 AnZhi-PC，核对哈希，然后：
+ssh … AnZhi@cloud.f-li.cn "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <远端目录>\\start_detached.ps1 -Script switch.ps1 -Log switch -WaitSeconds 600"
+# 4) 取回 switch.out 看 SWITCH_END 是哪一种
+```
+
+`gen_switch.mjs` 给 `d` / `kd` / `port` 参数时会把线上目录、口令目录、6016 换成别处（`guardtest.mjs` 就是这么用的），并且输出里不能再出现线上的路径或端口。
+
+## 这次踩到的坑（都写进了脚本）
+
+- **PowerShell 里逗号比 `+` 先算**：`@('a', 'b' + $tag)` 不是一对，是三个元素；`return @($true, [string]$x + ' core=' + 8)` 回来是四个（模板 `SYNC` 那行因此没有 `core=8`，只是显示问题）。一对一对的值要各写一句，或先算好再放进数组。`guardtest.mjs` 第一次跑回滚那一路就抓到了这个。
+- **经 stdin 喂的脚本（`-Command -`）里 `throw` / 终止性错误只结束当前这一行**，下一行照跑：2026-12-18 配置补丁的校验因此没能拦住写入（写进去一份无效 JSON，两分钟后从备份恢复，线上进程一直用旧快照）。带"不对就不做"逻辑的脚本一律 `-File`，校验放在写之前的同一条语句里，或者用 `exit`。
+- **整份彩排模板经 stdin 跑到第 102 行之后卡死**（远端 PowerShell 在等输入，一个字节都没回来，TCP 连接还是 Established；原因没查明）。同一份脚本用 `start_detached.ps1` 以 `-File` 跑 30 秒完事。长脚本都走它。
+- 沙箱试跑里，代理刚重启过的时候测试程序自己连接池里的 keep-alive 连接已经死了，POST 在它上面会 `ECONNRESET`（GET 会自己换连接重试）：等 300 ms 再试一次就好，不是被测对象的问题。

@@ -1,6 +1,6 @@
 # 明文 key 汇总，以及线上配置（含查询页口令哈希、上游令牌路径）
-relay-dashboard/private/
-relay-dashboard/relay-proxy.config.json
+relay-hub/private/
+relay-hub/relay-proxy.config.json
 
 # Local client configuration snapshots may contain credentials.
 /agents/backup/

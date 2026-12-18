@@ -35,6 +35,6 @@
 
 ## Verification & High-Risk Operations
 
-- Run verification proportional to the changes before finishing and report key results (at least targeted compile/build when builds are involved). State reasons and unverified scope if verification fails or is restricted.
+- Run verification proportional to the changes before finishing and report key results (run only tests covering the modified scope by default, plus targeted compile/build when builds are involved; do not run the entire test suite unless full-suite coverage is explicitly requested or required). State reasons and unverified scope if verification fails or is restricted.
 - **Git Rules**: Local `git commit` checkpoints are allowed after a verified standalone milestone; stage only explicit files from the current task. Confirm first if target files contain unrelated uncommitted user edits or are subject to team commit conventions. Without explicit instruction, never run `git push` or destructive operations (`reset --hard`, `clean -fd`, `push --force`, or rewriting pushed history).
 - **High-Risk Confirmation**: Explain impact and obtain confirmation before deleting/force-overwriting existing data, running destructive DB operations, or modifying remotes, CI, releases, permissions, or production configs. Self-created task temp artifacts may be cleaned up directly; verify absolute paths and ownership before recursive deletion.

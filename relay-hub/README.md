@@ -1,0 +1,418 @@
+# relay-hub（原 `relay-dashboard`，入口版）
+
+> **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
+
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；最新候选为 **`2026-12-17g`**，待部署；线上 AnZhi-PC 当前运行 **`2026-12-17f`**）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+
+# relay-retry-proxy（入口版）
+
+Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经过它，客户端不需要任何本地设置。查询页面叫「relay-hub 中转看板」（build `2026-12-17g` 起；16h–17f 曾叫「relay-dashboard 中转看板」）。
+
+```
+客户端 → cloud.f-li.cn:6015（frps）
+       → 隧道 → AnZhi-PC 的 frpc：new_api_https，https2http 插件，在这里解 TLS
+       → 本代理 127.0.0.1:6016
+       → 默认 https://new-api.gaojihealth.cn
+       → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
+```
+
+## 2026-12-17g：改名 relay-hub、前端美化与手机兼容、d 组权重 0 暂停 + 4 项小尾巴修复（本机已验证，待部署）
+
+1. **项目改名 `relay-hub`**：仓库代码目录 `relay-dashboard/` → `relay-hub/`、文档/测试脚本目录 `.ai-agents/relay-dashboard/` → `.ai-agents/relay-hub/`、看板标题与页头改为「`relay-hub 中转看板`」；保留入口文件名 `relay-retry-proxy.mjs`、管理端点 `/__relay_proxy*`、响应头 `x-relay-proxy*` 与远端运行目录 `D:\relay-dashboard`。
+2. **前端美化、便捷操作与手机兼容**（`relay-retry-proxy.mjs`）：
+   - tab 栏新增快捷按钮（立即刷新、2 次确认清熔断、立即存盘 + Toast 反馈）；「调用」与「会话」tab 增加客户端筛选条（全部/异常/兜底/已强制/有备注 + 关键词搜索，自动刷新保留筛选状态）；点击会话摘要 `code.sid` 一键复制、`#qpop` 增加「复制」按钮、会话页底部说明折行挪到 `.wrap` 外。
+   - 设置弹窗改为粘性头/尾弹性布局（小屏可顺畅滚动）；New API 分组负载改为紧凑卡片网格并实时显示占比预览（含 `0` = 暂停分配），JSON 路由区增加「格式化」按钮。
+   - 手机窄屏（`<= 720px`）下 `.bar` 自动折行，4 个 tab 横向不裁切，图例表 `table.ut` 与记录宽表在容器内横向滚动且首列 sticky。
+3. **New API 组显式权重 `0` = 暂停分配**（`core/key-pool.mjs` + 入口）：`group_weights` 里某组写 `0` 时，该组保留在活动列表中且占比为 `0%`，不参与路由候选、不发后台 key 探测、不计入全池耗尽判断；输入框留空 / `null`（从 `group_weights` 移除）仍按默认权重 `1` 算。**部署顺序注意**：AnZhi-PC 当前运行 `17f`（把 `0` 当 `1`），需等切换至 `17g` 后再将 `keys.json` 中 `d` 组从 `disabled_groups` 移出并设置 `"group_weights": { ..., "d": 0 }`。
+4. **4 项问题 / 小尾巴修复**：
+   - 修复 `probeKeys` 的 `POST /v1/messages` 探测缺少 `'content-type': 'application/json'`（17a 拆分时丢失、上游返回 400 的回归，新增单测 `J12` + 在 17f 快照上复现失败并在 17g 上通过）。
+   - 修复 `Install-RelayProxyTask.ps1` 里 `Get-ProxyHealth` 在 AnZhi-PC curl 8.0.1 下 `-K -` 标准输入被忽略导致健康行显示 401（改为临时 `-K` 配置文件并在 `finally` 删除）。
+   - 更新 `.ai-agents/relay-hub/scripts/deploy-switch.tpl.ps1`（补括号修正 `CheckStage` 返回数组被逗号优先拆散的问题，恢复 `SYNC` 行 `core=8`）。
+   - 更新 `.ai-agents/relay-hub/scripts/verify_page.mjs`、`mirror_local.mjs`、`test_live.mjs`、`guardtest.mjs`（修正 `minimax-m4` 兜底链旧预期 `[]`、`relay-hub` 标题、`group d` weight `0` / 10 把活动 key 与 `2026-12-17g`）。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17g'`；`run_all.ps1` 15 个套件全部 exit=0（`routing_core` 483、`settings` 129、`recent` 125、`ajax` 44、`persist` 132、`sticky` 31、`release_routing` 319、`resources` 138、`sessions` 177、`model_switch` 113、`force` 63、`keys` 65、`perf` 53、`chain` 31、`upstreams` 全过）；`tplcheck.mjs` 26/26（`SYNC ... core=8`）；`mirror_local.mjs`（off + persist + live 55 PASS，及 default / pending / active 各 46 PASS）；`guardtest.mjs`（情形 0/2/3/4 + 修复后的情形 1 共 40 项全过）。快照 `.ai-agents/relay-hub/builds/relay-retry-proxy.2026-12-17g/`（入口 `307,566` 字节，SHA256 前 16 位 `3E6084656B14F664`）。
+
+## 2026-12-17f：17e Review 的两个已复现问题（上游错误原样交回时的请求体 / 这个请求不再选的 key；**2026-12-18 21:12 已发布，线上 = 17f**）
+
+> 按 `docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md` 修 17e Review 里两个已经复现的问题。改了入口 `relay-retry-proxy.mjs` 和**一个** core 模块（`core/key-pool.mjs`），其余七个 core 模块没改（与 17e 快照的 SHA256 相同）；配置项、页面、部署模板、持久化格式、路由规则和已确认的业务策略都没动。写作时线上还是 2026-12-16h、没有动；**2026-12-18 21:12 已发布**，发布记录见 `.ai-agents\relay-dashboard\部署与回滚.md` 的 17f 一节。
+
+1. **上游的错误原样交回、而请求体还没收完**（入口 `passThrough`）：和 `replyJson` / `passError` 一样走 `dropUpload` / `lingerClose` —— 剩下的上传只排空、不保留、不记账；这条连接是回完即关的，应答改成 keep-alive。17e 漏了这一条路（不读错误体、直接交回的那些状态，如 500 / 502 / 404）：8 MiB 的请求在错误应答开始以后，剩下的请求体还整份留着并记账；预算被别的在途请求占着时会多出一次 Buffer 拒绝，并把已经开始交回的错误应答掐断（客户端只拿到前半段 + 连接复位）；`Connection: close` 的应答头还是 close。
+2. **这个请求不再选的 key（`shunned`）统一生效**（`core/key-pool.mjs` 的 `candidates` / `earliestKey` / `tryProbe` 多一个 `skip`）：17e 只在「正常选 key」那一处过滤，half-open 回探和额度错误后的 key 轮换不看它 —— 同一个请求刚说过「不再用它发送」，转头又拿它回探 / 重发。现在三处都带着这份名单；池里的 key 都被这个请求放弃过时它不回探，也不占回探的名额（`probing`、回探节奏都不动），下一条请求照常回探、恢复。
+
+**有意识的语义变化（相对 17e）**：① 上游错误原样交回而请求体没收完 → 剩下的只排空、不记账，`Connection: close` 的连接应答改成 keep-alive（17e 的第 ② ④ 条扩大到 `passThrough` 这条路；这类请求在「最近记录」里的请求大小是应答开始前已经收到的字节数）；② half-open 回探、额度错误后的 key 轮换不选本请求放弃过的 key，全被放弃过时这个请求不回探、由下一条请求回探；③ build 号 `2026-12-17f`。O-01～O-04 继续延期。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17f'`；新增 H01–H06（`test_resources.mjs` K 段 13 项、`test_release_routing.mjs` H 段 19 项）和单测 6 项（D14–D14f），每一块都先在 17e 快照上跑出 FAIL、再在修复后跑出 PASS；没有放宽断言、没有增大限制、没有删测试。最终候选的完整回归一轮（`run_all.ps1`，960 秒）：十五个套件全部 exit=0 —— chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、release_routing 319、resources 138、routing_core 477；`tplcheck.mjs` 26/26；`mirror_local.mjs`（active + persist + live）55 PASS / 0 FAIL。 逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17f 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17f 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17f/`（入口 + `core/` 8 个 + `manifest.json`；入口 299,780 字节，SHA256 前 16 位 `ABD2A09637A133AC`）。**独立 Linux F5 实测没有做**（本机没有 Linux 环境，也没有拿到现成的结果），见计划文档第 9 节。
+
+## 2026-12-17e：P1 修复收口（统一夜间硬约束 / 请求资源生命周期 / key 池热加载一致性 / 统一最终发送准入 / 有效应答才确认；**已随 17f 于 2026-12-18 21:12 上线**）
+
+> 按 `docs/2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md` 修 17d Review 的四项 P1 和「回探拿到 500 被当成回探成功」。改了入口 `relay-retry-proxy.mjs` 和**两个** core 模块（`core/transport.mjs`、`core/model-router.mjs`），其余六个 core 模块没改（与 17d 快照的 SHA256 相同）；八个模块的结构、配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间默认窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
+
+1. **夜间硬约束只有一份**（`core/model-router.mjs` 的 `nightConstraint`）：时间窗、允许的 provider、宽限 / 强制截止都从**编译后的夜间规则**里取，规则评估（`ModelRouter.nightActive`）和发送前的准入复核（`ProviderRouter.checkAdmission`）不再一个看 `routing_rules`、一个看旧字段。`routing_rules` 里对夜间两条规则只认 `enabled` / `match.timeWindows` / `action` / `switch`（`forceAfterSeconds`，旧写法 `graceSeconds`；`mode`）；写了别的键、两条规则的时间窗不一样、改成两个时间窗 → 整份配置拒绝（热加载保留上一次有效的那份）。配置文件 / 命令行里**显式写了** `night_providers`、里面却没有现在就有的 provider → 启动和热加载都拒绝，夜间规则不会因为名字写错而失效（没显式写、也没有叫 `opencode` 的 provider 的老配置照旧不生效，日志里提示一次）。
+2. **请求资源生命周期**（`core/transport.mjs`）：Buffer 预算的记账单在请求结束时关闭，之后 `add` 直接拒绝、不记账 —— gzip 期间客户端断开时，晚到的压缩副本不再记一笔没人放的账（以前 `buffered` 会一直停在那儿）。代理提前应答而请求体还没收完时（`StreamBody.discard`）：剩下的上传只排空、一块都不留。
+3. **key 池热加载一致性**（入口 `handle`）：key 一律按稳定 `keyId` 到**此刻的那一份**池子里重新找，不认发请求那一刻的实例和下标。拿到并发槽之后、每次真正发送之前都复核：排队 / 退避 / 压缩期间池子重载过、这把 key 被删了 / 停用了 / 被别的请求熔断了 → 不再发，本地重新选一把（这个请求里不再选它）。这把 key 专属的写入（冷却、限额）只在它还在当前池子里时写；session-sticky 不变。
+4. **统一最终发送准入**（`Transport.send` 的 `admitted`，`handle` 和 `forwardPlain` 共用一套判断）：所有异步准备之后、创建 HTTP request 之前同步复核 ① 客户端已取消 ② 最新的夜间硬约束 ③ 这把 key 还在池里、还可用 ④ 真实尝试次数没用完 ⑤ 重试时间预算没用完。被拒的不发、不占真实尝试次数：key 那一项是本地重新选，夜里那项是重算一次意图（每个请求最多一次），其余按现有方式收尾（夜间 503 / 并发 429 / 最后一次真实的上游错误 / 结构化 503 + Retry-After）；每被拒一次这个请求里就少一把可选的 key，不会无限重新选路。第一次正常发送仍不受总预算限制（上传 / 排队各有自己的超时），成功流的生成时间不受限。
+5. **有效应答才确认**（入口 `passThrough` 的 `confirm`）：回探成功、清这把 key 的限额证据、确认会话绑定 / 恢复目标都在同一个点做 —— 非流式要 2xx 且 HTTP 完整结束，流式要一个完整、合法的 `message_start` 事件。回探拿到 HTTP 500、只有响应头、半截 SSE 都**不算**回探成功：不解除熔断、不确认绑定、不清恢复目标。
+6. **提前应答 + `Connection: close`**（入口 `lingerClose`；计划外，新的回归 E04a 暴露的）：请求体还没收完就要应答、而这条连接是客户端要求「回完即关」的 → 应答改成 keep-alive 的。Node 对这类连接是应答一写完就关，客户端还在往里写时带着没读走的数据关连接 = 对端复位，这个应答可能丢（本机 Windows 实测：上传 8 MiB 的途中回 401，300 次里丢 10 次，17d 同样会丢；改成 keep-alive 以后 300 / 300 完整）。发完的由客户端自己关；发到一半不发的由 `upload_idle_timeout_ms` 断开。线上经 frpc（Go ReverseProxy）进来的连接本来就是 keep-alive，不受影响。
+
+**有意识的语义变化（相对 17d）**：① 夜间规则的覆盖范围收紧、显式写错的 `night_providers` 被拒（见 1）；② `clearQuota`（清限额证据）从「2xx 响应头」改到「有效应答」，`count_tokens` 的 2xx 也要等 HTTP 完整结束；回探只有有效应答才算成功（见 5）；③ 代理自己的上传方式被上游拒绝（分块上传回 400 / 411 / 415、gzip 没解开回 400 / 415）时不再把那个响应当成「上游对这个请求的结论」——重发不了（次数 / 预算用完）时回 503 + Retry-After（以前把这个 400 / 411 原样交回）；④ 提前应答的连接处理（见 6）；⑤ build 号 `2026-12-17e`。`strict` 策略和 `compatible` / `aggressive` 的差异只记录、不改（O-01～O-04 继续延期）。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17e'`；新增 E01–E10（`test_release_routing.mjs` G 段 49 项（含自带凭证的回探 E08b–E10b）、`test_resources.mjs` J 段 E03 / E04a / E04b / E04c 7 项）和单测 12 项（`nightConstraint`、预算关闭后不再记账），每一条都先在 17d 快照上跑出 FAIL、再在修复后跑出 PASS；F5 改成三种量法（强制 GC 后的存活堆 / ArrayBuffer 不涨 = 没有真实泄漏；不 GC 的 RSS 只用来排除「随流量线性增长」；数字进日志给 Linux 上核对），没有提高任何阈值。最终候选的完整回归一轮（`run_all.ps1`，940 秒）：十五个套件全部 exit=0 —— chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、release_routing 300、resources 125、routing_core 471；`tplcheck.mjs` 26/26；`mirror_local.mjs`（active + persist + live）55 PASS / 0 FAIL。 逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17e 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17e 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17e/`（入口 + `core/` 8 个 + `manifest.json`；入口 297,638 字节，SHA256 前 16 位 `C0AAF539DF5DEFA5`——17f 这轮按快照的 `manifest.json` 更正，原来写的 297,432 / `C4F0FBA8B7CCBA5A` 和入库的快照对不上）。
+
+## 2026-12-17d：上线阻断项最小修复（并发槽所有权 / 有效应答才确认绑定 / 真实尝试次数；**已随 17f 于 2026-12-18 21:12 上线**）
+
+> 按 `docs/2026-12-18-relay-core-routing-17d-fast-release-plan.md` 只修三个 P1 发布阻断项（R-01～R-03），**只改入口 `relay-retry-proxy.mjs`，八个 core 模块一个字节都没变**（17c / 17d 快照里 core 的 SHA256 相同）；配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
+
+1. **R-01 非 Anthropic 请求的并发槽所有权**（`forwardPlain`）：只有 `transport.acquire` 正常返回（真的占到槽位）之后才 `release`；排队满 / 排队超时 / 排队时客户端断开都没有占到槽位，不再把别人正在用的槽位放掉、把排队中的请求提前放进去 —— 在途计数不会变负，FIFO 不乱。透传期间仍由 `passThrough` 持槽到响应结束（17c 的 P1-01 不变）。
+2. **R-02 只有有效应答才确认会话绑定 / 恢复目标**（`passThrough`）：非流式要等 HTTP 完整结束（`res.complete`，而且此前没有 abort / error / 客户端先断开）；流式要等到一个被空行完整结束、`data` 能解析成 JSON 且 `type = message_start`、`message` 是对象的完整事件（`sseDecoder` 在 end / error 时补 flush 出来的半截事件不算）。只收到 2xx 响应头不算：之后断流 / 出错 / 客户端断开的，实际绑定、gen、恢复目标保持原样，也不重放。有效的 `message_start` 仍然立刻确认（不用等 `message_stop`），它之后断流不回滚；`count_tokens` 和非 Anthropic 请求本来没有绑定回调，行为不变。
+3. **R-03 真实上游尝试次数与本地路由动作分开**（`handle`）：重试预算只数真正发出去的上游请求（`sends`）；排队、跳过候选、换 key、发送前被夜间准入拒绝都不占次数（去掉旧的外层循环计数和 `attempt--` 特例）。重算 / 重试之后每次再发之前都再看一眼总预算（超了回结构化 503 + Retry-After，零新增上游请求）。并发限流的"给下一层留至少 1 次尝试 + 10 秒"改按剩余真实次数判断：剩余 ≥ 2 才再退避一次试本层，只剩 1 次直接让给下一层。`reroute` 每请求仍最多一次、`t0` 不重置、最后一步的同步 `admitted` 仍然有效。
+4. **延期（记录，不影响上线）**：O-01 `forwardPlain` 最终 429 的标记统一与历史错误选择；O-02 `tr.sentAt` 回滚与性能指标精度；O-03 新渠道 / 同模型跨 provider 能力校验 / 分时计费；O-04 真实模型兼容矩阵、真实跨昼夜、24h 压测、旧版迁移演练、UI。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17d'`；新增 D01–D06（`test_resources.mjs` I 段 20 项、`test_release_routing.mjs` F 段 41 项），十五个套件最终全 exit=0（`test_recent.ps1` 首轮有 4 项 FAIL，原因是脚本里 4 处写死的旧版本号，改脚本后单独重跑 125 / 0；产品代码两轮之间没变）；逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17d 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17d 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17d/`（入口 + `core/` 8 个 + `manifest.json`；入口 283,402 字节，SHA256 前 16 位 `22A15BBFA0662BC1`）。
+
+## 2026-12-17c：最小发布收口（并发槽生命周期 / 发送前夜间准入 / 并发 403 归一 / 宽限按实际绑定 / 恢复目标与来源分离；**已随 17f 于 2026-12-18 21:12 上线**）
+
+> 在 17b 上只修 `docs/2026-12-17-relay-core-routing-17c-minimal-release-plan.md` 的 P1-01～P1-05，**结构、依赖、页面、核心模块数量都不变**；没有扩大重构，也没有做真实模型能力专项验证。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
+
+1. **P1-01 正常响应不再提前释放并发槽**：非流式 / SSE 正常透传时 `passThrough` 持有已取得的槽位（`active` / `transport.release`）到上游响应 `end` / `error` 或客户端断开 / abort 为止（幂等 `finish()`）；`forwardPlain` 同样不提前释放。`max_concurrent=1` 时 A 已回 SSE header / `message_start` 但 `message_stop` 未到，B 继续排队、上游收到的 B 请求数 = 0；慢非流式响应也持槽。
+2. **P1-02 真正发送前的同步夜间准入**：`core/transport.mjs` 的 `send` 增加内部可选 `admitted` 回调，在最后一次 `await`（完整请求体准备 / 异步 gzip / `StreamBody.full` 降级）之后、创建上游 `request` 之前**同步**调用；入口传入 `ProviderRouter.checkAdmission({ providerId, logicalModel }, graceBinding(), Date.now())`（读最新快照）。拒绝抛 `TransportError('admission-denied')`，不创建 socket / 请求、不创建上游请求、不计上游尝试次数，并释放本次槽位 / 探测 / active；客户端尚未收到输出时最多按最新时刻重算一次意图（有预算则改发 OpenCode，预算已耗尽则明确 503，不重试）。`forwardPlain` 在每次真正发送前（含排队、403 退避之后）也检查准入，跨 23:00 一律回夜间 503 + `Retry-After`，不改造成 Anthropic 请求。
+3. **P1-03 并发限流不泄漏原始 403**：复用 `classifyError` 的 `concurrent` 分类，把最终透传路径（giveUp、缓存 / 历史错误、`upstream-aborted` 使用 `lastErr`、`forwardPlain`）的 **403 + concurrent** 统一归一为 `429 rate_limit_error`，保留 `retry-after: final_retry_after_s` 并带 `x-relay-proxy: concurrent-limit-exhausted`。真正的 403 鉴权保持 403；后续候选返回其他错误时按最后真实有效错误处理；并发限流不记熔断 / 额度耗尽。
+4. **P1-04 夜间宽限以实际 Session 绑定为准**：`evaluate` 取同一 `requested` 的最后确认实际绑定 `actualBinding`（model / provider / trusted / since），不再用 `bindingOf(day.model)`；同 Session 的其他 `requested` 不借用宽限，窗口前未绑 / 非可信绑定 / 新会话没有宽限，安全点立即切，23:05:00 整无宽限；入口 `graceBinding` 用同一绑定语义和最新快照复核。
+5. **P1-05 恢复目标与实际绑定 / 历史来源分离**：`actualBinding` / `fromModel` / `currentModel` 始终是当前 `requested` 最后一次已确认的实际应答；`SessionStore` 用绑定上的可选字段 `restore` 保存恢复目标（按 `requested` 隔离；旧绑定迁移时保留原 `by/want`，夜间新建非 Flash 会话按白天意图记目标且 `trusted/confirmed=false`；无模型 / provider 变化不产生记录），删除了旧的 `nightMigrated` / 入口发送前 `restoreNight`。只有实际目标成功确认（沿用 generation CAS）才清除恢复记录；4xx/5xx、发送前拒绝、连接失败、工具循环中的跨模型拒绝都保留实际绑定和恢复目标；SSE 在首个 `message_start` 后提交绑定 / 恢复；`count_tokens` 只读当前绑定 / 意图，不确认也不消耗恢复记录；跨模型恢复仍用真实 `fromModel/provider` 与目标能力做硬校验（不借用 `forcedByDeadline`）。状态文件仍为 v2，绑定数组在存在恢复目标时追加可选的第九项 `[model, providerId, keyTail, group, since, by, want, trusted(0/1), confirmed(0/1)]`，会话对象不再写顶层 `night` 字段；不做旧版状态迁移专项。
+
+**版本 / 测试 / 快照**
+
+- `BUILD = '2026-12-17c'`；C01–C14 Mock 回归落地见 `.ai-agents/relay-dashboard/测试套件.md` 的 17c 一节（`release_routing` 210、`resources` 96、`model_switch` 113、`routing_core` 459、`persist` 132 等，十五套件全 exit=0）。
+- 快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17c/`（入口 + `core/` 8 个 + `manifest.json` 共 9 个源码文件；入口 277,567 字节，SHA256 前 16 位 `EBC4A2ED5328B534`）；`tplcheck.mjs` 26/26；`mirror_local.mjs` 四变体（off / default / pending / active，带 persist + live）各 55 PASS。
+- 生产配置核对与上线步骤见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17c 一节；本轮没有读取或修改线上配置 / 进程。
+
+## 2026-12-17b：路由收口（统一优先级 / 迁移策略 / 双向兜底 / 并发退避；**已随 17f 于 2026-12-18 21:12 上线**）
+
+> 在 17a（和 16h）的基础上只收口路由合同，**八个 core 模块和目录结构不变**，没有新依赖、没有新页面。方案与验收矩阵见 `docs/2026-12-17-relay-core-routing-release-plan.md`。和 17a 那一节说法不一样的地方（§13 强制与分流的先后、含 `minimax-m4` 的兜底链样例、高峰 GLM 限额的退路）**以本节为准**。线上仍是 2026-12-16h，没有动；真实昼夜切换 / 真实模型能力（R18 等）按计划暂缓，Mock 通过只说明路由和协议结构转发是对的。
+
+**规则优先级（全部在 `routing_rules` 一张表里，大的先）**
+
+| phase | rule id | priority | 作用 |
+|---|---|---:|---|
+| constraint | `night-limit` | 1000 | 北京时间夜间只允许 `night_providers`（默认 opencode） |
+| intent | `night-switch` | 1000 | 夜间改发夜间模型（默认 `deepseek-v4.1-flash`） |
+| intent | `weekday-peak` | 900 | 高峰期（工作日 09:00–12:00、14:00–18:00）把符合条件的 Flash 会话切到 GLM-5.4 |
+| intent | `manual-force` | 800 | 手动指定（「会话」tab 的下拉框）；非更高优先级规则接管时保持 |
+| intent | `existing-binding` | 700 | 已有绑定（同一个会话接着用上次应答的模型） |
+| intent | `requested-model` | 0 | 客户端请求的模型 |
+| fallback | `same-model-failover` | 900 | 同模型换 key / provider |
+| fallback | `configured-model-chain` | 700 | 配置 `fallbacks` 的直接候选 |
+
+- **手动指定和高峰分流的先后**：高峰规则（900）只在会话**确实满足它的条件**时（新会话没有 assistant 回合；或既有绑定空闲满 `switch.idleMinutes` 且在安全点；或刚从兜底模型回来）排在手动指定（800）前面；其余时候手动指定照常生效（出高峰也照常）。手动指定的记录不会因为被高峰压过而丢。夜间（1000）始终最高。这一条按计划 §3.1 / §10.4 的"高峰次优先级"解释。
+- **规则的 `switch` 统一成 `{ mode, idleMinutes, forceAfterSeconds }`**（`core/model-router.mjs` 的 `evaluateSwitchPolicy`，纯函数，时钟 / 会话状态由调用方传入）：
+  - `mode`：`prefer-safe`（只在安全点切，越过不了任何门槛）或 `force`（到了强制截止就连"等安全点 / 工具循环没验证过"也越过，硬能力照查）。
+  - `idleMinutes`：整数 0 ~ 1440（默认 0）。只管已有绑定的会话要**空闲满多久**才主动迁（从最后一次请求结束算起，在途不算；等于即满足；新会话不等）。旧的 `claude_session_idle_minutes` 现在编译成 `weekday-peak` 的 `switch.idleMinutes`，不再有独立的 10 分钟常量。
+  - `forceAfterSeconds`：整数 0 ~ 600 或 `null`（默认 `null`，永不强制）。从规则时间窗"这一轮"的起点（`windowStart`）算，同一条规则的会话共用一个截止，**不随请求 / 会话重置**；只能写在带时间窗、`mode: "force"` 的规则上。旧的 `night_switch_grace_seconds` / `switch.graceSeconds` 就是夜间规则的这一项。
+  - 夜间两条规则（`night-limit` / `night-switch`）必须带时间窗、`mode: "force"`、`forceAfterSeconds` 是 0 ~ 600 的整数；`routing_rules` 里改哪一条都行，两条写得不一样或写成 `null` = 配置冲突，拒绝保存（不会半生效）。
+  - 内置高峰规则：`{ mode: "prefer-safe", idleMinutes: 10, forceAfterSeconds: null }`；夜间：`{ mode: "force", idleMinutes: 0, forceAfterSeconds: 300 }`。健康检查 / JSON 的 `routing.rules[].switch` 就是这个形状。
+  - 以后加"什么时段、哪些会话、等多久再强制"的规则只改配置（`routing_rules` 加一条或覆盖内置 id）。
+- **高峰分流**（和 17a 的判定一致，优先级改了）：工作日 09:00–12:00、14:00–18:00，新的 DeepSeek Flash 会话直接 GLM-5.4；已有 Flash 会话空闲满 10 分钟并且到了安全点，下一条请求才迁；在途的、工具循环没结束的保持原模型等安全点（不强制）；GLM 成功接管后绑定保持，高峰结束也不切回。**GLM 额度耗尽不再退回 Flash**：`peak-glm-exhausted` 停用，GLM 额度耗尽走配置里给 `glm-5.4` 写的普通兜底链（推荐的 `glm-5.4 → kimi-k3`），和直接请求 GLM 一样；`fallback_error_pattern` 命中才按额度类错误处理（推荐把 `1308` 这类 GLM 额度报文写进去，见下"发布前配置核对"）。
+- **双向兜底链**：`fallbacks` 的每一项是有序、有限的**直接候选**（不再要求"不能成环"）；`glm-5.4 → kimi-k3` 和 `kimi-k3 → glm-5.4` 可以同时写。校验每条列表：非空、不指向自己、归一化后不重复（`glm-5.4` 和 `glm-5.4[1m]` 算重复）。一次请求里**每个模型最多走一遍**（不会 A → B → A），候选按意图模型选、去重；手动强制仍按链成员推导候选（不重复）。
+- **403 并发限流 + 兜底**：退避按原序列（3/6/12/24/30 秒，默认累计 75 秒），但后面还有能用的下一层候选时，给下一层留至少 1 次尝试和 **10 秒**预算（`NEXT_RESERVE_MS`）——再等一次就要吃掉这份预留、或退避序列等完了，就直接放下这一层换下一层；没有下一层照旧等完整个序列再回 429。并发限流不记熔断、不算额度耗尽。
+- **夜间截止（`forcedByDeadline`）**：宽限期内优先在安全点切；过了截止（默认 23:05）即使会话还在工具循环里也**强制尝试**改发 OpenCode，不再因为"中途切换没验证过"只等安全点。越过的只有"等安全点 / 工具循环没验证过"两道门槛，**硬校验照旧**（目标能力未知、超上下文 / 输出上限、缺视觉 / 工具、`mcp_tool_use`、thinking 关不掉 → 明确 400，不删改历史）。截止落在排队 / 退避 / 换 key 中间的请求，拿到发送机会时复核准入不通过 → 用当前时刻重算一次意图（每个请求最多一次）；已经在输出的 SSE 不打断、不重放。截止后的新请求、重试、count_tokens、后台探测一律不打 New API。夜间目标不可用照旧回明确错误，不逃回 New API。
+- **兜底层激活 / 跳过**：兜底那一层过不了激活条件（`match.failureKinds`：如只在额度耗尽后才用）或跨模型硬校验时整层跳过，不再被当成"回探"打一遍（17a 的漏洞）。
+- **推荐的线上有效配置**（计划 §6.1；只列路由相关字段，不动 Key / 上游）：
+
+  ```json
+  {
+    "claude_session_routing": true,
+    "claude_session_idle_minutes": 10,
+    "night_opencode_enabled": true,
+    "night_opencode_from": "23:00",
+    "night_opencode_to": "08:59",
+    "night_switch_grace_seconds": 300,
+    "night_model": "deepseek-v4.1-flash",
+    "night_providers": ["opencode"],
+    "fallbacks": {
+      "glm-5.4": ["kimi-k3"],
+      "kimi-k3": ["glm-5.4"],
+      "minimax-m3.1-flash": ["glm-5.3-flash"]
+    },
+    "retry_waits_ms": [3000, 6000, 12000, 24000, 30000],
+    "retry_budget_ms": 120000,
+    "max_attempts": 12
+  }
+  ```
+
+  - 删掉 `fallbacks.minimax-m4`（旧链 `minimax-m4 → glm-5.4 → kimi-k3`）；M4 本身仍可直接请求、正常换 key（`minimax-m4` 不进入任何链）。
+  - `fallback_error_pattern` 要覆盖 GLM 的额度类 429（例如含 `1308`；默认只有 `2056|Token Plan|使用上限|公平使用`）。17b 起 GLM 的额度错误算不算"可兜底"只看这一项，不再有"高峰分流的 GLM 特殊认 1308"的分支。
+  - 线上配置没有在本轮读取；发布前按上面清单和 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17b 一节核对实际值（不打印 Key / 口令）。
+  - **规则生效后的实际路由关系**（单次请求的最大模型候选顺序）：M4 → M4；GLM-5.4 → GLM-5.4 → Kimi-K3；Kimi-K3 → Kimi-K3 → GLM-5.4；MiniMax M3.1 Flash → MiniMax M3.1 Flash → GLM-5.3 Flash；高峰分流的 Flash → GLM-5.4 → Kimi-K3；夜间 → OpenCode 的 DeepSeek V4.1 Flash。
+
+**测试与脚本**
+
+- 新套件 `test_release_routing.mjs`（176 项，收口计划 §8 的 M01–M34 矩阵；见 `.ai-agents/relay-dashboard/测试套件.md`）；`run_all.ps1` 现在十五个套件全过：chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 102、release_routing 176、resources 78、routing_core 439。`tplcheck.mjs` 26/26；`mirror_local.mjs` 四个变体（off / default / pending / active，带 persist + live）各 55 PASS（verify_page 46 + test_live 8 + 合计行）。
+- 新快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17b/`（入口 + `core/` 8 个 + `manifest.json`，SHA256 清单核对一致；入口 SHA256 前 16 位 `0FC6BDF1B38B5CC4`，271,998 字节）；17a 的快照原样保留。
+
+## 2026-12-17a：核心模块拆分、统一规则表、夜间硬约束、管理端点统一口令（**已随 17f 于 2026-12-18 21:12 上线**）
+
+> 这一节的改动**还没发布**，线上仍是 2026-12-16h（单文件）。拆分方案与验收见 `docs/2026-12-17-relay-claude-routing-plan.md`；回滚 / 切换步骤见 `.ai-agents/relay-dashboard/部署与回滚.md`。
+
+**组成**
+
+- 入口 `relay-retry-proxy.mjs`（Composition Root：读配置、组装模块、HTTP 服务、管理端点、看板）+ `core/` 下八个原生 ESM 模块（零依赖）：`model-router`（能力注册表、规则编译与评估、跨模型校验、历史检查）、`provider-router`（候选展开、失败分类后的下一候选、各类准入检查）、`key-pool`（稳定 key ID、session-sticky / sticky、半开探测、熔断）、`session-store`（会话状态、绑定、generation CAS、备注）、`provider-adapter`（Anthropic 请求 / SSE 解析、换 model、错误分类、usage 归一）、`transport`（连接池、gzip、排队与缓冲预算、流式收 / 发、小请求）、`config-store`（默认值只有这一份、校验、热加载、串行原子写）、`telemetry`（attempt / usage / 会话聚合、Float64 环形窗口、快照恢复）。
+- 一份 build = 入口 + `core\*.mjs`（按文件名排序）；清单 / 复制 / 核对用 `scripts/lib/relay-build.mjs`（`buildFiles` / `copyBuild` / `buildManifest` / `manifestDoc` / `verifyBuild`），PowerShell 侧是 `lib/relay-build.ps1`（同一规则）。新 build 的完整快照（入口 + `core\` + `manifest.json` 里的 SHA256）在 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17a\`，用 `node .ai-agents/relay-dashboard/scripts/snapshot_build.mjs` 生成 / 核对。发布时暂存成 `relay-retry-proxy.mjs.new` + `core.new\` + `manifest.new.json`（入口和 core 必须同一个版本；禁止新入口搭旧 core）；旧的单文件 16h 快照原样保留，可以直接回滚。
+
+**统一路由规则与跨模型切换**
+
+- 所有"什么时候、对哪些会话、用哪个模型、允许哪些 provider、失败后怎么兜底"收口为 `routing_rules`（`{ id, enabled, priority, phase, match, action, switch }`；phase = constraint / intent / fallback；match 支持 logicalModels、requestedAliases、originalProviderIds、weekday、timeWindows、sessionState、forcePresent、idleMinutes、failureKinds；action 支持 restrictProviders、preferModel、keepBinding、useForcedModel、useRequestedModel、appendFallback）。内置规则（`night-limit` / `night-switch` / `manual-force` / `existing-binding` / `weekday-peak` / `requested-model` / `same-model-failover` / `peak-glm-exhausted`）由现有字段（`night_opencode_*`、`claude_session_*`、`fallbacks`、`model_upstreams` 等）各编译一次；配置里的 `routing_rules` 按 id 覆盖内置规则（不能删除，`requested-model` 不能停用）或新增规则。时间统一北京时间、半开区间、可跨零点；旧写法 `to: "08:59"` 归一成不含 09:00 的 `to`（`toExclusive: "09:00"`）。
+- 跨模型策略 `model_switch_policy`（默认 `aggressive`；`strict` / `compatible` / `aggressive`，设置对话框里可选）：硬校验任何模式都会做——目标能力未知、超上下文 / 输出上限、缺视觉 / 工具、`mcp_tool_use` 历史目标不认、thinking 关不掉 → 不切（不静默删历史，返回明确错误）。**安全点**由真实遍历 `messages` / content blocks 判断（最后一轮结束、最后一条是用户的新输入；工具循环中不是安全点）。安全点上的跨模型切不受"循环中"限制；**工具循环中**（mid-loop）只有验证过的目标才能切（`history_compat_group` 相同，或 aggressive 且 `midloop_verified: true`），否则拒绝 / 等到下一个安全点。能力表初始只按官方文档填了 6 个模型的硬数字，`history_compat_group` / `midloop_verified` / `count_tokens` / `mcp_tool_use_history` 全是未知 —— 详见 `.ai-agents/relay-dashboard/模型能力核验.md`（怎么覆盖、怎么实测）。
+- 空闲多久不再是跨模型的理由（只影响会话状态和时段分流）；不同逻辑模型的绑定互不串。
+
+**夜间硬规则（默认开，23:00–08:59 北京时间）**
+
+- 时段内**一个 New API 请求都不发**：含重试、`count_tokens`、排队后出队、后台 key 探测、`emergency` 路径；已经在途的 SSE 响应照常结束。宽限 `night_switch_grace_seconds`（默认 300，0 ~ 600，设置里能改）只给"时段开始前就真实绑在 New API 上的已授权会话"完成当前这一轮；宽限结束（默认 23:05）后一个也不发。夜间目标不可用时回标准 503（`Relay-After` = 距时段结束或 `final_retry_after_s`）；重试跨过截止时也是标准 503，不会把截止前的上游错误重放给客户端。
+- 夜间目标 `night_model`（默认 `deepseek-v4.1-flash`）/ `night_providers`（默认 `["opencode"]`）可配；没有叫 `opencode` 的模型上游或 `night_opencode_enabled: false` 时规则不生效（`night.enabled=false`）。原来"夜间直接换 model 发 OpenCode"的 if 已从 `handle` 删除，现在走 `night-limit` + `night-switch` 两条规则 + `checkAdmission`。
+- `emergencyForward` 已删除：路由 / 池子自身出意外回标准 502 / 503，不再旁路转发。
+
+**Key 池、会话、重试与资源**
+
+- `key_pick` 默认 `session-sticky`：一个会话（× 模型 × provider）盯住第一次用到的那把 key；被限流 / 熔断后换下一把并记住；旧写法的 `random` 已停用——按 `session-sticky` 处理并在日志提示一次（配置里去掉这一项就不再提示），`sticky`（组盯住一个 key 用满 `key_hold_seconds`）保留。key 有稳定 ID（下标变了、热加载了仍然认得同一把），热加载保留仍存在的 key 的冷却；`POST ?reset=1` 才清熔断（热加载不再顺带清）。半开探测同一时刻只放一个。
+- 会话路由状态和"最近记录"脱钩：`session_max`（默认 10000）、`session_ttl_minutes`（默认 4320）；`recent_page_count` 只管看板和最近记录条数。被强制的会话不被上限淘汰。
+- 内部重试统一预算：`max_attempts`（默认 12）、`retry_budget_ms`（默认 120000，从第一次尝试算起）、`retry_jitter`（默认 0，0 ~ 0.5）；SSE 已经输出后不再重放；所有槽位 / 缓冲在 finally 里释放。所有候选都在熔断时不再"强制试最后一级"。
+- 资源上限：`max_request_bytes`（默认 64 MiB，超了 413）、`max_buffered_bytes`（默认 512 MiB，全局留住的请求体 / 改写副本 / gzip 副本）、`max_queued`（默认 128，每上游队列）、`queue_timeout_ms`（默认 120000）、`upload_idle_timeout_ms`（默认 120000，只管上传阶段，不管 SSE）；超时 / 满队列 / 预算不足回 503 + `Retry-After`、上传不动的回 408；错误响应缓冲 64 KiB 封顶，不缓存整份请求体做错误回放。16h 的 `Connection: close` 丢 413 的问题已改：先 `drainRest` 丢掉剩余上传、连接保持可用。
+
+**管理端点（health / recent / settings / force / note / save / reset）**
+
+- **一律 Basic Auth**（`recent_page_user` + `recent_page_pass_sha256` = sha256("用户名:口令")），没有"本机直连不用口令"，也不信 Host 头；没配口令 = 403 关闭；不认识的 `/__relay_proxy*` 路径 = 404（管理路径绝不转发给上游）；凭证错误 = 401 + `WWW-Authenticate`。
+- **改变状态的动作只认 POST**（必须带 `?force=1` / `?note=1` / `?settings=1` / `?save=1` / `?reset=1` 之一）：`POST ?save=1`（立刻落盘，200 / 409 没开或没东西可存 / 500 写失败）、`POST ?reset=1`（清空熔断，回 `{ ok, cleared }`）、force / note / settings 照旧要求 `application/json`（否则 415）。**GET `?save=1` / `?reset=1` → 405**（`Allow: POST`，JSON `{ ok:false, error }`）。
+- 健康检查 / JSON / 设置多了这些字段：`policy`、`routing`（`{ policy, idleMinutes, rules[], chains, capabilities[] }`，直接消费 ModelRouter 的结果）、`sessions`、`resources`（传输层计数与预算）、`limits`、`retry`、`tele`、`config`（配置文件热加载状态 `{ file, state, error, reloads }`）；JSON 还有 `sessionsMax`、`sessionTtlMinutes`。`night`（JSON / 健康检查 / 设置三处同一份）多了 `graceSeconds` 和 `policy`：`{ enabled, from, to, active, model, upstream, graceSeconds, policy }`。设置只读视图 12 项（多了 `policy`、`config`）；`pool.pick` 是 `session-sticky` 或 `sticky`（设置里选 `random` 会被拒 400）。
+- 设置保存的"路由配置"白名单 `ROUTING_KEYS` 扩到 26 项：原来的 9 项 + `model_providers`、`model_switch_policy`、`night_switch_grace_seconds`、`night_model`、`night_providers`、`routing_rules`、`model_capabilities`、`session_max`、`session_ttl_minutes`、`max_request_bytes`、`max_buffered_bytes`、`max_queued`、`queue_timeout_ms`、`upload_idle_timeout_ms`、`retry_budget_ms`、`max_attempts`、`retry_jitter`。设置里的 `night` 也接受 `graceSeconds`。
+- 配置新增项（默认值只在 `core/config-store.mjs` 的 `DEFAULTS` 里一份）：`night_switch_grace_seconds` 300、`night_model` "deepseek-v4.1-flash"、`night_providers` ["opencode"]、`model_switch_policy` "aggressive"、`session_max` 10000、`session_ttl_minutes` 4320、`max_request_bytes` 64 MiB、`max_buffered_bytes` 512 MiB、`max_queued` 128、`queue_timeout_ms` 120000、`upload_idle_timeout_ms` 120000、`retry_budget_ms` 120000、`max_attempts` 12、`retry_jitter` 0、`fallback_force`（内部联调钩子，默认空）。旧配置照常能用；`key_pick: "random"` 会提示一次并按 `session-sticky` 处理。
+
+**统计与落盘（状态文件 v2）**
+
+- 新 `core/telemetry.mjs`：token / 用量用 Float64 环形窗口（单槽 3,000,000,000 token 不溢出）、attempt 级结果（成功 / 不完整 / 失败 / 协议错误）、按模型和按组聚合；快照不含 key、请求体或原始会话 ID。
+- 状态文件 `v: 2`（多了会话绑定、模型能力相关的会话元数据、`tele` 的 attempt/metrics 等）；**16h 写的 v1 照样读**（下一次保存写成 v2），16h 以前的"页面 JSON 种子"也照样能导入。回滚到 16h 前先备份状态文件（16h 不认 v2）；部署脚本切换前照旧先 `POST ?save=1`。
+- 看板 / JSON / 设置只消费共享结果（`routingInfo()`、`nightInfo()`、`tele.view()`、`config.status()`），不再自己重复算规则。
+
+**测试与脚本**
+
+- 新套件 `test_routing_core.mjs`（388 项：八个模块单测 + 结构 / 依赖 / 构建清单 / 16h 旧 build 冒烟）、`test_model_switch.mjs`（98 项：夜间硬规则 / 宽限 / 截止后不打主站 / 三种模式 / 硬校验 / 绑定隔离 / 第三个 mock provider / SessionStore 上限 / 探测 / CAS）、`test_resources.mjs`（78 项：请求体上限 / 缓冲预算 / 队列 / 超时 / 重试预算 / 熔断期间不打上游）；共用夹具 `scripts/lib/relay-test-kit.mjs`（假时钟、假上游、管理口令、复制 build 都从这里来）。`run_all.ps1` 已包含这三套。
+- 部署链：`deploy-rehearsal.tpl.ps1` / `deploy-switch.tpl.ps1` 会核对 `manifest.new.json`（入口 + core.new 文件清单和 SHA256，单文件旧 build 走 legacy），管理 curl 全部带 `-u`，存盘用 `POST ?save=1`（旧 build 自动退回 GET）；`tplcheck.mjs` 26 项（对本机副本用 PowerShell 5.1 经 stdin 实跑两个模板）、`mirror_local.mjs` 四个变体各 46 项 + `test_live.mjs` 8 项、`verify_page.mjs`、`preview_setup.ps1` / `preview_gen.mjs` / `preview_shot.ps1`、`Install-RelayProxyTask.ps1`（健康检查带口令）、`relay-retry-proxy.bat`（不变：相对路径跑同目录的入口，自动找到 `core\`）都已跟到多文件 build 和统一口令。
+
+## 看板改名、设置对话框、夜间规则、会话备注（2026-12-16h，2026-12-16 23:44 已发布）
+
+16h 在 16g 的基础上做的，发布时 16g 的内容一起上线；发布时线上是 16h（2026-12-16 23:44 上线；发布时正在夜间规则时段内，切换完立刻生效）；**2026-12-18 21:12 起线上是 17f**。
+
+- **页面改名**：标题和页头叫「**relay-dashboard 中转看板**」（只是显示的名字——网址、响应头 `x-relay-proxy`、脚本和配置的文件名、口令都没动）。页头「刷新于」后面写明「每 N 秒自动刷新」。
+- **自动刷新间隔**默认从 5 秒改成 **10 秒**（配置 `recent_refresh_s`，3 ~ 300，热加载）。在「设置」里改了以后，已经开着的页面不用重新打开，下一次取数就按新的间隔。
+- **「设置」按钮**（tab 栏右边）打开一个对话框；「保存」后立刻生效、不用重启代理（只有「模型上游」那一项例外，要重启）。「还原」把表单恢复成代理里现在的值；Esc、点 `×` 或点卡片外面的遮罩关闭。
+
+  | 对话框里的一块 | 改的是 | 说明 |
+  |---|---|---|
+  | 页面：自动刷新间隔 | `recent_refresh_s` | 3 ~ 300 秒 |
+  | 夜间规则：开关、从 / 到 | `night_opencode_enabled`、`night_opencode_from`、`night_opencode_to` | 见下面「夜间规则」 |
+  | 会话：按时段分流、允许给会话强制模型、空闲分钟数 | `claude_session_routing`、`claude_session_force`、`claude_session_idle_minutes` | |
+  | New API 分组里的 key：组内选 key 的策略、最小时长 | `key_pick`（随机 = `random`，最小时长 = `sticky`）、`key_hold_seconds` | |
+  | New API 各分组的负载：每个组一个权重 | key 池文件 `keys.json` 的 `group_weights` | 填 0 或留空 = 不单设（按 1 算）。保存时**只改写文件里的这一项**：key、`allow`、停用的组、注释一字不动（写之前读回来核对），马上生效——直接换进正在用的池子，不重新加载，熔断和 sticky 盯住的 key 都不清。停用的组（d）这里改不了 |
+  | 路由配置（JSON 文本域） | `fallbacks`、`fallback_error_pattern`、`fallback_cooldown_ms`、`fallback_probe_ms`、`retry_waits_ms`、`key_probes_per_level`、`key_probe_budget_ms`、`key_error_pattern`、`model_upstreams` | 文本域里是这几项现在在配置文件里的 JSON。只认这几项；某一项写 `null` = 删掉它、回到默认值。保存时整份校验——热加载会查的那几项、重启以后起不起得来、兜底链不能跨上游、`glm-5.4` 不能离开主站——不通过就不写入，原因写在对话框底栏 |
+
+  - 保存 = 合并进配置文件里**现有的内容**（别的项和注释项原样留着，新项加在最后；值和默认值一样、文件里又没写的，不往文件里写）→ 校验 → 写文件（先写 `.tmp` 再改名）→ 立刻热加载；热加载没通过就把原来的文件写回去。口令的哈希、监听端口、日志 / 落盘文件的路径不在对话框里，页面既看不到也改不了。日志里每次保存记一行。
+  - 接口（口令和看页面是同一套）：`GET /__relay_proxy_recent?settings=1` 是对话框里的那一份数据（没有 key、没有口令的哈希）；`POST` 同一个网址、JSON：`{ "refreshS": 10, "night": { "enabled": true, "from": "23:00", "to": "08:59" }, "session": { "routing": true, "force": true, "idleMinutes": 10 }, "pool": { "pick": "sticky", "holdSeconds": 300 }, "groups": { "weights": { "a": 2, "b": 4 } }, "routing": { "fallbacks": { … } } }`，每一块都可以只带一部分。回 `{ ok, changed: [真正改了的项], restart: [], settings: { … } }`；校验不过 `400`（原因在 `error` 里）、不是 JSON `415`、没带口令 `401`。
+  - 配置文件和 key 池文件都在 Syncthing 的同步目录里：页面上保存以后，另一台机器上那一份约 1 分钟后跟着变（正常的同步，不用管）。
+- **夜间规则**（默认开）：配置 `night_opencode_enabled`、`night_opencode_from` / `night_opencode_to`（默认 `"23:00"` / `"08:59"`），都热加载。
+  - 时段：默认 **23:00 – 08:59**，按北京时间算（和会话分流的口径一样，不看机器的时区），"到"那一分钟算在内；"从"晚于"到"就是跨零点，两头相同 = 全天。
+  - 时段内**不调用 New API**：按模型本来要发 New API 的请求（没配专用上游的：`glm-5.4`、`kimi-k3`、`minimax-m4` 这些）改发 OpenCode——OpenCode 配了同名模型的原样发（那本来就走它），没配的把请求体里的 `model` 换成 OpenCode 配置里的第一个模型（现在是 `deepseek-v4.1-flash`：OpenCode 没有 glm / kimi）。本来就走 OpenCode 的请求（Flash）不受影响。`count_tokens` 也一样。
+  - 优先级：**夜间规则 > 强制模型 > 按时段分流**。后两样管的是"走 New API 的哪个模型"，时段内都不生效（「调用」tab 的说明里写「glm-5.4 → deepseek-v4.1-flash（夜间规则，强制暂不生效）」）；时段过了，会话的绑定和强制原样接着用。
+  - 两种情况直接回 `503`、不转发（报文里写明是夜间规则）：① 客户端的凭证不在许可名单里（`keys` ∪ `allow`）——OpenCode 的令牌是代理自己的，不拿去给别人用；② 不是 Anthropic 格式的请求（`/v1/messages`、`/v1/messages/count_tokens` 以外的，比如 `GET /v1/models`、`/v1/chat/completions`）。
+  - 时段内也不去问 New API 每个 key 的中转分组和模型清单（「分组负载」里已经问到的照旧显示；时段内启动的代理要等时段过了才问，最多晚 5 分钟）。OpenCode 自己报错（429 等）时原样交回客户端，**不会**拿 New API 的模型来兜底。
+  - 关掉：对话框里取消「开启」，或配置里写 `"night_opencode_enabled": false`。没有叫 `opencode` 的模型上游时规则不生效（页头那一行也不显示）。
+  - 页面和数据：页头多一行「夜间规则」——`关` / `未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash` / `生效中 · …`。JSON 顶上的 `night`（`{ enabled, from, to, active, model, upstream }`）、`recent[].night`（0 不是；1 普通改发；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM），健康检查的 `night`。日志里这类请求带 `[夜间规则]`。
+- **会话备注**：「会话」tab 的会话摘要后面有个 ✎，点开变成输入框：回车保存、Esc 取消，最长 40 个字。「调用」tab 的会话摘要一栏也跟着显示（灰色）。备注单独记（会话摘要 → 文字）：会话被上限淘汰了备注还留着，同一个会话再出现照样显示；跟着落盘（状态文件的 `notes`），重启不丢；最多 300 条，满了淘汰最早写的。接口：`POST /__relay_proxy_recent?note=1`，`{"session":"<12 位会话摘要>","note":"<文字；空字符串 = 删除>"}`；没有这个会话 `404`（备注只能写给已有的会话，会话不在了还能删）。JSON：`sessions[].note` 和顶上的 `notes`（会话摘要 → 文字）。
+- **额度那一栏的标签**：「官方剩余额度」的数据超过 75 秒（刚打开页面、正在重新查）时写「更新中…」，上一次没查成时写「更新失败，显示上次数据」（以前这两种都写「旧数据」）。
+
+## 查询页面改版（2026-12-16b）
+
+- 四个 tab 改名为「用量 / 调用 / 会话 / 分组负载」（网址仍是 `?tab=usage` / `recent` / `sessions` / `groups`）。
+- 顶部一行只显示版本、在途、排队、「近 24h 数据 仅内存」和刷新时间；页面上其他地方不再出现「24 小时」字样。
+- 页头卡片按上游显示：成功调用次数、当前并发（达到 `max_concurrent` 上限后等空位的请求才显示「排队」）、活动 key 数、限额错误次数，以及剩余额度（OpenCode 显示官方 5 小时 / 周 / 月剩余百分比，New API 显示「无官方数据」）。右侧小卡片显示会话分流状态（build `2026-12-16d` 起实时并发挪进「用量」页两张图例的「并发」一栏：按模型 = 记在实际应答的模型上的在途请求数，按组 = 正在用的 key × 在途数，合计行是全部在途请求数）。
+- 统计默认只在内存（144 个 10 分钟格、最近 N 条调用、最近 N 个会话；N = `recent_page_count`，build `2026-12-16d` 起调用和会话共用这一个上限，线上是 30），不写硬盘，重启清零；默认唯一落盘的是日志。**build `2026-12-16d` 起配置里写了 `persist_file` 就另外落盘**（最近记录、144 格、额度限制、会话的绑定和统计；有变化时最多每 `persist_interval_s` 秒写一次，代码默认 60、线上配的 1800 = 30 分钟；重启时读回。发布时切换脚本先 `?save=1` 再停，所以发布不丢；崩溃 / 断电最多丢一个间隔）。线上已经开了，状态文件是 `C:/Users/AnZhi/AppData/Local/Temp/relay-proxy/relay-proxy-state.json`（同步目录之外）。
+- 会话 tab 的压缩相关列写明「疑似压缩次数 / 平均压缩间隔 / 压缩间隔数」（压缩间隔数 = 疑似压缩次数 − 1，是算平均压缩间隔用的间隔个数）。
+- 手机排版（≤ 720 px）：单列卡片、紧凑间距、tab 条可横向滑动、表格在自身容器内横向滚动，页面本身不横向溢出。
+
+## 会话分流与同站负载均衡（2026-12-16a）
+
+- `claude_session_routing` 启用 Claude Code 会话分流，启动时读取。仅针对发到本入口、使用 Flash、有 claude-cli User-Agent 与原生 x-claude-code-session-id 的请求。北京时间周一至周五 09:00–12:00、14:00–18:00，含起点、不含终点。以首条消息到达代理为准。
+- 窗口内新会话用 New API 的 `glm-5.4`。已有 Flash 会话从最后一个响应结束算起，空闲满 `claude_session_idle_minutes`（默认 10 分钟）后，窗口内下一条消息才切换。仅改这个数字约 2 秒热加载，跨机器另计同步耗时。正在处理的请求不切换。计数请求只读会话绑定。GLM 绑定跨时间边界保留。
+- 首次见到且带历史的会话先走 Flash。无法识别 CLI 或 ID 的请求走原路由。代理无法判断从未见过的会话此前空闲多久。只保留最近 `recent_page_count` 个会话（默认 20，线上 30；和「最近调用」共用这一个数）的摘要、选路和统计，被上限淘汰后按首次见到处理（之前绑定 GLM 的也回到 Flash，再空闲满 10 分钟才切回来）。配了 `persist_file` 时重启后读回（build `2026-12-16d`）。转发中的会话保持选路至响应结束。
+- 因会话规则转到 GLM 的请求，只有 GLM 所有 key 均有有效限额记录时才回 OpenCode Flash。主站逐个换 key，单次最多一轮并保留总探测时间上限；未证实全池限额的故障不跨站。限额到期后已绑定 GLM 的会话可重新走 GLM。显式选择其他模型的请求沿用原链。
+- 上游各自管理并发槽、队列、额度错误、熔断、组权重、key 权重。OpenCode 的 `token_file` 兼容为组 a、权重 1、一个 key；扩容可改用和主站相同格式的 `key_pool_file`。凭据文件内容热加载，路径更改需重启。分组表按上游独立计算流量占比；趋势图中 OpenCode 的 a 组标为 `opencode/a`。未提供官方额度的上游在卡片上显示「无官方数据」，JSON 里的 quota 为 null。
+- `?tab=sessions` 按会话显示成功调用、最近输入 token（含缓存）、峰值、疑似压缩次数、平均压缩间隔、压缩间隔数、最近压缩及压缩前 → 后。build `2026-12-16d` 起「调用」tab 有单独一列会话摘要（和这里的是同一个），行样式也和「调用」tab 一致：时间灰字、左侧色条（这里 = 上游的颜色）。16e 起第一列叫「时间」只写时刻（日期在鼠标提示里），最近输入 / 峰值 / 压缩前 → 后带 K / M（精确数在鼠标提示里）。可识别 ID 的请求才有记录，统计不保存正文。没有可靠的客户端窗口上限，输入量仅代表这次调用。
+- **强制模型（build `2026-12-16f` 起）**：「会话」tab 每行最后一个下拉框，默认「跟随规则」。给会话选了模型之后，它的请求（`count_tokens` 也算）都改用这个模型发出去，再走这个模型**原本的路由**——上游、key 池、兜底链全部复用，不另写一套：DeepSeek（`deepseek-v4.1-flash`）→ OpenCode；`glm-5.4` → New API，兜底 `kimi-k3`；`kimi-k3` → New API，兜底 `glm-5.4`。表格下面一行「强制后各走哪里」列出了能选的模型和各自的走法（别的上游的模型 + 主站这边认识的模型，常用的排在前面，最多 60 项）。
+  - 模型名按上游那边的**原文**写：中转报出来的模型名带大小写（key 清单里有 `Kimi-K2.6`、`MiniMax-M3.1`、`MiniMax-M3.1-Flash`），写成小写不保证它认；`[1m]` 这类后缀对上游也有意义（`glm-5.4[1m]`）。所以下拉框里列的是原文——同一个模型有几种写法的各算一项（`glm-5.4`、`glm-5.4[1m]`），归一后的名字（小写、去掉后缀）只用来选路、记统计、认兜底链。
+  - 强制优先于上面的分流规则：强制的会话不再按时段 / 空闲切 GLM，也不因 GLM 全池限额回 Flash；选回「跟随规则」就取消、回到规则。（2026-12-17b 改：手动 800 低于匹配的高峰分流 900，见上面 17b 一节；其余时候（含非高峰）强制仍优先于已有绑定。）
+  - 兜底链的口径：配置 `fallbacks` 里给这个模型写了的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分（`glm-5.4` 没写链，它在 `minimax-m4` 的 `[glm-5.4, kimi-k3]` 里 → 兜底 `kimi-k3`）。**这一条只对强制的会话生效**，没强制的请求兜底链还是只认配置里写的那几条。
+  - 被强制的会话不被会话上限淘汰（全是强制的才淘汰最久的）；强制跟着落盘，重启不丢（读回时只核对「像个模型名」，不核对可选清单——刚启动时 key 清单还没探测回来）。配置或上游变了以后，模型不在可选范围里的，下拉框里会标「已不在可选范围」，选回「跟随规则」即可。
+  - 见过的写法跟着落盘（build `2026-12-16g` 起；16g 没有单独发布，随 16h 一起于 2026-12-16 23:44 发布）：状态文件多一项 `models`（只有模型名），重启后下拉框里照样有这些写法；强制记录里的写法也算进清单，代理重启不会把强制成 `glm-5.4[1m]` 的会话换成 `glm-5.4`。
+  - 页面脚本走 `POST /__relay_proxy_recent?force=1`，请求体 `{"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>"}`；口令和看页面是同一套，只收 JSON。`model` 给清单里的原文最好，手写归一名字（小写）也认，按清单里这个模型的写法发。JSON：`forceModels` 每项 `{ model, as, via, chain }`（`as` = 原文）、`sessions[].force = { model, as, at }`。
+  - 配置 `claude_session_force`（默认 `true`，热加载）设成 `false` 可以整个关掉：已设置的强制留着、不生效，下拉框变成禁用。
+- 仅比较同上游、同模型、没有重叠的成功请求。输入减少至少 40% 且至少 16,000 token、请求体减少至少 25%，下一轮输入和体积仍低于原来的 80% 和 90% 才计一次。间隔按两次下降请求到达的时间差计算，包含空闲时间，至少两次才显示。切换分支或回退也可能造成下降。
+- 监控 JSON 的 `usage.upstreams`、`groups[].upstream`、`groups[].inFlight`、`groups[].keys[].inFlight`、`recent[].requested` 分别表示上游汇总、分组归属、组并发、key 并发、客户端请求的模型。实际处理模型见 `via || model`。本地健康检查的 `sessionRouting` 展示开关、窗口和空闲分钟数；16f 起还有强制模型的开关（`force`）和强制中的会话数（`forced`）。
+
+## 模型路由与监控
+
+- 默认上游由 `upstream` 指定。New API 使用 9 个活动 key，a/b/c/e 权重 2/4/4/4。原 d 组保存在 `keys.json` 的 `disabled_groups.d`，不参与鉴权、探测和请求。e 组现为 #9，旧记录按末四位辨认。
+- `model_upstreams.opencode` 指定 `base_url`、`models` 和 `token_file`。`deepseek-v4.1-flash` 的消息与计数请求默认使用 OpenCode Go，保留查询参数及 Claude 原生会话头。客户端需提供活动池或 allow 中的凭据。专用令牌仅从 `.envKeys/relay-retry/opencode.token` 读取，使用 Bearer 转发。会话限额回退见上文，连接池及压缩退避独立。新增路由需重启。
+- `/__relay_proxy_recent` 默认每 10 秒刷新（build `2026-12-16h` 起，以前是 5 秒；配置 `recent_refresh_s`，「设置」里能改）。页头按上游卡片列出成功调用次数、当前并发（达到 `max_concurrent` 上限后等空位的请求才多显示「排队」）、活动 key 数、限额错误次数和剩余额度（OpenCode 显示官方剩余额度，New API 显示「无官方数据」）；右侧小卡片是会话分流状态（16h 起下面多一行「夜间规则」；实时并发 16d 起挪进了用量图例的「并发」栏）。每次上游尝试从发送阶段计到响应结束，排队、退避、后台探测不计入；自带凭据合并显示。分组页 × 数字为当前并发。最近记录按上游区分。JSON 见 `usage.upstreams`、`concurrency`、`recent[].upstream`、`goQuota`。
+- OpenCode 额度来自 [Go 官方接口](https://opencode.ai/docs/console/go/#usage)，表示账号的 5 小时、周、月剩余百分比，悬停看重置时间。打开监控页后按需更新，缓存 60 秒；上一次没查成时标「更新失败，显示上次数据」（16h 起，以前标「旧数据」；数据超过 75 秒、正在重新查时写「更新中…」）。调用费用仍为原页面固定单价估算，不能用来推算订阅剩余额度。
+
+## 默认上游处理流程
+
+1. **403 并发限流自动重试**：中转回 `403 You've reached your concurrent request limit` 时，按 3/6/12/24/30 秒退避重试；仍不行就转成 429 交给客户端自己重试，不让回合直接死掉。
+2. **跨模型兜底**：某一级模型报额度类 429（MiniMax 的 2056 Token Plan、glm 的 1308/1310 使用上限、1313 公平使用）时，同一请求先**换一个 key** 再试，不行才改用链上下一个模型。当前链（`kimi-k3` → `glm-5.4` 是 2026-12-11 晚新增的，m4 的链一直没变；**2026-12-17b 起的目标配置是删掉 `minimax-m4` 的链、`glm-5.4` ↔ `kimi-k3` 双向、`MiniMax-M3.1-Flash` → `glm-5.3-flash`，见上面 17b 一节和 `fallbacks` 的推荐值**）：
+   - `minimax-m4` → `glm-5.4` → `kimi-k3`
+   - `kimi-k3` → `glm-5.4`
+   - `MiniMax-M3.1-Flash` → `glm-5.3-flash`
+
+   **链尾只是临时兜底**：某一级所有 key 都在熔断中时，每 30 秒（`fallback_probe_ms`）放一个请求回去探，一成功就切回，不会一直停在链尾。
+   **模型回 503 也兜底**（2026-12-11 起）：中转对某个模型回 503（"分组 X 下模型 … 无可用渠道" = 上游通道下线，或只是这个 key 的分组没有这个模型；报文有中文也有英文，都认）。池子里的请求先换一个别的 key 再试；短时间内有 2 个不同的分组都回 503，就按"整个模型不可用"处理，链上还有下一级时直接走下一级，这一级只留给回探（每 30 秒一个）。只有某一个分组的 key 没有这个模型时不算，照旧用别的 key。没有下一级可退时（链尾、不在链里的模型）把 503 原样交回。
+3. **key 池：按权重分担 + 不可用自动切换**：客户端出示的凭证在 `keys.json` 里时，由池子代为出 key。
+
+## key 池
+
+`D:\home\.envKeys\relay-retry\keys.json`（Syncthing 同步到 AnZhi-PC，改完保存 2 秒内热加载）：
+
+```json
+{
+  "group_weights": { "a": 2, "b": 4, "c": 4, "e": 4 },
+  "group_notes": { "a": "rocky", "b": "hxj", "c": "mse", "e": "czc" },
+  "keys":  [ { "key": "sk-…", "group": "a" }, { "key": "sk-…", "group": "b" }, { "key": "sk-…", "group": "b", "weight": 4 } ],
+  "allow": [ "sk-…" ]
+}
+```
+
+- **两级分担**：先在组之间按 `group_weights` 平滑加权轮询（当前 a : b : c : e = 2 : 4 : 4 : 4），再在选中的组里选 key。组间权重除了改这个文件，16h 起也能在查询页面「设置」对话框的「New API 各分组的负载」里改（保存后写回这个文件的 `group_weights`，其余一字不动，马上生效）。
+- `group_notes`（可选，2026-12-11 起）：组的备注（谁的组），组名 → 文字，最长 20 个字。**只用于显示**：分组表和用量图的图例里跟在组名后面，鼠标停在组徽章上也能看到；不参与选 key。没有 key 的组不会出现在页面上。
+- **组内**（两种策略，配置 `key_pick`，build `2026-12-16e` 起）：① `random`（默认）= 有带 `weight` 的 key 就按权重分；都没有 `weight` 就随机。② `sticky`（**线上用的是这个**）= 这个组盯住一个 key 连续用满 `key_hold_seconds`（线上 300 秒）才换下一个（候选里排在它后面的那个，到头绕回），换的时候重新计时；盯住的 key 被限流 / 熔断后，下一次选择马上换到别的 key，不用等满。两种策略下都是：不写 `weight` 的 key 只在同组带 weight 的都不可用时才用；重载 key 池后从头来。盯住谁、从何时起、还剩几秒见健康检查的 `keyPool.sticky`，换 key 时日志写一行「组 a：key #2(…alCx) 用满 300 秒，换到 #3(…BGS1)，至少用 300 秒」。
+- **可用性按整体判断**：一个模型只在"能用它的 key"上发——1 个 key 能用就全给它，2 个能用就它俩分担，以此类推；所有 key 都不能用这个模型时，整体切到下一个模型（如 glm-5.4），由下一个模型承担全部流量。
+- **某个 key 不可用时**（401 无效、被封禁、自身额度 / 频率限额、分组下没有这个模型、令牌没开这个模型）自动切到其余可用的 key；某个组的 key 对某个模型都不可用时，这个组自动退出，流量全落到其它组。中转的提示语跟着请求的语言走（同一件事有中文也有英文），代理两种都认；其中"只是这个 key × 这个模型不行"的（分组下没有这个模型、`This token has no access to model …` 该令牌无权访问模型）只熔断这一对（30 分钟），这个 key 请求别的模型照常。
+- **尽快找到能用的 key**：同一个模型上换 key 去试，最多 6 个、且失败累计耗时不超过 8 秒——失败回得快（key 自己的限额）就多试几个，力争一次请求内找到；失败回得慢（整条通道被限）就不多试，尽快换下一个模型。
+- `allow`：额外接受的客户端凭证——客户端拿它进来，由池子代为出 key，本身不参与分担。
+- **只有出示 `keys` 或 `allow` 里凭证的请求才会被接管**；其它凭证原样转给中转（由中转自己去拒）。入口在公网上，不能变成"谁来都能用池里的 key"。
+- 日志、健康检查、响应头里只出现"序号(末 4 位)"，不出现 key 本身。**不要把这个文件的内容贴到聊天或日志里。**
+
+当前池（2026-12-15 起，d 组停用）：a 组 5 个 key，b 组 2 个 key，c 组 1 个 key，e 组 1 个 key，组间 2 : 4 : 4 : 4。实测（2026-12-14、d 组还在的时候）：加 e 组之后经入口发 30 个请求，落点 4 : 7 : 7 : 6 : 6。组的备注（2026-12-11 起，e 是 12-14 加的）：a rocky、b hxj、c mse、e czc（d zy 已停用）。每个 key 在中转那边的分组：#1 jszt、#2 zhmd、#3 huyi、#4 zhgyl、#5 yunwei、#6 fuwuduan、#7 zhgyl、#8 huyi、#9 huyi（页面「分组负载」里每个 key 后面带着，2026-12-14 起代理自己问的）。
+
+加 key：`node D:\projs\ai-agents\.ai-agents\relay-hub\scripts\add_pool_key.mjs <key 文件> <组> [组权重] [备注]`（追加到 `keys` 末尾，组的权重、备注没有才写，其余一字不动）。入池前先直连中转验证：`newkey_probe.mjs`。
+
+新 key 入池前先直连中转验证（`node D:\projs\ai-agents\.ai-agents\relay-hub\scripts\newkey_probe.mjs <key 文件>`，再拿 `tools\key-probe.mjs` 和池里的 key 对照）：**minimax-m4 和 glm-5.4 都能用才加**。例外（2026-12-14 你定的先例，…o0DB 就是这么加的）：主力模型中转本身已经不提供了——池里所有 key 的模型清单里都没有它——就不拿它卡新 key，只要新 key 在其余链上模型的表现和池里的 key 一致；拿不准时问一句。令牌限定了模型范围的 key（没开的模型回 403 `This token has no access to model …`）放进池子后，轮到它的请求会白试一次再换 key——能用，但对主力模型没有贡献。
+
+## 运行方式
+
+- 计划任务 `relay-retry-proxy`：开机 25 秒后以 SYSTEM 启动 `relay-retry-proxy.bat`，bat 里循环拉起 node（异常退出 5 秒后重启）。
+- **任务停了，`cloud.f-li.cn:6015` 这个入口就整体不可用。**
+- 日志：`C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\relay-proxy.log`（故意不放在本目录，`D:\home\.app` 是 Syncthing 同步目录）。
+
+## 日常操作
+
+```powershell
+# 在 AnZhi-PC 上，用管理员 PowerShell：
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-RelayProxyTask.ps1 -Action Query    # 状态 + 健康检查
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-RelayProxyTask.ps1 -Action Restart # 重启
+```
+
+- 健康检查（仅限 AnZhi-PC 本机）：`curl.exe -s --noproxy "*" http://127.0.0.1:6016/__relay_proxy_health`，其中 `keyPool.keys` 是各 key 的权重与状态（active / cooling Nmin；`relayGroup` 是从 503 报文里学到的、这个 key 在中转那边的分组），`keyPool.groupWeights` / `keyPool.groupNotes` 是组权重和组备注，`fallbackOpen` 是各模型当前的跳过情况（`skip` 被跳过的级、`using` 在用哪个、`down503` 其中哪些是因为回 503 整级不请求），`recent` 是查询页面保留的条数和当前已有的条数，`usage` 是近 24 小时（10 分钟一格）成功调用的次数和没成功的次数，`gzip` 是发给中转的请求体压缩设置（级别、起点大小、是否被暂时停用），`stream` 是边收边压边发是否开着、是否被暂时停用。
+- 从任意客户端确认：响应头 `x-relay-proxy: <版本>`（经过了代理）、`x-relay-proxy-key: #序号(*末4位)`（这次用的是哪个 key）、`x-relay-proxy-model`（被兜底时的实际模型）。
+
+## 查询页面
+
+`https://cloud.f-li.cn:6015/__relay_proxy_recent`
+
+页面分四个 tab：**用量 / 调用 / 会话 / 分组负载**，tab 记在网址里（`?tab=usage` / `?tab=recent` / `?tab=sessions` / `?tab=groups`）。**刷新不整页重载**：页面带一小段脚本，每隔 `recent_refresh_s` 秒（默认 10 秒；16h 起，以前 5 秒，「设置」里能改、改了不用重新打开页面）取一次 `?ajax=1`（JSON，里面是拼好的头部、tab 条和内容三段 HTML），哪一段内容变了才换哪一段，所以不会白屏闪，数据没变时页面完全不动；切 tab 也不跳页。页面最上面一行是版本、在途、排队、「近 24h 数据 仅内存」和刷新时间；下面是各上游的卡片（成功调用次数、并发、key 数、限额错误、剩余额度）和会话分流小卡片（16h 起多一行「夜间规则」）；tab 栏右边的「设置」按钮见上面 16h 那一节。浏览器禁用脚本时退回每 30 秒整页刷新。页面在后台时不取数据，切回来立刻取一次。**代理换过版本后页面自己整页重载一次**（build `2026-12-11f` 起）：ajax 的 JSON 里带 `build`，和载入时记在 `window.__rb` 的不一样就 `location.reload()`——不然开着不走的旧页面会拿旧样式套新 HTML，排出没法看的版（2026-12-11 出过一次）。数据默认只放内存，代理重启后清空（配了 `persist_file` 的落盘、重启后读回，build `2026-12-16d` 起）；页面上没有 key 本身。
+
+1. **用量**（默认，内存里保留 24 小时）：两张走势图**左右并排**（左"按组"、右"按模型"，build `2026-12-11c` 起），都是每 10 分钟一个点；图例各在**自己的图下面**（调用次数、≈费用（每次调用按 $0.01 估）、占比、并发、峰值；按模型的另加其中兜底 / 计费 tokens / 速率）。**并发**一栏是 build `2026-12-16d` 起从页头挪进来的：按组 = 这个组里正在用的 key × 在途请求数，按模型 = 记在实际应答的模型上的在途请求数，合计行 = 全部；没有在途请求的行留空。鼠标停在图上，会高亮所在的 10 分钟，并在左上角显示这一格每条线各几次（模型多的时候读数自动折成几行）。最右一个点是正在进行的 10 分钟，最后一段画得淡一些、末端是空心点。
+   - **整页不用滚动**：页面脚本量出图例和下面「额度限制」那一块的高度，图的高度上限 = 窗口高度 − 160 px 页头 − 图例 − 额度限制，窗口矮一点图就矮一点（按 660 : 290 的比例缩）；常见窗口尺寸（1280 × 620 以上）都不用滚。窗口不到 1040 px 宽时两张图改成上下排；宽度 ≤ 720 px 时进入手机排版（单列卡片、紧凑间距，表格和图例在自己容器里横向滚动）。
+   - **按组**：每个组一条线，颜色 = 组的固定颜色。图例里组名后面跟着组的备注（`group_notes`）。
+   - **按模型**（2026-12-11 起）：每个模型一条线，颜色 = 模型的固定颜色，记在**实际应答的那个模型**上（minimax-m4 没额度、由 glm-5.4 回答的，算 glm-5.4）。图例多一列"其中兜底" = 原本请求的是别的模型、由它接住的次数。模型当前因为回 503 被整级跳过、或因为在熔断中，名字后面会标出来。线的顺序固定：兜底链上的在前（minimax-m4、它的兜底模型……），其余按调用次数；一天里超过 8 个模型时，剩下的并成"其他模型"。
+   - **计费 tokens / 速率**（图例里的两列，build `2026-12-14a` 起为「非缓存读 / 缓存读 / 速率」三列，14c 改名调序，`2026-12-16d` 起前两列并成「计费 tokens」= 输入（非缓存读 + 缓存读）+ 输出，只写总数、悬停看四项明细；是 token 数不是费用，各部分单价不同）：24 小时窗口内的输入 token 里，多少是**非缓存读**（普通的输入 + 这一次写进缓存的）、多少是**从缓存读的**；以及该模型的**流式输出平均速率（tok/s）**（总流式输出 token ÷ 总生成耗时，鼠标停在走势图任意 10 分钟格也能看到该格速率）。数字来自中转应答里的 usage（流式的在最后的 `message_delta` 里，非流式的在 JSON 末尾），按实际应答的模型记、和调用次数同一格。流没走完就断开的调用记不到 token 和速率。表头上有口径说明。
+   - 一次调用记在**最终应答的那个组 / 模型**、**请求开始的那个 10 分钟**。上游用 2xx 开始应答了才算一次（之后客户端中途断开的也算）；429 这类没成功的不算，只在标题里写"另有 N 次没成功"。
+   - 不经池子、用客户端自带凭证成功的调用单独记成"自带凭证"。不按 key 拆。
+   - 只留最近 144 个 10 分钟格，过期的自动作废。
+   - **额度限制**（两张图的下面，build `2026-12-12a` 起，14d 加中转分组和报错原文弹框）：24 小时窗口内**哪个组 / key / 模型被额度或限额拒过**。一项 = 一个 key × 模型：组徽章 + 备注 · key · **中转分组** · 模型（模型的固定颜色）· 错误码 × 次数 · 最近一次的时刻 · 24 根小条（24 个小时各几次，最右是当前小时）。按组 → key → 模型的固定顺序排（不随次数变，刷新时不跳），排满一行换下一列；每项记下最新 1 条报错原文（脱敏），**鼠标移上去预览、点击固定弹出对话框可复制**（点 `×`、空白处或按 Esc 关闭，每 5 秒刷新不打断）。没有错误时只写一行「没有额度限制错误」。
+     - 只记代理认出来的两种：**额度类 429**（`fallback_error_pattern`：2056 Token Plan、使用上限、公平使用……）和**这个 key 自身的额度 / 频率 / 速率限额**（429、403，报文里带"额度 / 请求数限制 / 速率限制"，页面上写"限额"，build `2026-12-14f` 起含 `[1302]` 账户速率限制）。503（无可用渠道）、403 并发限流、401 不算。每次上游报错算一次：同一个请求换 key 再试、每 30 秒一次的回探，都各算各的，所以次数比"受影响的请求数"多。
+     - 和用量共用同一圈 10 分钟格：只留 24 小时、只放内存、重启清零；最多记 400 个 key × 模型。客户端自带凭证的请求报的额度错误也记（写成"自带凭证"，排在最后）。
+2. **调用**（最近 N 条 `/v1/messages` 调用，N = `recent_page_count`；列序 build `2026-12-16e` 起）：时间、**会话摘要**（16d 起；和「会话」tab 里的是同一个，不带会话 ID 的写「无」）、上游、模型（被兜底时写成 `minimax-m4 → glm-5.4`）、key、**组 - 中转分组**（16d 起原来两列并成一格：组徽章 + `-` + 这个 key 在中转那边的分组，鼠标停在中转分组上看它能用的模型清单；没有中转分组的（自带凭证、别的上游、令牌限定了模型范围读不到）只显示组）、结果（正常 / 兜底 / 错误）、**计费 tokens**（build `2026-12-16d` 起原「非缓存读 / 缓存读」两列并成一列 = 输入（非缓存读 + 缓存读）+ 输出；格子里是总数，16e 起灰色部分把 非缓存读 / 缓存读 / 输出 三样都列出来，如 `383K · 非缓存读 120 · 缓存读 2.0K · 出 151`，鼠标停上去看带千分位的明细；失败或流中断没读到时留空；口径同用量图例，是 token 数不是费用）、请求大小（原「大小」；请求体 → gzip 后，只是传输量）、首字节（中转多久开始应答，从请求到达代理算起）、耗时、**速率**（build `2026-12-14c` 起；输出 tokens/s，流式按第一个内容块到流结束的生成耗时算，非流式或单包按总耗时算，悬停看计算公式）、换 key 次数和原因（按时段分流到 GLM 的写「deepseek-v4.1-flash → glm-5.4（会话分流）」，16f 起强制了模型的写「… → glm-5.4（强制）」，16h 起夜间规则改发的写「glm-5.4 → deepseek-v4.1-flash（夜间规则）」并写明哪一样安排暂不生效）。会话摘要后面灰色的字是这个会话的备注（16h 起，在「会话」tab 里写）。非 2xx 错误行（含 500 / 502 / 504 / 4xx，build `2026-12-14e` 起）若上游返回了报错正文，徽章带 `▾`、说明列提示「点击看报错」，点击该行任意位置弹出对话框显示脱敏后的原文。
+3. **分组负载**：每个组的权重、占总流量、最近调用（最近 N 条里出现几次）、成员（序号 · 末 4 位，× 数字为当前并发）和状态。每个 key 后面跟着它**在中转那边的分组**（build `2026-12-14a` 起；鼠标停上去能看到它能用的模型清单）——代理在池子加载后自己在后台问的，只用于显示；令牌限定了模型范围时分组读不到，写"—"。配了组备注时第一列表头是"组 · 备注"，组徽章后面跟着备注（鼠标停在"调用"tab 的组徽章上也能看到）。状态一栏只列不可用的 key（暂不用于哪个模型、还有几分钟），其余的写"其余 N 个可用"。
+4. **会话**（build `2026-12-16a` 起；16d 起条数跟着 `recent_page_count`、行样式和「调用」tab 一致，16e 起第一列叫「时间」只写时刻、token 数带 K / M）：最近 N 个会话的摘要（时间、会话摘要、上游、模型、成功、最近输入、峰值、疑似压缩次数、平均压缩间隔、压缩间隔数、最近压缩、压缩前 → 后；16f 起最后一列「强制模型」是每行一个下拉框，见上面「强制模型」；16h 起会话摘要后面的 ✎ 可以给这个会话写一句备注，见上面「会话备注」）。口径和判定规则见上面「会话分流与同站负载均衡」。
+
+**颜色是写死的**（脚本里的 `PALETTE` / `GROUP_COLORS` / `MODEL_COLORS`），同一种里互不相近，扫一眼就能按颜色归堆：
+
+- 组：a 玫红、b 金黄、c 翠绿、d 蓝紫、e 青（f–l 也已经排好）。走势图的线、图例、每条记录左侧的色条和组徽章都是这个颜色。
+- key：按末 4 位的哈希从 12 色主盘里取，撞了就顺延，所以池里的 key 颜色互不相同，新加 key 也不影响已有 key 的颜色。key 标签的边框和字就是它的颜色。
+- 模型：minimax-m4 紫、MiniMax-M3.1-Flash 天蓝、glm-5.4 黄绿、glm-5.3-flash 青蓝、kimi-k3 品红；别的模型按名字哈希取色。模型名前面的圆点和字、按模型的走势图的线、额度限制里的模型名和小条就是它的颜色。走势图上别的模型取色时会避开已被占用的颜色和"色盲模拟下分不开"的颜色对。
+
+要改颜色：改脚本里那三个常量，然后跑 `node tools\palette-check.mjs relay-retry-proxy.mjs [keys.json]` 复核（不通过时退出码 1）。现在这套的底数：12 色两两色差 ≥ 15；组 a–d 两两 ≥ 20，在红绿色盲模拟下也 ≥ 11；当文字色用时和页面底色的对比度最低 5.2 : 1。按模型的走势图用的 5 个模型颜色，两两在红绿色盲模拟下最小色差 8.8（要求 ≥ 8）。
+
+怎么打开：
+
+- **经入口打开要输入用户名和口令**（浏览器会弹框）。用户名和口令在 `D:\home\.envKeys\relay-retry\recent-page-password.txt`。
+- 在 AnZhi-PC 本机打开也要口令（build 2026-12-17a 起没有"本机直连免口令"；`curl.exe -u 用户名:口令 http://127.0.0.1:6016/__relay_proxy_recent`）。16h 及以前本机直连不用口令。
+- 要 JSON 就在地址后加 `?json=1`（`groups` 分组、`colors` / `palettes` 配色、`recent` 最近记录、`usage` 近 24 小时的 144 个 10 分钟格；16h 起还有 `refreshS` 刷新间隔、`night` 夜间规则此刻的样子、`notes` 会话备注，`sessions[].note`、`recent[].night`）。`usage.series` 是按组的合计（每项带 `note` = 组的备注），`usage.models` 是按模型的合计（`calls` / `peak` / `fallbacks` 其中兜底的次数 / `state` 当前状态），每格里 `g` 是各组的次数、`m` 是各模型的次数、`fb` 是各模型其中兜底的次数。`usage.quota` 是额度限制：`total`（次数）和 `rows`，每项 `{ group, key, relayGroup, model, calls, last, codes: { 错误码或"额度" / "限额": 次数 }, slots: [[格子起点, 次数]…], msgs: [{ at, code, msg }…] }`，按组 → key → 模型排好；`key` 是"序号(*末 4 位)"，客户端自带凭证的请求 `group` / `key` / `relayGroup` 是空串，`msgs` 留最新 1 条窗口内脱敏后的报错原文。`usage.tokens` 是近 24 小时的 token 用量 `{ read, create, input, output }`（缓存读、写进缓存、普通输入、输出），`usage.models[].tokens` 是每个模型同样的四项（没有数据的是 null）；`usage.tps` / `tpsOut` / `tpsMs` 与 `usage.models[].tps` / `tpsOut` / `tpsMs` 是近 24 小时的流式输出加权平均速率与分子分母，每格 `usage.buckets[].tps` 是该 10 分钟格各模型的平均速率。`groups[].keys[]` 每项带 `relayGroup`（中转那边的分组）、`models`（它能用的模型清单）、`infoAt`（什么时候问到的）。`recent` 每条带 `relayGroup`（这个 key 在中转那边的分组，字符串）、`err`（非 2xx 报错原文，脱敏，成功为空串）、`tokens`（本次调用的 `{ read, create, input, output }`，失败或流中断没读到时为 `null`）、`tps` / `gen`（输出速率 tok/s 与流式生成毫秒数，非流式/单包 `gen` 为 0）、`kb` / `gz`（请求体大小、gzip 后大小，KB）、`read`（收完请求体用了多久）、`ttfb`（中转多久开始应答）。
+- 右上角出现"刷新失败（…），N 秒后重试"（N = 当前的刷新间隔）：取数据失败了（代理在重启、网络断），旧内容留着，下一轮自动重试。出现"口令不对或已经换过"：点旁边的"重新打开页面"重新输口令。
+- 日志里出现「中转没收分块上传的请求体（…），改用整份重发」：中转这次没接受不带 `Content-Length` 的上传，同一个请求已经自动改回"收完再发"重发，之后 10 分钟内都走"收完再发"，到时自动恢复；要立刻恢复就重启代理，或者把 `upstream_stream` 设成 `false` 一直走老路。出现「中转没解开 gzip 压缩的请求体…」同理，是压缩那一层被暂停 10 分钟。
+
+配置（`relay-proxy.config.json`，保存后 2 秒内热加载）：
+
+- `recent_page_count`：保留几条，默认 20。
+- `recent_refresh_s`：页面自动刷新的间隔（秒），默认 10，3 ~ 300（build `2026-12-16h` 起；「设置」里改的就是它）。
+- `night_opencode_enabled`、`night_opencode_from`、`night_opencode_to`：夜间规则的开关和时段，默认 `true` / `"23:00"` / `"08:59"`（build `2026-12-16h` 起，见上面）。
+- `recent_page_user`、`recent_page_pass_sha256`：管理端点的用户名，以及 `sha256("用户名:口令")` 的十六进制。**2026-12-17a 起所有管理端点一律要口令（本机直连也一样）；两项清空 = 管理端点关闭（403），不会再回到"只在 AnZhi-PC 本机可用"。** 16h 及以前经入口要口令、本机直连不用。
+- 换口令：算出新哈希写进配置，再把 `recent-page-password.txt` 里的口令改掉（不用重启，几秒内生效）：
+  `node -e "console.log(require('crypto').createHash('sha256').update('用户名:新口令').digest('hex'))"`
+
+## 性能：代理有没有拖慢请求
+
+2026-12-10 在 AnZhi-PC 上实测，结论是**代理自己的开销很小，慢的是它到中转的那条上行**，已经改了三处：
+
+| 环节 | 实测 | 代理怎么处理 |
+|---|---|---|
+| 到中转的连接 | 新建一条（TCP + TLS 握手）205 ms，复用 76 ms；中转那一侧闲置 105 秒以上也不主动断 | keep-alive 连接池（最多 64 条，用完放回池里复用；同时有多少个请求在飞，就最多用多少条，不设固定个数）。日志里 48 小时、1 万多个请求没有出现过一次连接被重置或超时 |
+| 发给中转的请求体 | 上行只有约 8 Mbps，传 1 MB 要 1 秒；Claude Code 的请求体常见 0.2 ~ 2.5 MB，偶尔 6 MB。中转是**读完整个请求体才开始处理**的，所以这段时间直接加在首字节上 | ≥ 2 KB 的 JSON 请求体先 gzip（级别 6）再发，中转前面的 Envoy 会解开。AnZhi-PC 直连中转实测：同一个 2.47 MB 的文本请求体，不压缩要 2.4 ~ 4.3 秒才传完，gzip 成 450 KB 后 0.5 秒 |
+| 收请求体和传给中转 | 以前是"收完客户端的请求体 → 压缩 → 再传给中转"串着走；线上收 2 MB 约 0.5 秒、6 MB 约 2.2 秒，这段时间白白加在首字节上 | **边收、边压、边发**（build `2026-12-10f` 起）：第一次发的时候不等收完，收到多少就压多少、发多少（不带 `Content-Length` 的分块上传，中转实测收），两程重叠。线上对比（切换前后各一段真实请求的首字节中位数）：glm-5.4、请求体 1.4 MB 左右的从 3.3 秒降到 2.7 秒；minimax-m4、4.9 MB 左右的从 8.3 秒降到 7.4 秒（切换后的样本各只有十来个，模型那头本身波动大，看个方向） |
+| 兜底改 model | 原来 `JSON.parse` + `stringify` 整个请求体，5 MB 要 38 ms（期间所有在途的流式响应都被卡住） | 只在字节上换掉开头那一个值，5 MB 1.6 ms |
+
+- 代理进程本身很轻：工作集 43 ~ 85 MB（看同时在传的大请求有多少）；线上 CPU 约占单核的 3% ~ 5%（build 10d 运行 35 分钟用了 54 秒；10e 运行 42 分钟、处理 236 个请求用了 91 秒；10f 运行 8 分钟、处理 43 个请求用了 23 秒），整机负载个位数到 10%。
+- 在 AnZhi-PC 上把代理单独拉起来对本机假上游压测（排除网络）：一个 1.3 MB 的请求，代理自己花 17 ~ 25 ms CPU、首字节比不经过代理多 17 ~ 19 ms（其中 gzip 约 20 ms，在线程池里，不占事件循环；主线程只有 5 ~ 17 ms）；6.3 MB 是 68 ms CPU、首字节多 64 ms。边收边压边发没有增加 CPU（反而省了一次整份拷贝）。40 多个请求只向上游建了 1 条连接（其余都是复用，边收边发的请求发完也把连接干净地放回池里）。CPU 的大头是转发流式响应：每转发一个事件，主线程约花 40 ~ 50 µs，一个几千到几万个事件的回合就是零点几秒。主线程每秒能转发两万多个事件，线上平均每秒几十个，离上限很远，所以这块没动。
+- 同时来 12 个 1 MB 的请求，全部成功（本机回环压测）。日志用 `appendFileSync` 写一行中位 0.1 ms，不是瓶颈，没动。
+- 想看真实数据：查询页面的"最近 20 条"里有**大小**（→ gzip 后）、**首字节**；成功的日志行末尾有 `body=…KB(gz …KB) 边收边发 read=…ms ttfb=…ms`（"边收边发"表示这个请求是重叠发送的）。
+- 压缩比看内容：纯文本的请求体约 3.3 倍（线上 2.1 MB → 615 KB）；带了约 1 MB 压不动的内容（没看内容，推测是截图一类的 base64）只有约 1.65 倍（2.4 MB → 1.43 MB、6.3 MB → 3.7 MB）。这部分 gzip 无能为力，是剩下的大头。
+- 边收边压边发的几个边界：只用于"本来就要 gzip"的那种请求（`POST /v1/messages`、客户端声明了 `Content-Length`、JSON、自己没压缩过）；请求体仍然整份留在内存里，所以换 key / 换模型重发、上游半路断开重发都照旧，用的是完整的请求体；客户端发到一半断开时，上游那半截请求会被掐掉，不重发。
+
+相关配置（`relay-proxy.config.json`，热加载）：
+
+- `upstream_gzip_level`：gzip 级别，默认 6，`0` = 不压缩。
+- `upstream_gzip_min_bytes`：小于这个字节数的请求体不压缩，默认 2048。
+- `upstream_stream`：要不要边收边压边发，默认开；写 `false` 就回到"收完再发"。
+- 保险一：中转要是没解开压缩（回 400 / 415，像是"请求体不是 JSON"），同一个请求自动改用不压缩重发，10 分钟内不再压缩，日志里记一笔；健康检查的 `gzip.pausedUntil` 不为空就说明正处在这 10 分钟里。
+- 保险二：中转要是不收分块上传（回 400 / 411 / 415，像是"请求体不是 JSON"、"要求 Content-Length"），同一个请求改回"收完再发"重发，10 分钟内不再边收边发；健康检查的 `stream.pausedUntil` 不为空就说明正处在这 10 分钟里。压缩不受影响。
+
+还剩一处不在代理手里，没动：
+
+- **客户端 → 入口 → AnZhi-PC 这一段**（请求体的第一程）：从 Xsy-PC 实测只有约 6 Mbps（别的客户端快得多，1.4 MB 约 0.4 秒就到了）。frp 自带的压缩（frpc 的 `transport.useCompression`，只有开 / 关、没有档位）对这个入口**没用**：`new_api_https` 是 `tcp` + `https2http` 插件，证书在 AnZhi-PC 上，TLS 到了 frpc 才解开，隧道里跑的是密文，压不动（2026-12-10 核对配置后没有开）。要压这一程只能在云服务器上先解 TLS 再压，等于在云服务器上再加一跳，没有做。
+
+## 统计工具（按需，在 `tools\`）
+
+三个零依赖脚本，输出里只有"序号(末 4 位)"，不打印 key。
+
+- `node tools\key-stats.mjs [--model minimax-m4] [--since 6h] [--rows] [--pairs]`：**只读代理日志，不发请求**。给出每个 key 的成败次数、整个池子"全挂 / 全好 / 抖动"的时段，以及哪些 key 像是走同一个上游。在 AnZhi-PC 上直接跑（默认读那里的日志）；在别的机器上把日志喂给标准输入：`ssh … "type <日志路径>" | node tools\key-stats.mjs`。
+- `node tools\key-probe.mjs [--rounds 5] [--interval 20] [--sequential]`：**同步探测，有成本**（每轮每个 key 一个最小请求）。打印"同一时刻哪些 key 能用、哪些不能用"。直连中转本体，不经代理。
+
+页面配色另有两个脚本：`palette-check.mjs`（复核）和 `palette-search.mjs`（重新搜一套），用法见上面「查询页面」。
+
+## 改配置
+
+`relay-proxy.config.json`：
+
+- **16h 起查询页面的「设置」对话框能直接改**（保存即生效，不用手改文件）：刷新间隔、夜间规则、会话分流的两个开关和空闲分钟数、组内选 key 的策略和时长、New API 各分组的组间权重、兜底链等路由配置。见上面 16h 那一节。
+- 手改文件也一样：改兜底链（`fallbacks`）、匹配规则、熔断时长、回探间隔（`fallback_probe_ms`）、重试间隔、请求体压缩（`upstream_gzip_level` / `upstream_gzip_min_bytes`）、边收边压边发（`upstream_stream`）、强制模型开关（`claude_session_force`，16f）：保存后 2 秒内生效。`key_error_pattern`（哪些报文算"这个 key 自身的问题"——换 key 就解决，包括 401 / 被封 / 自身额度·频率限额、**`[1302]` 账户速率限制（12-14f 起，同一请求换 key 试同一个模型）**、"分组下没有这个模型"、"令牌无权访问模型"；不用配：默认已经把中转的中英文提示语都写全了，含 `This token has no access to model …`）也一样。
+- 改 `upstream` / `port` / `max_concurrent` / `log_file`：要 `-Action Restart`。
+- 改 frp 那一侧（插件、端口、证书）：`D:\home\.envKeys\frp\AnZhi-PC\proxies\anzhi-base.toml` 里的 `new_api_https`，改完用 `Restart-Frp.bat` 重启 frpc。
+
+## 回滚（让入口绕过代理直连中转）
+
+把 `anzhi-base.toml` 里 `new_api_https` 的插件从 `https2http` 改回 `https2https`、`localAddr` 改回 `new-api.gaojihealth.cn:443`，再 `Restart-Frp.bat`。同目录有改动前的备份 `anzhi-base.toml.bak-20261208`。
