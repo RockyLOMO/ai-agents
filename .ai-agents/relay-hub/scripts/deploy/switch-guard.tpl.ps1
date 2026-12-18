@@ -27,7 +27,8 @@ try {
   if (Test-Path "$d\core.new") { if (Test-Path "$d\core.new.$tag") { Remove-Item "$d\core.new.$tag" -Recurse -Force }; Move-Item "$d\core.new" "$d\core.new.$tag" -Force }
   if (Test-Path "$d\core") { if (Test-Path "$d\core.$tag") { Remove-Item "$d\core.$tag" -Recurse -Force }; Move-Item "$d\core" "$d\core.$tag" -Force }
   if (Test-Path "$d\relay-retry-proxy.mjs.old") { if (Test-Path "$d\relay-retry-proxy.mjs") { Remove-Item "$d\relay-retry-proxy.mjs" -Force }; Move-Item "$d\relay-retry-proxy.mjs.old" "$d\relay-retry-proxy.mjs" -Force } elseif (-not (Test-Path "$d\relay-retry-proxy.mjs")) { Copy-Item (Join-Path $bk 'relay-retry-proxy.mjs') "$d\relay-retry-proxy.mjs" }
-  if (Test-Path "$d\core.old") { Move-Item "$d\core.old" "$d\core" -Force }
+  if (Test-Path "$d\core.old") { Move-Item "$d\core.old" "$d\core" -Force } elseif (Test-Path (Join-Path $bk 'core')) { Copy-Item (Join-Path $bk 'core') "$d\core" -Recurse -Force }
+  if (Test-Path (Join-Path $bk 'manifest.json')) { Copy-Item (Join-Path $bk 'manifest.json') "$d\manifest.json" -Force }
   if (Test-Path (Join-Path $bk 'relay-proxy.config.json')) { Copy-Item (Join-Path $bk 'relay-proxy.config.json') "$d\relay-proxy.config.json" -Force }
   if ($pf) { if (Test-Path $pf) { Move-Item $pf ($pf + '.' + $tag) -Force }; if (Test-Path (Join-Path $bk 'relay-proxy-state.v1.json')) { Copy-Item (Join-Path $bk 'relay-proxy-state.v1.json') $pf } }
   "RB-FILES liveHash=" + $(if (Test-Path "$d\relay-retry-proxy.mjs") { (Get-FileHash "$d\relay-retry-proxy.mjs" -Algorithm SHA256).Hash.Substring(0, 16) } else { 'MISSING' }) + " core=" + (Test-Path "$d\core") + " oldLeft=" + (Test-Path "$d\relay-retry-proxy.mjs.old") + " state=" + $(if ($pf -and (Test-Path $pf)) { (Get-Item $pf).Length.ToString() + ' bytes' } else { 'missing' })

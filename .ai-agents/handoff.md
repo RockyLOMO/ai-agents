@@ -3,18 +3,15 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-18-relay-core-routing-17f-review-fix-release-plan.md`**（第 10 节是上线记录）；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里。
 
-## 当前状态（2026-12-18：**线上 = 17f**；**`main` 已就绪候选 = build 2026-12-17g**）
-- **线上（仍为 17f，未动）**：AnZhi-PC 的 `D:\relay-dashboard`，入口 SHA256 前 16 位 `ABD2A09637A133AC` + `core\` 八个模块 + `manifest.json`；2026-12-18 21:12:30 → 21:12:38 从 16h 切过来，入口中断约 7 秒。备份和手动回滚脚本在 `D:\relay-dashboard\backup-20261218-pre17f\`。
-- **候选版本 `2026-12-17g`（`main` 本机验证全过，未发布）**：
-  - 改动内容：① `relay-dashboard/` → `relay-hub/` 改名与看板标题/页头「`relay-hub 中转看板`」；② 前端美化、便捷按钮（立即刷新 / 二次确认清熔断 / 立即存盘 + Toast）、调用/会话筛选条 + 关键词搜索 + 点击摘要复制 + 设置网格卡片化与 JSON 格式化、手机窄屏（`<= 720px`）兼容；③ `core/key-pool.mjs` + 入口/设置支持 New API 组显式权重 `0` = 暂停分配（不路由、不探测、`0%` 占比），留空/`null` 仍按 `1` 算；④ 4 项修复：`probeKeys` POST 补回 `content-type: application/json`、`Install-RelayProxyTask.ps1` curl 临时 `-K` 文件、`deploy-switch.tpl.ps1` 修复 `SYNC` 行 `core=8`、`verify_page.mjs` / `mirror_local.mjs` / `test_live.mjs` / `guardtest.mjs` 更新 `minimax-m4` 兜底链 `[]` 与 `d` 组权重 `0` 断言。
-  - 快照：`.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-17g\`（入口 `307,566` 字节，SHA256 前 16 位 `3E6084656B14F664`）。
-  - 本机验证：`run_all.ps1` 15 套件全 exit=0（`routing_core` 483、`settings` 129、`recent` 125、`ajax` 44、`persist` 132、`sticky` 31、`release_routing` 319、`resources` 138、`sessions` 177、`model_switch` 113、`force` 63、`keys` 65、`perf` 53、`chain` 31、`upstreams`）、`tplcheck.mjs` 26/26（`SYNC ... core=8`）、`mirror_local.mjs`（off + persist + live 55/55 及 default / pending / active 各 46/46）、`guardtest.mjs`（情形 0/2/3/4 及修复后的情形 1 均 PASS）。
-- **发布工具（`.ai-agents\relay-hub\scripts\deploy\`）**：`gen_switch.mjs`、`guardtest.mjs`、`start_detached.ps1`；17f 一次性脚本在 `builds\deploy-2026-12-17f\`。
+## 当前状态（2026-12-18 23:12：**线上 = build 2026-12-17g**；`d` 组权重 `0` 已放开）
+- **线上（AnZhi-PC `D:\relay-dashboard`）**：运行 **`2026-12-17g`**（入口 `307,566` 字节，SHA256 前 16 位 `3E6084656B14F664`）+ `core\` 八个模块 + `manifest.json`；2026-12-18 23:12 从 `17f` 无缝切过来（`SWITCH_END ok`，停顿约 6 秒，`Install-RelayProxyTask.ps1 -Action Query` 正常返回 200 JSON）。`17f` 备份与手动回滚脚本在 `D:\relay-dashboard\backup-20261218-pre17g\rollback-to-17f.ps1`（仓库留档在 `builds\deploy-2026-12-17g\`）。
+- **主要改动（17g）**：① `relay-dashboard/` → `relay-hub/` 改名与看板标题/页头「`relay-hub 中转看板`」；② 前端美化、便捷按钮（立即刷新 / 二次确认清熔断 / 立即存盘 + Toast）、调用/会话筛选条 + 关键词搜索 + 点击摘要复制 + 设置网格卡片化与 JSON 格式化、手机窄屏（`<= 720px`）兼容；③ `core/key-pool.mjs` + 入口/设置支持 New API 组显式权重 `0` = 暂停分配（不路由、不探测、`0%` 占比），留空/`null` 仍按 `1` 算 —— 切换成功后已在 `D:\home\.envKeys\relay-retry\keys.json` 放开 `d` 组（总 key 10 个，`a:b:c:e:d = 2:4:4:4:0`）；④ 4 项修复：`probeKeys` POST 补回 `content-type: application/json`、`Install-RelayProxyTask.ps1` curl 临时 `-K` 文件、`deploy-switch.tpl.ps1` 修复 `SYNC` 行 `core=8`、`verify_page.mjs` 等脚本更新。
+- **快照与验证**：`.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-17g\`；`run_all.ps1` 15 套件全 exit=0（`routing_core` 483、`settings` 129 等）、`tplcheck.mjs` 26/26、`mirror_local.mjs` 四变体全过、`guardtest.mjs` 全过；**上线后公网入口验收**：`verify_page.mjs 2026-12-17g` **46/46 ALL PASS**、`test_live.mjs` **8/8 PASS**。
+- **发布工具（`.ai-agents\relay-hub\scripts\deploy\`）**：新增一键发布脚本 **`deploy_anzhi.ps1`**（暂存 → 备份 → 6026 彩排 → `gen_switch.mjs` 切换 + 守卫 → 同步辅助文件 → 可选 `-OpenGroupDZero` → 在线验收；支持 `17a+` 多文件前置校验与回滚）；沿用 `gen_switch.mjs`、`guardtest.mjs`、`start_detached.ps1`。
 
-## 部署 `17g` 时要注意的事项
-1. **重要：`keys.json` 中 `d` 组权重 `0` 必须等 `17g` 切完上线后再改** —— `D:\home\.envKeys\relay-retry\keys.json` 故意保持现状（`d` 仍在 `disabled_groups` 里），因为 AnZhi-PC 当前跑 `17f`（把 `0` 当 `1`）且 Syncthing 会同步。等 AnZhi-PC 切到 `17g` 后，再把 `d` 从 `disabled_groups` 移回 `keys` 并设置 `"group_weights": { ..., "d": 0 }`（之后可在页面「设置」直接调整）。
-2. 发布 `17g` 时同步更新 AnZhi-PC 上的 `D:\relay-dashboard\Install-RelayProxyTask.ps1` 和 `README.md` 副本，切换后核对 `-Action Query`、线上 `verify_page.mjs 2026-12-17g` 与 `test_live.mjs`。
-3. **待用户定 / 历史保留项**：`claude_session_idle_minutes` 线上是 15（清单写 10）；`minimax-m4` 当前无兜底；看板口令建议更换；独立 Linux F5 实测未做；O-01～O-04 延期。
+## 部署后待注意 / 历史保留项
+1. `probeKeys` 的夜间门禁：`17g` 于 23:12 夜间时段重启，按硬约束未在夜间向 New API 发 key 探测（`night.active = true`），明日 `09:00` 夜间窗口结束后自动补探所有 10 把 key 的 `relayGroup` / `models`。
+2. **待用户定 / 历史保留项**：`claude_session_idle_minutes` 线上是 15（清单写 10）；`minimax-m4` 当前无兜底；看板口令建议更换；独立 Linux F5 实测未做；O-01～O-04 延期。
 
 ## 已锁定约束与原因
 - 发布（暂存、彩排、切换）等用户说，时机由用户定；入口 `cloud.f-li.cn:6015` 全组共用，重启会打断在途请求。

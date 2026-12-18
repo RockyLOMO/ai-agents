@@ -4,7 +4,8 @@
 
 | 文件 | 干什么 | 什么时候用 |
 |---|---|---|
-| `gen_switch.mjs` + `switch-pre.tpl.ps1` + `switch-guard.tpl.ps1` | 生成某一次发布**实际执行**的切换脚本：`deploy-switch.tpl.ps1` 原文（填好 `__SH__`）+ 插在 Stop 之前的预检 + 接在 `DONE` 之后的守卫。模板本身不改 | 每次切换 |
+| `deploy_anzhi.ps1` | 一键部署脚本（`-Action Deploy\|Status\|Stage\|Rehearsal\|Switch\|PostSync\|Verify`，支持 `-OpenGroupDZero`）：封装 SSH `-EncodedCommand` / `scp` / 备份旧版（含多文件 `core/` 与 `manifest.json`） / `start_detached.ps1` 彩排与切换 / 同步 `Install-RelayProxyTask.ps1` 与 `README.md` / 在线验收 | 每次发版到 AnZhi-PC |
+| `gen_switch.mjs` + `switch-pre.tpl.ps1` + `switch-guard.tpl.ps1` | 生成某一次发布**实际执行**的切换脚本：`deploy-switch.tpl.ps1` 原文（填好 `__SH__`）+ 插在 Stop 之前的预检 + 接在 `DONE` 之后的守卫。已兼容从单文件（`16h`）或多文件（`17a+`）升级 | 每次切换 |
 | `guardtest.mjs` | 在本机沙箱里把生成的切换脚本真跑一遍（Stop / 换文件 / Start，PowerShell 5.1 `-File`，和线上同一种跑法），五种情形：预检中止、正常切换、新 build 起不来 → 自动回滚、起来的不是预期 build → 自动回滚、用手动回滚脚本回到旧 build | 改了模板 / 预检 / 守卫之后，以及每次切换之前 |
 | `start_detached.ps1` | 在 AnZhi-PC 上把一个脚本放进独立的隐藏 PowerShell 跑，stdout / stderr 落成文件，不依赖 SSH 会话的管道；可以顺手等它结束 | 彩排、切换、迁移预检，凡是长的或会改东西的远端脚本 |
 | `../builds/deploy-2026-12-17f/` | 这一次发布用过的一次性脚本：配置最小合并（`c1c_patch.ps1`）、状态迁移预检（`c5_mig.ps1`）、手动回滚（`rollback-to-16h.ps1`）、切换参数（`switch_params.json`） | 留档；下次发布照着改 |

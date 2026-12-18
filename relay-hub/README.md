@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；最新候选为 **`2026-12-17g`**，待部署；线上 AnZhi-PC 当前运行 **`2026-12-17f`**）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；**2026-12-18 23:12 已上线，当前线上 = `2026-12-17g`**）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,7 +16,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-17g：改名 relay-hub、前端美化与手机兼容、d 组权重 0 暂停 + 4 项小尾巴修复（本机已验证，待部署）
+## 2026-12-17g：改名 relay-hub、前端美化与手机兼容、d 组权重 0 暂停 + 4 项小尾巴修复（**2026-12-18 23:12 已发布，线上 = 17g**）
 
 1. **项目改名 `relay-hub`**：仓库代码目录 `relay-dashboard/` → `relay-hub/`、文档/测试脚本目录 `.ai-agents/relay-dashboard/` → `.ai-agents/relay-hub/`、看板标题与页头改为「`relay-hub 中转看板`」；保留入口文件名 `relay-retry-proxy.mjs`、管理端点 `/__relay_proxy*`、响应头 `x-relay-proxy*` 与远端运行目录 `D:\relay-dashboard`。
 2. **前端美化、便捷操作与手机兼容**（`relay-retry-proxy.mjs`）：

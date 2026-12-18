@@ -10,6 +10,13 @@ if ($lb -ne $oldBuild) { $pre += 'live build is ' + $lb + ', expected ' + $oldBu
 $lh = (Get-FileHash "$d\relay-retry-proxy.mjs" -Algorithm SHA256).Hash; if ($lh.Substring(0, 16) -ne $oldHash) { $pre += 'live entry hash is ' + $lh.Substring(0, 16) + ', expected ' + $oldHash }
 foreach ($b in @('relay-retry-proxy.mjs', 'relay-proxy.config.json')) { if (-not (Test-Path (Join-Path $bk $b))) { $pre += 'backup missing: ' + $b } }
 if (Test-Path "$d\relay-retry-proxy.mjs.old") { $pre += 'relay-retry-proxy.mjs.old already exists' }
-if (Test-Path "$d\core") { $pre += 'a core directory is live next to what should be a single-file build' }
+if ($oldBuild -match '^2026-12-16') {
+  if (Test-Path "$d\core") { $pre += 'a core directory is live next to what should be a single-file build' }
+} else {
+  if (-not (Test-Path "$d\core")) { $pre += 'missing live core directory' }
+  if (Test-Path "$d\core.old") { $pre += 'core.old already exists' }
+  foreach ($b in @('core', 'manifest.json')) { if (-not (Test-Path (Join-Path $bk $b))) { $pre += 'backup missing: ' + $b } }
+}
+
 "PRECHECK liveBuild=$lb liveHash=$($lh.Substring(0, 16)) problems=" + $(if ($pre.Count) { $pre -join '; ' } else { 'none' })
 if ($pre.Count -gt 0) { "SWITCH_END aborted"; exit 0 }
