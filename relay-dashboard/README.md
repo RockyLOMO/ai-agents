@@ -2,7 +2,7 @@
 
 > **项目名：reply-hub**（2026-12-18 明确）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录仍叫 `relay-dashboard\`、入口文件仍是 `relay-retry-proxy.mjs`、线上目录仍是 `D:\relay-dashboard`、管理路径和响应头仍是 `/__relay_proxy*` / `x-relay-proxy*`、页面标题仍是「relay-dashboard 中转看板」—— 这次只把叫法统一成 reply-hub，目录 / 文件名 / 接口 / 页面标题都没有改（改它们要动部署路径和全部脚本 / 断言，需要另外安排，不属于 17d 上线范围）。文档、交接、提交说明里说 reply-hub 指的就是它。
 
-开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17f，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；最新是 2026-12-17f（2026-12-18 21:12 已上线），结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,9 +16,9 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-17f：17e Review 的两个已复现问题（上游错误原样交回时的请求体 / 这个请求不再选的 key；**只在分支 `relay-core-routing`，未发布**）
+## 2026-12-17f：17e Review 的两个已复现问题（上游错误原样交回时的请求体 / 这个请求不再选的 key；**2026-12-18 21:12 已发布，线上 = 17f**）
 
-> 按 `docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md` 修 17e Review 里两个已经复现的问题。改了入口 `relay-retry-proxy.mjs` 和**一个** core 模块（`core/key-pool.mjs`），其余七个 core 模块没改（与 17e 快照的 SHA256 相同）；配置项、页面、部署模板、持久化格式、路由规则和已确认的业务策略都没动。线上仍是 2026-12-16h，没有动、没有发布。
+> 按 `docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md` 修 17e Review 里两个已经复现的问题。改了入口 `relay-retry-proxy.mjs` 和**一个** core 模块（`core/key-pool.mjs`），其余七个 core 模块没改（与 17e 快照的 SHA256 相同）；配置项、页面、部署模板、持久化格式、路由规则和已确认的业务策略都没动。写作时线上还是 2026-12-16h、没有动；**2026-12-18 21:12 已发布**，发布记录见 `.ai-agents\relay-dashboard\部署与回滚.md` 的 17f 一节。
 
 1. **上游的错误原样交回、而请求体还没收完**（入口 `passThrough`）：和 `replyJson` / `passError` 一样走 `dropUpload` / `lingerClose` —— 剩下的上传只排空、不保留、不记账；这条连接是回完即关的，应答改成 keep-alive。17e 漏了这一条路（不读错误体、直接交回的那些状态，如 500 / 502 / 404）：8 MiB 的请求在错误应答开始以后，剩下的请求体还整份留着并记账；预算被别的在途请求占着时会多出一次 Buffer 拒绝，并把已经开始交回的错误应答掐断（客户端只拿到前半段 + 连接复位）；`Connection: close` 的应答头还是 close。
 2. **这个请求不再选的 key（`shunned`）统一生效**（`core/key-pool.mjs` 的 `candidates` / `earliestKey` / `tryProbe` 多一个 `skip`）：17e 只在「正常选 key」那一处过滤，half-open 回探和额度错误后的 key 轮换不看它 —— 同一个请求刚说过「不再用它发送」，转头又拿它回探 / 重发。现在三处都带着这份名单；池里的 key 都被这个请求放弃过时它不回探，也不占回探的名额（`probing`、回探节奏都不动），下一条请求照常回探、恢复。
@@ -27,9 +27,9 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 **版本 / 测试 / 快照**：`BUILD = '2026-12-17f'`；新增 H01–H06（`test_resources.mjs` K 段 13 项、`test_release_routing.mjs` H 段 19 项）和单测 6 项（D14–D14f），每一块都先在 17e 快照上跑出 FAIL、再在修复后跑出 PASS；没有放宽断言、没有增大限制、没有删测试。最终候选的完整回归一轮（`run_all.ps1`，960 秒）：十五个套件全部 exit=0 —— chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、release_routing 319、resources 138、routing_core 477；`tplcheck.mjs` 26/26；`mirror_local.mjs`（active + persist + live）55 PASS / 0 FAIL。 逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17f 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17f 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17f/`（入口 + `core/` 8 个 + `manifest.json`；入口 299,780 字节，SHA256 前 16 位 `ABD2A09637A133AC`）。**独立 Linux F5 实测没有做**（本机没有 Linux 环境，也没有拿到现成的结果），见计划文档第 9 节。
 
-## 2026-12-17e：P1 修复收口（统一夜间硬约束 / 请求资源生命周期 / key 池热加载一致性 / 统一最终发送准入 / 有效应答才确认；**只在分支 `relay-core-routing`，未发布**）
+## 2026-12-17e：P1 修复收口（统一夜间硬约束 / 请求资源生命周期 / key 池热加载一致性 / 统一最终发送准入 / 有效应答才确认；**已随 17f 于 2026-12-18 21:12 上线**）
 
-> 按 `docs/2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md` 修 17d Review 的四项 P1 和「回探拿到 500 被当成回探成功」。改了入口 `relay-retry-proxy.mjs` 和**两个** core 模块（`core/transport.mjs`、`core/model-router.mjs`），其余六个 core 模块没改（与 17d 快照的 SHA256 相同）；八个模块的结构、配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间默认窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。线上仍是 2026-12-16h，没有动、没有发布。
+> 按 `docs/2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md` 修 17d Review 的四项 P1 和「回探拿到 500 被当成回探成功」。改了入口 `relay-retry-proxy.mjs` 和**两个** core 模块（`core/transport.mjs`、`core/model-router.mjs`），其余六个 core 模块没改（与 17d 快照的 SHA256 相同）；八个模块的结构、配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间默认窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
 
 1. **夜间硬约束只有一份**（`core/model-router.mjs` 的 `nightConstraint`）：时间窗、允许的 provider、宽限 / 强制截止都从**编译后的夜间规则**里取，规则评估（`ModelRouter.nightActive`）和发送前的准入复核（`ProviderRouter.checkAdmission`）不再一个看 `routing_rules`、一个看旧字段。`routing_rules` 里对夜间两条规则只认 `enabled` / `match.timeWindows` / `action` / `switch`（`forceAfterSeconds`，旧写法 `graceSeconds`；`mode`）；写了别的键、两条规则的时间窗不一样、改成两个时间窗 → 整份配置拒绝（热加载保留上一次有效的那份）。配置文件 / 命令行里**显式写了** `night_providers`、里面却没有现在就有的 provider → 启动和热加载都拒绝，夜间规则不会因为名字写错而失效（没显式写、也没有叫 `opencode` 的 provider 的老配置照旧不生效，日志里提示一次）。
 2. **请求资源生命周期**（`core/transport.mjs`）：Buffer 预算的记账单在请求结束时关闭，之后 `add` 直接拒绝、不记账 —— gzip 期间客户端断开时，晚到的压缩副本不再记一笔没人放的账（以前 `buffered` 会一直停在那儿）。代理提前应答而请求体还没收完时（`StreamBody.discard`）：剩下的上传只排空、一块都不留。
@@ -42,9 +42,9 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 **版本 / 测试 / 快照**：`BUILD = '2026-12-17e'`；新增 E01–E10（`test_release_routing.mjs` G 段 49 项（含自带凭证的回探 E08b–E10b）、`test_resources.mjs` J 段 E03 / E04a / E04b / E04c 7 项）和单测 12 项（`nightConstraint`、预算关闭后不再记账），每一条都先在 17d 快照上跑出 FAIL、再在修复后跑出 PASS；F5 改成三种量法（强制 GC 后的存活堆 / ArrayBuffer 不涨 = 没有真实泄漏；不 GC 的 RSS 只用来排除「随流量线性增长」；数字进日志给 Linux 上核对），没有提高任何阈值。最终候选的完整回归一轮（`run_all.ps1`，940 秒）：十五个套件全部 exit=0 —— chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、release_routing 300、resources 125、routing_core 471；`tplcheck.mjs` 26/26；`mirror_local.mjs`（active + persist + live）55 PASS / 0 FAIL。 逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17e 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17e 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17e/`（入口 + `core/` 8 个 + `manifest.json`；入口 297,638 字节，SHA256 前 16 位 `C0AAF539DF5DEFA5`——17f 这轮按快照的 `manifest.json` 更正，原来写的 297,432 / `C4F0FBA8B7CCBA5A` 和入库的快照对不上）。
 
-## 2026-12-17d：上线阻断项最小修复（并发槽所有权 / 有效应答才确认绑定 / 真实尝试次数；**只在分支 `relay-core-routing`，未发布**）
+## 2026-12-17d：上线阻断项最小修复（并发槽所有权 / 有效应答才确认绑定 / 真实尝试次数；**已随 17f 于 2026-12-18 21:12 上线**）
 
-> 按 `docs/2026-12-18-relay-core-routing-17d-fast-release-plan.md` 只修三个 P1 发布阻断项（R-01～R-03），**只改入口 `relay-retry-proxy.mjs`，八个 core 模块一个字节都没变**（17c / 17d 快照里 core 的 SHA256 相同）；配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。线上仍是 2026-12-16h，没有动、没有发布。
+> 按 `docs/2026-12-18-relay-core-routing-17d-fast-release-plan.md` 只修三个 P1 发布阻断项（R-01～R-03），**只改入口 `relay-retry-proxy.mjs`，八个 core 模块一个字节都没变**（17c / 17d 快照里 core 的 SHA256 相同）；配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
 
 1. **R-01 非 Anthropic 请求的并发槽所有权**（`forwardPlain`）：只有 `transport.acquire` 正常返回（真的占到槽位）之后才 `release`；排队满 / 排队超时 / 排队时客户端断开都没有占到槽位，不再把别人正在用的槽位放掉、把排队中的请求提前放进去 —— 在途计数不会变负，FIFO 不乱。透传期间仍由 `passThrough` 持槽到响应结束（17c 的 P1-01 不变）。
 2. **R-02 只有有效应答才确认会话绑定 / 恢复目标**（`passThrough`）：非流式要等 HTTP 完整结束（`res.complete`，而且此前没有 abort / error / 客户端先断开）；流式要等到一个被空行完整结束、`data` 能解析成 JSON 且 `type = message_start`、`message` 是对象的完整事件（`sseDecoder` 在 end / error 时补 flush 出来的半截事件不算）。只收到 2xx 响应头不算：之后断流 / 出错 / 客户端断开的，实际绑定、gen、恢复目标保持原样，也不重放。有效的 `message_start` 仍然立刻确认（不用等 `message_stop`），它之后断流不回滚；`count_tokens` 和非 Anthropic 请求本来没有绑定回调，行为不变。
@@ -53,9 +53,9 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 **版本 / 测试 / 快照**：`BUILD = '2026-12-17d'`；新增 D01–D06（`test_resources.mjs` I 段 20 项、`test_release_routing.mjs` F 段 41 项），十五个套件最终全 exit=0（`test_recent.ps1` 首轮有 4 项 FAIL，原因是脚本里 4 处写死的旧版本号，改脚本后单独重跑 125 / 0；产品代码两轮之间没变）；逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17d 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17d 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17d/`（入口 + `core/` 8 个 + `manifest.json`；入口 283,402 字节，SHA256 前 16 位 `22A15BBFA0662BC1`）。
 
-## 2026-12-17c：最小发布收口（并发槽生命周期 / 发送前夜间准入 / 并发 403 归一 / 宽限按实际绑定 / 恢复目标与来源分离；**只在分支 `relay-core-routing`，未发布**）
+## 2026-12-17c：最小发布收口（并发槽生命周期 / 发送前夜间准入 / 并发 403 归一 / 宽限按实际绑定 / 恢复目标与来源分离；**已随 17f 于 2026-12-18 21:12 上线**）
 
-> 在 17b 上只修 `docs/2026-12-17-relay-core-routing-17c-minimal-release-plan.md` 的 P1-01～P1-05，**结构、依赖、页面、核心模块数量都不变**；没有扩大重构，也没有做真实模型能力专项验证。线上仍是 2026-12-16h，没有动、没有发布。
+> 在 17b 上只修 `docs/2026-12-17-relay-core-routing-17c-minimal-release-plan.md` 的 P1-01～P1-05，**结构、依赖、页面、核心模块数量都不变**；没有扩大重构，也没有做真实模型能力专项验证。写作时线上还是 2026-12-16h，没有动、没有发布（2026-12-18 已随 17f 上线）。
 
 1. **P1-01 正常响应不再提前释放并发槽**：非流式 / SSE 正常透传时 `passThrough` 持有已取得的槽位（`active` / `transport.release`）到上游响应 `end` / `error` 或客户端断开 / abort 为止（幂等 `finish()`）；`forwardPlain` 同样不提前释放。`max_concurrent=1` 时 A 已回 SSE header / `message_start` 但 `message_stop` 未到，B 继续排队、上游收到的 B 请求数 = 0；慢非流式响应也持槽。
 2. **P1-02 真正发送前的同步夜间准入**：`core/transport.mjs` 的 `send` 增加内部可选 `admitted` 回调，在最后一次 `await`（完整请求体准备 / 异步 gzip / `StreamBody.full` 降级）之后、创建上游 `request` 之前**同步**调用；入口传入 `ProviderRouter.checkAdmission({ providerId, logicalModel }, graceBinding(), Date.now())`（读最新快照）。拒绝抛 `TransportError('admission-denied')`，不创建 socket / 请求、不创建上游请求、不计上游尝试次数，并释放本次槽位 / 探测 / active；客户端尚未收到输出时最多按最新时刻重算一次意图（有预算则改发 OpenCode，预算已耗尽则明确 503，不重试）。`forwardPlain` 在每次真正发送前（含排队、403 退避之后）也检查准入，跨 23:00 一律回夜间 503 + `Retry-After`，不改造成 Anthropic 请求。
@@ -69,7 +69,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - 快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17c/`（入口 + `core/` 8 个 + `manifest.json` 共 9 个源码文件；入口 277,567 字节，SHA256 前 16 位 `EBC4A2ED5328B534`）；`tplcheck.mjs` 26/26；`mirror_local.mjs` 四变体（off / default / pending / active，带 persist + live）各 55 PASS。
 - 生产配置核对与上线步骤见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17c 一节；本轮没有读取或修改线上配置 / 进程。
 
-## 2026-12-17b：路由收口（统一优先级 / 迁移策略 / 双向兜底 / 并发退避；**只在分支 `relay-core-routing`，未提交上线**）
+## 2026-12-17b：路由收口（统一优先级 / 迁移策略 / 双向兜底 / 并发退避；**已随 17f 于 2026-12-18 21:12 上线**）
 
 > 在 17a（和 16h）的基础上只收口路由合同，**八个 core 模块和目录结构不变**，没有新依赖、没有新页面。方案与验收矩阵见 `docs/2026-12-17-relay-core-routing-release-plan.md`。和 17a 那一节说法不一样的地方（§13 强制与分流的先后、含 `minimax-m4` 的兜底链样例、高峰 GLM 限额的退路）**以本节为准**。线上仍是 2026-12-16h，没有动；真实昼夜切换 / 真实模型能力（R18 等）按计划暂缓，Mock 通过只说明路由和协议结构转发是对的。
 
@@ -132,7 +132,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - 新套件 `test_release_routing.mjs`（176 项，收口计划 §8 的 M01–M34 矩阵；见 `.ai-agents/relay-dashboard/测试套件.md`）；`run_all.ps1` 现在十五个套件全过：chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 102、release_routing 176、resources 78、routing_core 439。`tplcheck.mjs` 26/26；`mirror_local.mjs` 四个变体（off / default / pending / active，带 persist + live）各 55 PASS（verify_page 46 + test_live 8 + 合计行）。
 - 新快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17b/`（入口 + `core/` 8 个 + `manifest.json`，SHA256 清单核对一致；入口 SHA256 前 16 位 `0FC6BDF1B38B5CC4`，271,998 字节）；17a 的快照原样保留。
 
-## 2026-12-17a：核心模块拆分、统一规则表、夜间硬约束、管理端点统一口令（**只在分支 `relay-core-routing`，已被 17b 接替**）
+## 2026-12-17a：核心模块拆分、统一规则表、夜间硬约束、管理端点统一口令（**已随 17f 于 2026-12-18 21:12 上线**）
 
 > 这一节的改动**还没发布**，线上仍是 2026-12-16h（单文件）。拆分方案与验收见 `docs/2026-12-17-relay-claude-routing-plan.md`；回滚 / 切换步骤见 `.ai-agents/relay-dashboard/部署与回滚.md`。
 
@@ -181,7 +181,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 ## 看板改名、设置对话框、夜间规则、会话备注（2026-12-16h，2026-12-16 23:44 已发布）
 
-16h 在 16g 的基础上做的，发布时 16g 的内容一起上线；**线上现在是 2026-12-16 23:44 上线的 16h**（发布时正在夜间规则时段内，切换完立刻生效）。
+16h 在 16g 的基础上做的，发布时 16g 的内容一起上线；发布时线上是 16h（2026-12-16 23:44 上线；发布时正在夜间规则时段内，切换完立刻生效）；**2026-12-18 21:12 起线上是 17f**。
 
 - **页面改名**：标题和页头叫「**relay-dashboard 中转看板**」（只是显示的名字——网址、响应头 `x-relay-proxy`、脚本和配置的文件名、口令都没动）。页头「刷新于」后面写明「每 N 秒自动刷新」。
 - **自动刷新间隔**默认从 5 秒改成 **10 秒**（配置 `recent_refresh_s`，3 ~ 300，热加载）。在「设置」里改了以后，已经开着的页面不用重新打开，下一次取数就按新的间隔。

@@ -7,7 +7,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 已实施并验证（2026-12-18；任务状态见第 8 节，结果见第 7 节）；可上线、未部署，等用户明确的上线授权。**独立 Linux F5 实测没有做**（本机没有 Linux 环境，也没有拿到现成的实测结果），见第 9 节 |
+| 状态 | 已实施并验证（2026-12-18；任务状态见第 8 节，结果见第 7 节）；2026-12-18 21:12 已上线（`relay-core-routing` 合并进 `main` 后发布，见第 10 节和 `.ai-agents\relay-dashboard\部署与回滚.md` 的 17f 一节）。**独立 Linux F5 实测没有做**（本机没有 Linux 环境，也没有拿到现成的实测结果），见第 9 节 |
 | 基准 | 已确认：`git rev-parse HEAD` = `origin/relay-core-routing` = `7130fd2`，工作区干净；`main` = `origin/main` = `ea5f0b4`，没有动 |
 | 范围 | 产品：入口 `relay-dashboard/relay-retry-proxy.mjs`、`relay-dashboard/core/key-pool.mjs`（其余七个 core 模块与 17e 快照 SHA256 相同）。测试：`test_release_routing.mjs`（新增 H 段）、`test_resources.mjs`（新增 K 段）、`test_routing_core.mjs`（单测 D14）、各脚本里的版本号断言。文档：本文、README、测试套件、部署与回滚、handoff |
 | 不做 | 新功能、重构、路由规则 / 业务策略的改动；O-01～O-04 继续延期；不合并 main、不部署、不开启下一轮全项目 Review |
@@ -136,7 +136,7 @@ D14–D14f（KeyPool 的 `skip`）：`candidates` 不带被放弃的 key、`NO_K
 | R-03 | T-00 | 6.1–6.4 | 已完成（没有放宽断言、没有增大限制、没有删测试） |
 | R-04 | T-03、T-04、T-05 | 第 7 节 | 已完成 |
 | R-05 | T-06 | 第 9 节 | **没做**（没有可用的 Linux 环境，也没有拿到现成的实测结果）；用户 2026-12-18 决定先按没做提交，结果以后用一次只改文档的提交补上 |
-| R-06 | — | 全程 | 已遵守：没有新功能 / 重构 / 路由规则 / 业务策略改动；O-01～O-04 没动；不合并 main、不部署、没有开启下一轮 Review |
+| R-06 | — | 全程 | 冻结前已遵守：没有新功能 / 重构 / 路由规则 / 业务策略改动；O-01～O-04 没动；没有自行合并 main、没有部署、没有开启下一轮 Review。冻结后用户 2026-12-18 授权「合并到 main 并部署」，见第 10 节 |
 
 ## 9. 风险与说明
 
@@ -145,3 +145,10 @@ D14–D14f（KeyPool 的 `skip`）：`candidates` 不带被放弃的 key、`NO_K
 - 时间窗口类断言：H01 / H02 依赖「应答头到达后客户端才发剩下的请求体」，由测试自己控制节奏，没有时间窗。
 - 真实模型能力 / 兼容性、真实 Claude Code CLI 端到端、真实跨昼夜、24h 压测、旧版迁移 / 回滚演练都没有做（O-01～O-04 继续延期）；线上版本 / 配置 / 进程没有读取也没有核验。Mock 通过不代表真实模型兼容性已验证。
 - 顺手更正：README 的 17e 一节里快照的字节数 / 哈希原来写的是 297,432 / `C4F0FBA8B7CCBA5A`，和入库的 17e 快照对不上（快照 `manifest.json`：297,638 / `C0AAF539DF5DEFA5…`；那一组数是哪一次候选的没有核实），已按 `manifest.json` 改正。
+
+## 10. 上线记录（2026-12-18）
+
+- 用户授权（「合并到 main 并部署」）之后：`relay-core-routing` 以合并提交 `e0c9596` 进 `main`，从 main 的检出发布；2026-12-18 **21:12:30 → 21:12:38** 切到 build `2026-12-17f`，入口中断约 7 秒，旧状态读回、守卫核对通过。
+- 线上配置按清单做了最小合并（兜底链去掉 `minimax-m4`、加 `glm-5.4 → kimi-k3`，`fallback_error_pattern` 加 `1308`）；`claude_session_idle_minutes` 线上原来是 15（清单写 10），没有动，等用户定。
+- 切换后 `test_live.mjs` 8 / 8，`verify_page.mjs` 42 / 46；细节、备份位置、回滚办法和下面这些遗留问题都记在 `.ai-agents\relay-dashboard\部署与回滚.md` 的 17f 一节。
+- **上线才看见的**（都不在这次计划的范围里，代码没动）：① 17a 起 key 的中转分组探测丢了 `content-type`，分组只能从真实 503 报文里学（页面少一项显示、同组熔断慢一拍）；② AnZhi 的 curl 对 `-K -` 不生效，`Install-RelayProxyTask.ps1` 的 health 行不准；③ minimax-m4 没有兜底之后上游的 503 原样交回。
