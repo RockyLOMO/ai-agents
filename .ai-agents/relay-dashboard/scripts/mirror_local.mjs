@@ -1,10 +1,10 @@
-// mirror_local.mjs — 在本地搭一个"和线上同形"的环境，把上线后要跑的两个检查脚本对它完整跑一遍（2026-12-16h 起）：
-//   verify_page.mjs（46 项）经一个改写 Host 的小转发访问 —— 模拟 frp 入口：代理看到的不是本机直连，所以口令、401、save=1 的 403 都测得到；
+// mirror_local.mjs — 在本地搭一个"和线上同形"的环境，把上线后要跑的两个检查脚本对它完整跑一遍（2026-12-17a 起）：
+//   verify_page.mjs 全套经一个改写 Host 的小转发访问 —— 模拟 frp 入口：代理看到的不是本机直连，管理端点统一口令（401、GET save=1 的 405）都测得到；
 //   test_live.mjs 的副本（8 项，带 live 标记时）—— 无头 Edge 经这个"入口"打开页面。两个脚本都只改开头两行（口令、网址），其余一字不动。
 // 线上池子的样子照搬、内容全是假的：9 把假 key 分在 a(5) / b(2) / c(1) / e(1)、组权重 a:2 b:4 c:4 e:4、组备注、停用的 d；opencode 模型上游（假令牌）；
 // 口令（假的）、落盘、会话分流、兜底链都照线上的配置。先打一轮请求（几个会话、几种模型、一条额度报错、一个强制模型、两条备注），等探测和官方额度回来，再跑检查。
 // 改了 verify_page.mjs / test_live.mjs 的断言、或者换了母本，先在这里跑一遍 —— 不然脚本自己的错要到线上切换完才发现（2026-12-16h：test_live 里一个变量重名就是这么查出来的）。
-// 用法（在 scripts 下）: node mirror_local.mjs <dev 母本> <工作目录> <off|default|pending|active> [persist] [live] [shots]
+// 用法（在 scripts 下）: node mirror_local.mjs <dev 母本目录> <工作目录> <off|default|pending|active> [persist] [live] [shots]   （母本目录 = 入口 + core\）
 //   off      夜间规则关着（页头那一行 = 关）
 //   default  配置里不写夜间的三项（代理用默认值：开着、23:00–08:59；此刻在不在时段里看时钟）
 //   pending  开着、时段 03:00–03:59（页头 = 未到时段）
@@ -14,7 +14,7 @@
 //   shots    用无头 Edge 截几张图（用量页、设置对话框、会话 tab、调用 tab、分组页，桌面 1400×900 和手机 390×760）→ <工作目录>\shots\<变体>-*.png
 // 结果：<工作目录>\mirror.out 是完整的输出；屏幕上只打 FAIL / INFO 行和每条 PASS 的开头。
 // 注意：Git Bash 之类的环境里有 HTTP_PROXY 时 curl 连 http://127.0.0.1 也交给代理 —— 跑的时候要带 NO_PROXY=127.0.0.1,localhost（PowerShell 工具里一般没有这个变量）。
-// 四个变体各跑一遍最稳：2026-12-16h 四种都是 46 项 ALL PASS。
+// 四个变体各跑一遍最稳：2026-12-17a 四种都是 46 项 ALL PASS；带 live 时再跑 test_live.mjs（8 项，合计 55 PASS）。
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -25,6 +25,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { ENTRY, copyBuild } from './lib/relay-build.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));   // verify_page.mjs / test_live.mjs 和本脚本在同一个目录
 const [,, master, root, variant = 'off', ...flags] = process.argv;
@@ -87,14 +88,15 @@ const gate = http.createServer((req, res) => {
 await once(gate, 'listening');
 
 // ---- 脚本副本（只把"哪个上游是 OpenCode Go"和官方额度的网址指到假上游）和配置 ----
-const script = write('relay-retry-proxy.mjs', (() => {
-  let s = fs.readFileSync(master, 'utf8');
+const masterDir = fs.statSync(master).isDirectory() ? master : path.dirname(master);   // 母本目录（入口 + core\）
+const script = copyBuild(root, { from: masterDir, patch: (s, rel) => {   // 整份 build 复制过来（入口 + core\），只改入口里两处 OpenCode 网址
+  if (rel !== ENTRY) return s;
   for (const [a, b] of [["d.url.origin === 'https://opencode.ai'", 'd.url.origin === ' + JSON.stringify(base)], ["'https://opencode.ai/inference/go/v1/usage'", JSON.stringify(base + '/inference/go/v1/usage')]]) {
     if (s.split(a).length - 1 !== 1) throw Error('母本里找不到（或者不止一处）：' + a);
     s = s.replace(a, () => b);
   }
   return s;
-})());
+} });
 const groups = { a: 5, b: 2, c: 1, e: 1 }, notes = { a: 'rocky', b: 'hxj', c: 'mse', e: 'czc' }, keys = [];
 for (const [g, n] of Object.entries(groups)) for (let i = 1; i <= n; i++) { const k = `fake-${g}${i}-k00${keys.length + 1}`; keys.push({ key: k, group: g }); RG.set(k, `relay-${g}`); }   // 末 4 位各不相同（页面按末 4 位给 key 配色）
 RG.set('fake-d1-0000', 'relay-d');
@@ -117,9 +119,11 @@ const cfgFile = write('relay-proxy.config.json', cfg);
 
 // ---- 起代理、打请求 ----
 const child = spawn(process.execPath, [script], { windowsHide: true, stdio: 'ignore' });
-const health = async () => (await fetch(relay + '/__relay_proxy_health')).json();
-const json = async () => (await fetch(relay + '/__relay_proxy_recent?json=1')).json();
-const post = (p, body) => fetch(relay + '/__relay_proxy_recent' + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const AUTH = 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64');   // 管理端点统一口令（2026-12-17a）：health / json / POST 都要带
+const pageAuth = 'http://' + encodeURIComponent(USER) + ':' + encodeURIComponent(PW) + '@127.0.0.1:' + port;
+const health = async () => (await fetch(relay + '/__relay_proxy_health', { headers: { authorization: AUTH } })).json();
+const json = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { authorization: AUTH } })).json();
+const post = (p, body) => fetch(relay + '/__relay_proxy_recent' + p, { method: 'POST', headers: { authorization: AUTH, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 let out = '', prep = '';
 try {
@@ -173,7 +177,7 @@ try {
     const r2 = await run([file2]);
     out += '\n--- test_live.mjs（镜像）---\n' + r2.so + (r2.se ? '\n[stderr] ' + r2.se : '') + (r2.code ? `\n[exit ${r2.code}]` : '');
   }
-  if (flags.includes('shots')) {                                    // 无头 Edge 截图（直接开代理，不经入口，所以不用口令）
+  if (flags.includes('shots')) {                                    // 无头 Edge 截图（直接开代理：网址里带口令 user:pass@）
     const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', prof = path.join(root, 'edgeprof'), dbg = http.createServer().listen(0, '127.0.0.1');
     await once(dbg, 'listening'); const dport = dbg.address().port; dbg.close();
     const browser = spawn(edge, ['--headless=new', '--remote-debugging-port=' + dport, '--user-data-dir=' + prof, '--window-size=1400,900', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
@@ -189,20 +193,20 @@ try {
       const shot = async name => { const x = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(path.join(shotDir, `${variant}-${name}.png`), Buffer.from(x.result.data, 'base64')); };
       await send('Page.enable'); await send('Runtime.enable');
       await send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent' }); await delay(2000); await shot('usage');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent' }); await delay(2000); await shot('usage');
       await ev(`document.getElementById('gear').click(); 1`); await delay(1200); await shot('dialog');
       await ev(`(function () { var els = document.querySelectorAll('#dlg, #dlg .db, #dlg .dcard'); for (var i = 0; i < els.length; i++) els[i].scrollTop = els[i].scrollHeight; return 1; })()`); await delay(400); await shot('dialog-bottom');
       await ev(`document.getElementById('dgx').click(); 1`); await delay(400);
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions');
       await ev(`(function () { var b = document.querySelector('#pane button.nb'); if (b) b.click(); return 1; })()`); await delay(500); await shot('sessions-note-edit');
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=recent' }); await delay(2000); await shot('recent');
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=groups' }); await delay(2000); await shot('groups');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=recent' }); await delay(2000); await shot('recent');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=groups' }); await delay(2000); await shot('groups');
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 760, deviceScaleFactor: 2, mobile: true });   // 手机排版（≤ 720 px）：tab 栏可横向滑动、设置按钮固定在右边
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent' }); await delay(2000); await shot('usage-mobile');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent' }); await delay(2000); await shot('usage-mobile');
       await ev(`document.getElementById('gear').click(); 1`); await delay(1200); await shot('dialog-mobile');
       await ev(`(function () { var els = document.querySelectorAll('#dlg, #dlg .db, #dlg .dcard'); for (var i = 0; i < els.length; i++) els[i].scrollTop = els[i].scrollHeight; return 1; })()`); await delay(400); await shot('dialog-mobile-bottom');
       await ev(`document.getElementById('dgx').click(); 1`); await delay(300);
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions-mobile');
+      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions-mobile');
       await send('Emulation.clearDeviceMetricsOverride');
       out += `\nshots: exceptions=${exceptions} -> ${shotDir}`;
     } catch (e) { out += '\nshots exception: ' + (e && e.stack || e); }

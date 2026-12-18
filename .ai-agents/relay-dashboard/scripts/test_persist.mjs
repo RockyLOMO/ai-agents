@@ -1,11 +1,13 @@
-// 落盘（2026-12-16d）：本地假上游 + 代理副本 + 独立时钟，不连接真实服务。
+// 落盘（2026-12-16d；2026-12-17 按新结构改写断言）：本地假上游 + 代理副本 + 独立时钟，不连接真实服务。
 // 查的是：没配 persist_file 时和以前一样（只在内存、重启清零）；配了以后最近记录、144 个 10 分钟格、token、速率、兜底、额度限制、会话的绑定和统计
-// 重启后原样读回（已绑定 GLM 的会话还在 GLM 上、次数接着数）；定时保存按间隔来；?save=1 只认本机直连；退出前保存；文件里没有 key 明文；
-// 坏文件 / 残缺文件 / 过了 24 小时的文件；端口被占的多余实例不覆盖文件；运行中热加载打开 / 关闭 / 换文件；
+// 重启后原样读回（时段分到 GLM 的会话还在 GLM 上、次数接着数）；有变化才写、定时保存按间隔来（默认 300 秒）；?save=1 是 POST、要带管理口令（不分本机 / 入口）；
+// 退出前保存；文件里没有 key 明文；坏文件 / 残缺文件 / 过了 24 小时的文件；端口被占的多余实例不覆盖文件；运行中热加载打开 / 关闭 / 换文件；
 // 状态文件是旧版本的页面 JSON 时（第一次从没有落盘的版本换过来）把它转成统计：最近记录、用量照搬；会话只有统计（页面 JSON 里没有绑定），
-//   先按 12 位的会话摘要放回来，等这个会话下一条请求来了换成完整的键、重新分 GLM / Flash，统计接着数。
+//   先按 12 位的会话摘要放回来，等这个会话下一条请求来了换成完整的键、按各自的最近记录补上绑定，统计接着数；
+// 16h 写的状态文件（v = 1，会话的绑定只有"在不在 GLM 上"）照样读，下一次保存写成 v = 2。
+// 2026-12-17 起状态文件 v = 2：会话那一项 = [键, { last, bindings: [[请求的模型, 绑到的模型, provider, key 末 4 位, 组, 绑定时刻, 规则, 想回去的模型]], night }, 统计, 强制]。
 // 时钟是"起点可以拨、之后照真实速度走"的假时钟：高峰窗口由起点决定（都拨在周三上午），耗时不至于全是 0。
-// 用法：在 scripts 下执行 node test_persist.mjs（临时目录默认建在 %TEMP%\ai\<当天>\relay-persist 下，可用环境变量 RELAY_TEST_DIR 改；通过后自己清掉，约 45 秒）
+// 用法：在 scripts 下执行 node test_persist.mjs（临时目录默认建在 %TEMP%\ai\<当天>\relay-persist 下，可用环境变量 RELAY_TEST_DIR 改；通过后自己清掉，约 1 分钟）
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,9 +19,9 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { copyBuild, buildOf } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）、读版本号：各套共用的一份方法
 
-const master = 'D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs';
-const BUILD = /const BUILD = '([^']+)'/.exec(fs.readFileSync(master, 'utf8'))[1];
+const BUILD = buildOf();
 const stamp = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
 const scratch = path.join(process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', stamp(), 'relay-persist'));
 fs.mkdirSync(scratch, { recursive: true });
@@ -46,7 +48,7 @@ await once(mock, 'listening');
 const free = http.createServer().listen(0, '127.0.0.1'); await once(free, 'listening');
 const base = 'http://127.0.0.1:' + mock.address().port, port = free.address().port, relay = 'http://127.0.0.1:' + port;
 free.close();
-for (const d of ['p', 'p2']) { fs.mkdirSync(path.join(root, d), { recursive: true }); fs.copyFileSync(master, path.join(root, d, 'proxy.mjs')); }
+for (const d of ['p', 'p2']) copyBuild(path.join(root, d), { entryName: 'proxy.mjs' });
 const pool = write('main.json', { keys: [{ key: 'main-1234', group: 'a' }], allow: ['client'] });
 const goToken = write('go.token', 'alternate-1234');
 const clock = write('clock.cjs', "const fs=require('fs'); const real=Date.now.bind(Date), base=Number(fs.readFileSync(__dirname+'/now','utf8')), t0=real(); Date.now=()=>base+Math.floor(real()-t0);");
@@ -58,13 +60,16 @@ const setConfig = (extra = {}, dir = 'p') => write(dir + '/relay-proxy.config.js
 let child, n = 0;
 const eq = (a, b, what) => { n++; assert.deepEqual(a, b, what); };
 const ok = (v, what) => { n++; assert.ok(v, what); };
-const get = (p, headers = {}) => fetch(relay + p, { headers: { connection: 'close', ...headers } });
+const ADMIN = 'Basic ' + Buffer.from('tester:s3cret').toString('base64');   // 管理口令：2026-12-17 起管理端点一律要（没有"本机直连不用口令"）
+const get = (p, headers = {}) => fetch(relay + p, { headers: { connection: 'close', authorization: ADMIN, ...headers } });
 const health = async () => (await get('/__relay_proxy_health')).json();
 const state = async () => (await get('/__relay_proxy_recent?json=1')).json();
-const save = () => get('/__relay_proxy_recent?save=1');
-const rawGet = (p, headers) => new Promise((res, rej) => { http.get({ host: '127.0.0.1', port, path: p, headers, agent: false }, r => { r.setEncoding('utf8'); let b = ''; r.on('data', c => { b += c; }); r.on('end', () => res({ status: r.statusCode, body: b })); }).on('error', rej); });   // fetch 不让改 Host 头，冒充"经入口进来"要用这个
+const save = () => fetch(relay + '/__relay_proxy_recent?save=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST（GET 回 405、不写盘）
+const rawReq = (method, p, headers = {}) => new Promise((res, rej) => { const r = http.request({ host: '127.0.0.1', port, path: p, method, headers, agent: false }, x => { x.setEncoding('utf8'); let b = ''; x.on('data', c => { b += c; }); x.on('end', () => res({ status: x.statusCode, body: b })); }); r.on('error', rej); r.end(); });   // fetch 不让改 Host 头，冒充"经入口进来"要用这个
+const rawGet = (p, headers) => rawReq('GET', p, headers);
 const logText = (dir = 'p') => { try { return fs.readFileSync(path.join(root, dir, 'proxy.log'), 'utf8'); } catch { return ''; } };
 const saved = (f = STATE) => JSON.parse(fs.readFileSync(f, 'utf8'));
+const binds = s => s[1].bindings.map(b => [b[0], b[1], b[2], b[6], b[7]]);   // 状态文件里一个会话的绑定 → [请求的模型, 绑到的模型, provider, 规则, 想回去的模型]（key 的末 4 位、组、时刻另外查）
 async function start(pre = [], dir = 'p') {
   fs.rmSync(path.join(root, dir, 'proxy.log'), { force: true });
   child = spawn(process.execPath, ['--require', clock, ...pre.flatMap(p => ['--require', p]), path.join(root, dir, 'proxy.mjs')], { windowsHide: true, stdio: 'ignore' });
@@ -73,7 +78,8 @@ async function start(pre = [], dir = 'p') {
 }
 async function stop() { if (child && child.exitCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; } await delay(150); }
 async function until(fn, ms = 4500) { const end = Date.now() + ms; for (;;) { try { if (fn()) return true; } catch { /* retry */ } if (Date.now() > end) return false; await delay(100); } }
-// 真实 Claude Code（2.1.347）的第一条请求是两条消息 user + system；带历史的后面有 assistant
+// 真实 Claude Code（2.1.347）的第一条请求是两条消息 user + system；带历史的后面有 assistant。
+// old = 上一轮已结束、最后一条是用户的新输入（安全点）；工具循环中（最后一条是 tool_result）的请求不会跨模型，那部分在 test_sessions.mjs 里
 const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: 'env' }], old = [...fresh, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next' }], one = [{ role: 'user', content: 'x' }];
 async function call({ id, messages = fresh, model = flash, extra = {}, want = model, status = 200, what = '' } = {}) {
   hits.length = 0;
@@ -84,8 +90,9 @@ async function call({ id, messages = fresh, model = flash, extra = {}, want = mo
 const core = u => ({ total: u.total, failed: u.failed, cost: u.cost, series: u.series, buckets: u.buckets, tokens: u.tokens, tps: u.tps, tpsOut: u.tpsOut, tpsMs: u.tpsMs, quota: u.quota, models: u.models.map(({ state, ...m }) => m) });   // 用量里落盘的那部分（models[].state 是此刻的熔断状态，不落盘）
 const glmRow = j => j.usage.models.find(x => x.model === glm);
 const A = randomUUID(), B = randomUUID(), digest = id => sha256(id.toLowerCase()), A12 = digest(A).slice(0, 12), B12 = digest(B).slice(0, 12);
-const auth = { host: 'relay.example', authorization: 'Basic ' + Buffer.from('tester:s3cret').toString('base64') };
+const auth = { host: 'relay.example', 'content-type': 'application/json', authorization: ADMIN };
 const ON = { persist_file: STATE, persist_interval_s: 5 };
+const T0 = Date.parse('2026-12-16T10:00:00+08:00');
 let before;
 try {
   // ---- 1. 没配 persist_file：和以前一样 ----
@@ -95,19 +102,21 @@ try {
   ok(page0.includes('近 24h 数据 <b>仅内存</b>') && page0.includes('只放内存，重启清零') && !page0.includes('已落盘'), '1b 没开时页面还是「仅内存」「只放内存，重启清零」');
   ok((await (await get('/__relay_proxy_recent?tab=sessions')).text()).includes('· 重启清空 · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>'), '1b2 没开时会话页的标题还是「重启清空」');
   eq((await state()).persist, null, '1c JSON.persist 没开时是 null');
-  const s0 = await save(); eq([s0.status, (await s0.json()).why], [409, 'off'], '1d 没开时 ?save=1 回 409 off');
+  const s0 = await save(); eq([s0.status, (await s0.json()).why], [409, 'off'], '1d 没开时 POST ?save=1 回 409 off');
+  const noAuth = await fetch(relay + '/__relay_proxy_health');
+  eq([noAuth.status, typeof noAuth.headers.get('www-authenticate')], [401, 'string'], '1d2 不带口令：管理端点回 401（带 WWW-Authenticate），本机直连也一样');
   await call({ id: A, extra: { sample: [100, 20, 2000, 50] }, want: glm });        // 高峰期（周三 10:00）的新会话 → GLM
-  await call({ id: B, messages: old });                                           // 带历史的会话 → Flash
+  await call({ id: B, messages: old });                                           // 已有绑定（Flash）、空闲不到 10 分钟的会话 → 还是 Flash
   ok(!fs.existsSync(STATE), '1e 没开时不写任何文件');
   await stop(); setTime('10:00:00'); await start();
   const j0 = await state();
   eq([j0.usage.total, j0.recent.length, j0.sessions.length], [0, 0, 0], '1f 没开时重启清零');
-  await call({ id: A, messages: old, what: '1g' });                               // 绑定也没了：回到 Flash
+  await call({ id: A, messages: old, what: '1g' });                               // 绑定也没了：有历史的不算新会话 → Flash
   await stop();
 
   // ---- 2. 配了 persist_file（间隔 5 秒）----
   setConfig(ON); setTime('10:00:00'); await start();
-  eq((await health()).persist, { file: STATE, intervalS: 5, savedAt: null, savedBuild: '', bytes: 0, saves: 0, loadedAt: null, loadedBuild: '', dirty: false, error: '' }, '2a health.persist：文件、间隔 5 秒、还没存过也没读过');
+  eq((await health()).persist, { file: STATE, intervalS: 5, savedAt: null, savedBuild: '', bytes: 0, saves: 0, schema: 2, loadedAt: null, loadedBuild: '', dirty: false, error: '' }, '2a health.persist：文件、间隔 5 秒、还没存过也没读过；schema = 2');
   const page1 = await (await get('/__relay_proxy_recent')).text();
   ok(page1.includes('近 24h 数据 <b>已落盘</b>') && page1.includes('落盘保存，重启不丢') && page1.includes(STATE) && !page1.includes('仅内存'), '2b 开了以后页面写「已落盘」「落盘保存，重启不丢」，悬停能看到文件');
   const pageS = await (await get('/__relay_proxy_recent?tab=sessions')).text();
@@ -126,26 +135,35 @@ try {
   ok(await until(() => saved().recent.length === 5, 6500), '2g 够了间隔把攒下的 5 条记录一起存了');
   await call({ id: A, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });
   const s1 = await save(), r1 = await s1.json();
-  eq([s1.status, s1.headers.get('x-relay-proxy'), r1.ok, path.resolve(r1.file)], [200, BUILD, true, STATE], '2h ?save=1：200、带 build 头、ok、文件对');
-  ok(Number.isInteger(r1.bytes) && r1.bytes > 500 && r1.ms < 250 && r1.saves >= 2 && saved().recent.length === 6, `2i ?save=1 立刻写盘：${r1.bytes} 字节、用时 ${r1.ms} ms`);
-  const s2 = await rawGet('/__relay_proxy_recent?save=1', auth);
-  eq([s2.status, s2.body], [403, 'save 只接受本机直连'], '2j 经入口进来（Host 不是本机）口令再对也不能触发保存');
+  eq([s1.status, s1.headers.get('x-relay-proxy'), r1.ok, path.resolve(r1.file)], [200, BUILD, true, STATE], '2h POST ?save=1：200、带 build 头、ok、文件对');
+  ok(Number.isInteger(r1.bytes) && r1.bytes > 500 && r1.ms < 250 && r1.saves >= 2 && saved().recent.length === 6, `2i POST ?save=1 立刻写盘：${r1.bytes} 字节、用时 ${r1.ms} ms`);
   const j1 = await state();
   eq([j1.persist.dirty, j1.persist.savedAt, j1.persist.bytes, j1.persist.saves], [false, new Date(saved().savedAt).toISOString(), r1.bytes, r1.saves], '2k JSON.persist：刚存过、不脏');
+  const file2 = fs.readFileSync(STATE, 'utf8');
+  const g2j = await rawGet('/__relay_proxy_recent?save=1', auth);
+  eq([g2j.status, /要用 POST/.test(g2j.body), fs.readFileSync(STATE, 'utf8') === file2], [405, true, true], '2j 旧的"本机直连 GET ?save=1"不再写盘：带对口令也回 405，文件没动');
+  const p2j = await rawReq('POST', '/__relay_proxy_recent?save=1', { host: 'relay.example', 'content-type': 'application/json' });
+  eq([p2j.status, /需要用户名和口令/.test(p2j.body), fs.readFileSync(STATE, 'utf8') === file2], [401, true, true], '2j2 不带口令的 POST：401，不写盘');
+  const p2k = await rawReq('POST', '/__relay_proxy_recent?save=1', auth);
+  eq([p2k.status, JSON.parse(p2k.body).ok, JSON.parse(p2k.body).saves], [200, true, r1.saves + 1], '2j3 带口令的 POST 就能存：Host 是入口的域名也一样（口令对了不分从哪来）');
   const st = saved(), raw = fs.readFileSync(STATE, 'utf8');
-  eq([st.v, st.build, st.recent.length, st.sessions.length], [1, BUILD, 6, 2], '2l 状态文件：v = 1、build、6 条最近记录、2 个会话');
+  eq([st.v, st.build, st.recent.length, st.sessions.length], [2, BUILD, 6, 2], '2l 状态文件：v = 2、build、6 条最近记录、2 个会话');
   ok(!/main-1234|alternate-1234|Bearer client|sk-abcdefghijklmnopqrstuvwxyz/.test(raw) && raw.includes('sk-***'), '2m 状态文件里没有 key 明文（报错原文里的也脱敏了）');
   ok(st.recent.every(r => r.key === '' || /^#\d+\(\*\w{4}\)$/.test(r.key)), '2n 最近记录的 key 只有"序号(末 4 位)"');
   const sa = st.sessions.find(s => s[0] === digest(A)), sb = st.sessions.find(s => s[0] === digest(B));
-  eq([st.sessions.map(x => x[0]), sa[1], sb[1].glm, sb[1].last, sa[2].calls, sa[2].id, sa[2].upstream, sb[2].calls, sa[2].pending, 'active' in sa[1]], [[digest(B), digest(A)], { glm: true, last: sa[1].last }, false, sb[1].last, 3, A12, 'new-api', 1, null, false], '2o 状态文件里的会话：按最久没活动 → 最近排（B、A），A 绑定 GLM、B 绑定 Flash，统计各 3 次 / 1 次，不带在途计数');
+  eq([st.sessions.map(x => x[0]), binds(sa), binds(sb), sb[1].last >= T0, sa[1].last > sb[1].last, sa[2].calls, sa[2].id, sa[2].upstream, sb[2].calls, sa[2].pending, 'active' in sa[1], sa[3], 'night' in sa[1]],
+    [[digest(B), digest(A)], [[flash, glm, 'new-api', 'weekday-peak', '']], [[flash, flash, 'opencode', 'requested-model', '']], true, true, 3, A12, 'new-api', 1, null, false, null, false],
+    '2o 状态文件里的会话（v2，2026-12-17c 起恢复记录作为绑定的可选第 9 项、不再有 night 字段）：按最久没活动 → 最近排（B、A）；A 对 Flash 的请求绑在 GLM / new-api 上（规则 weekday-peak），B 绑在 Flash / opencode 上；统计各 3 次 / 1 次；不带在途计数、没有强制');
+  eq([sa[1].bindings[0].length, typeof sa[1].bindings[0][3], sa[1].bindings[0][3].length, sa[1].bindings[0][5] >= T0, sb[1].bindings[0][3].length], [8, 'string', 4, true, 4], '2o2 绑定那一项 8 个元素；key 只有末 4 位，绑定时刻是北京时间今天');
+  ok(raw.includes(digest(A)) && raw.includes(digest(B)) && !raw.includes(A) && !raw.includes(B), '2o3 会话的键是 ID 的 sha256，文件里没有原始 ID');
   before = j1;
   ok(before.usage.total === 5 && before.usage.failed === 1 && before.usage.quota.total === 2 && glmRow(before).fallbacks === 1 && glmRow(before).tokens.read === 7000 && glmRow(before).tps > 0 && before.recent.every(r => r.ms > 0), `2p 重启前的数：${before.usage.total} 次成功、失败 ${before.usage.failed}、额度限制 ${before.usage.quota.total} 次（这一条 429 被当成 key 自身限额，同一个 key 试了两回）、兜底 ${glmRow(before).fallbacks} 次、缓存读 ${glmRow(before).tokens.read}`);
 
-  // 重启（直接杀进程，走不到退出钩子；靠的是定时保存和 ?save=1）
+  // 重启（直接杀进程，走不到退出钩子；靠的是定时保存和 POST ?save=1）
   setTime('10:06:00'); await stop(); const fileBefore = fs.readFileSync(STATE, 'utf8'); await start();
   eq(fs.readFileSync(STATE, 'utf8'), fileBefore, '2q 重启本身不改文件');
   const h2 = await health();
-  eq([h2.persist.loadedBuild, !!h2.persist.loadedAt, h2.persist.savedAt, h2.persist.dirty, h2.persist.file], [BUILD, true, new Date(saved().savedAt).toISOString(), false, STATE], '2r 重启后 health.persist：读回了、是这一版存的、没脏');
+  eq([h2.persist.loadedBuild, !!h2.persist.loadedAt, h2.persist.savedAt, h2.persist.dirty, h2.persist.file, h2.persist.schema], [BUILD, true, new Date(saved().savedAt).toISOString(), false, STATE, 2], '2r 重启后 health.persist：读回了、是这一版存的、没脏、schema 2');
   ok(await until(() => logText().includes('已读取落盘数据') && logText().includes('最近记录 6 条、会话 2 个')), '2s 日志里有「已读取落盘数据 … 最近记录 6 条、会话 2 个」');
   const after = await state();
   eq(core(after.usage), core(before.usage), '2t 重启后用量、144 个格、token、速率、兜底、额度限制和重启前一字不差');
@@ -175,7 +193,12 @@ try {
   const s = i => (cur - 143 + i) % 144;                                             // 窗口里第 i 格（0 = 最早、143 = 现在这个桶）放在哪个槽位
   const tick = new Array(144); for (let i = 0; i < 144; i++) tick[s(i)] = cur - 143 + i;   // 每个槽位里写的是"它现在是哪个桶"
   const suspected = { id: A12, calls: 2, at: at - 1000, model: glm, upstream: 'new-api', input: 15000, bytes: 30000, peak: 40000, pending: { at: at - 500, before: 40000, after: 15000, bytes: 30000 } };   // A：上一轮疑似压缩，正等下一轮验证
-  write('state/d/state.json', { v: 1, build: '2099-01-01z', savedAt: at, recent: [{ model: glm, upstream: 'new-api', at, status: 200, ms: 5, extra: 'x', key: 'sk-abcdefghijklmnopqrstuvwxyz1234', tokens: 'x', tps: 'fast', via: 7 }, 'junk', { model: glm }], sessions: [[digest(A), { glm: true }, suspected], ['x', { glm: true }, null], [digest(B), null, { calls: 0 }], [B12, null, null], [B12, null, { id: A12, calls: 3 }]],
+  const C = randomUUID(), C12 = digest(C).slice(0, 12);
+  const bindA = [flash, glm, 'new-api', '', '', at - 60000, 'weekday-peak', ''];
+  const statC = { id: C12, calls: 7, at: at - 3000, model: flash, upstream: 'opencode', input: 500, bytes: 900, peak: 900, drops: 0, lastDrop: null, averageMs: null, pending: null };
+  write('state/d/state.json', { v: 2, build: '2099-01-01z', savedAt: at, recent: [{ model: glm, upstream: 'new-api', at, status: 200, ms: 5, extra: 'x', key: 'sk-abcdefghijklmnopqrstuvwxyz1234', tokens: 'x', tps: 'fast', via: 7 }, 'junk', { model: glm }],
+    sessions: [[digest(A), { last: at - 1000, bindings: [bindA], night: null }, suspected], ['x', { last: at, bindings: [bindA] }, null], [digest(B), null, { calls: 0 }], [B12, null, null], [B12, null, { id: A12, calls: 3 }],
+      [digest(C), { last: at - 3000, bindings: 'x', night: 'x' }, statC], [digest(B), { last: at, bindings: [[flash, 5, {}, [], 0, 0, 0, 0], [7]], night: null }, null]],
     use: { tick, fail: [s(5), 2, s(7), 1], upstream: { 'new-api': [s(143), 7], 'opencode': [s(143), 4, s(0), 1], 'new-api/b': [s(143), 3, 999, 1] }, group: { 'new-api/a': [s(143), 6, s(142), 1], 'new-api/b': [999, 1], 'new-api/c': [s(143), 0] },
       model: { 'glm-5.4': [s(3), 1, s(143), 6], 'junk': [s(1), 1, 2] }, fb: { 'glm-5.4': [999, 1] },
       tok: { 'glm-5.4': [[s(143), 100], [s(143), 20, s(1), 3], [s(143), 40], [s(143), 10], [s(143), 10], [s(143), 500]], 'kimi-k3': [[s(143), 1], [], [], [], [], []] },
@@ -187,18 +210,38 @@ try {
   eq([g4.calls, g4.fallbacks, g4.tokens, g4.tps, g4.tpsOut, g4.tpsMs, j4.usage.models.map(m => m.model)], [7, 0, { read: 100, create: 23, input: 40, output: 10 }, 20, 10, 500, ['glm-5.4']], '4b 模型、token、输出速率（10 token ÷ 500 ms = 20 tok/s）；兜底那条槽位不合法 → 兜底 0');
   eq([j4.usage.tokens, j4.usage.tps], [{ read: 101, create: 23, input: 40, output: 10 }, 20], '4c 顶层 token 合计含只有 token 没有调用次数的模型');
   eq(j4.usage.quota.rows.map(r => [r.key, r.model, r.relayGroup, r.calls, r.codes, r.slots.length, r.msgs]), [['#1(*1234)', m4, 'x', 4, { '2056': 3, '限额 1302': 1 }, 3, [{ at: at - 1000, code: '2056', msg: 'boom sk-***' }]], ['#8(*8888)', 'kimi-k3', '', 1, { '额度': 1 }, 1, []]], '4d 额度限制：两种错误合在一项里；槽位全不合法的那项不要；msgs 不是数组当没有；报错原文里的 key 也脱敏');
-  eq([j4.recent.length, j4.sessions.length, j4.sessions[0]?.id], [1, 1, A12], '4e 最近记录只留字段像样的那一条（字符串、"模型"不对的都丢了）；会话只剩带统计的那一个（12 位的键必须带着同一个会话的统计才算数）');
-  eq(j4.recent[0], { session: '', upstream: 'new-api', requested: '', forced: false, night: 0, at, ms: 5, model: glm, via: '', key: 'sk-***', group: '', relayGroup: '', status: 200, switches: 0, reason: '', err: '', kb: 0, gz: 0, read: 0, ttfb: 0, tokens: null, tps: null, gen: 0 }, '4e2 读回来的那条记录：类型不对的字段按"没有"算，多出来的不要，像 key 的串脱敏');
-  eq(j4.sessions[0], { ...suspected, peak: 40000, drops: 0, lastDrop: null, averageMs: null }, '4e3 会话统计读回（等下一轮验证的疑似压缩也在），缺的字段补成"没有"');
+  eq([j4.recent.length, j4.sessions.length, j4.sessions.map(x => x.id)], [1, 2, [C12, A12]], '4e 最近记录只留字段像样的那一条（字符串、"模型"不对的都丢了）；会话：键不像摘要的丢、12 位的键必须带着同一个会话的统计、绑定读不出来又没有统计的丢；绑定那一项不合法、统计合法的只丢绑定（统计留着）');
+  eq(j4.recent[0], { session: '', upstream: 'new-api', requested: '', forced: false, night: 0, at, ms: 5, model: glm, via: '', key: 'sk-***', group: '', relayGroup: '', status: 200, switches: 0, reason: '', err: '', kb: 0, gz: 0, read: 0, ttfb: 0, tokens: null, tps: null, gen: 0, outcome: '', attempts: 0 }, '4e2 读回来的那条记录：类型不对的字段按"没有"算，多出来的不要，像 key 的串脱敏');
+  eq(j4.sessions.find(x => x.id === A12), { ...suspected, peak: 40000, drops: 0, lastDrop: null, averageMs: null }, '4e3 会话统计读回（等下一轮验证的疑似压缩也在），缺的字段补成"没有"');
+  eq(j4.sessions.find(x => x.id === C12), statC, '4e4 绑定读不出来、统计合法的会话：统计照收（没有绑定 = 这个会话按"还没绑定"处理）');
   await call({ id: A, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });
   const a4 = (await state()).sessions.find(x => x.id === A12);
   eq([a4.calls, a4.drops, a4.lastDrop, a4.firstDropAt, a4.peak, a4.pending], [3, 1, { at: at - 500, before: 40000, after: 15000 }, at - 500, 40000, null], '4f A 的绑定（GLM）和统计（2 次）都读回了：这次走 GLM，次数 2 → 3；上一轮留下的疑似压缩由这一轮确认成 1 次压缩');
   await save();
-  eq([saved().v, saved().build, saved().recent.length, saved().sessions.length], [1, BUILD, 2, 1], '4g 保存后文件又是完整的一份');
+  const f4 = saved(), fc4 = f4.sessions.find(x => x[0] === digest(C));
+  eq([f4.v, f4.build, f4.recent.length, f4.sessions.length, f4.sessions.map(x => x[0]), binds(f4.sessions.find(x => x[0] === digest(A))), fc4[1].bindings], [2, BUILD, 2, 2, [digest(C), digest(A)], [[flash, glm, 'new-api', 'weekday-peak', '']], []], '4g 保存后文件又是完整的一份（v2；没有绑定的会话只存统计，绑定那一项是空数组）');
+  await stop();
+
+  // ---- 4h. 16h 写的状态文件（v = 1：会话的绑定只有"在不在 GLM 上"）照样读：读回以后下一次保存写成 v = 2 ----
+  const t1 = Date.parse('2026-12-16T10:08:30+08:00');
+  write('state/d/state.json', { v: 1, build: '2026-12-16h', savedAt: t1, models: ['glm-5.4[1m]'], notes: [[C12, '旧版本的备注', t1]],
+    recent: [{ session: A12, upstream: 'new-api', requested: flash, forced: false, night: 0, at: t1 - 1000, ms: 5, model: glm, via: '', key: '#1(…1234)', group: 'a', relayGroup: '', status: 200, switches: 0, reason: '时段分流', err: '', kb: 80, gz: 0, read: 0, ttfb: 0, tokens: null, tps: null, gen: 0 }],
+    sessions: [[digest(A), { glm: true, last: t1 - 2000 }, { ...suspected, id: A12, calls: 5, at: t1 - 2000, pending: null }], [digest(C), { glm: false, last: t1 - 500 }, { ...statC, at: t1 - 500 }]],
+    use: { tick, fail: [s(143), 1], upstream: { 'new-api': [s(143), 3] }, group: { 'new-api/a': [s(143), 3] }, model: { 'glm-5.4': [s(143), 3] }, fb: {}, tok: { 'glm-5.4': [[], [s(143), 20], [], [], [s(143), 40], [s(143), 500]] },
+      quota: [{ upstream: 'new-api', group: 'new-api/a', key: '#1(*1234)', relayGroup: '', model: glm, last: t1 - 3000, codes: { '1308': [s(143), 2] }, msgs: [] }] } });
+  setTime('10:08:30'); await start();
+  const j1f = await state();
+  eq([j1f.usage.total, j1f.usage.failed, j1f.usage.quota.total, j1f.recent.length, j1f.sessions.map(x => [x.id, x.calls, x.note]), (await health()).persist.schema], [3, 1, 2, 1, [[C12, 7, '旧版本的备注'], [A12, 5, undefined]], 2], '4h v1 的文件照样读回：用量、额度限制、最近记录、会话的统计和备注都在');
+  ok(logText().includes('v=1，16h 的状态文件'), '4h2 日志里写明是 16h 的状态文件');
+  await call({ id: A, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });   // 16h 里"绑在 GLM 上"→ 这里绑在 GLM / new-api 上
+  await call({ id: C, messages: old });                                              // 16h 里"不在 GLM 上" → 绑在 Flash 上，provider 是配置里发 Flash 的那个（opencode）
+  ok(await until(() => saved().v === 2 && saved().recent.length === 3, 6500), '4h3 读回之后到了保存间隔就按 v = 2 重写');
+  const f1v = saved(), fa = f1v.sessions.find(x => x[0] === digest(A)), fc = f1v.sessions.find(x => x[0] === digest(C));
+  eq([f1v.v, f1v.sessions.map(x => x[0]), binds(fa), binds(fc), fa[2].calls, fc[2].calls, Array.isArray(f1v.notes[0])], [2, [digest(A), digest(C)], [[flash, glm, 'new-api', 'weekday-peak', '']], [[flash, flash, 'opencode', 'requested-model', '']], 6, 8, true], '4h4 重写出来的 v2 文件：两个会话各带一项绑定，统计接着数，备注还在');
   await stop();
 
   // ---- 5. 坏文件 ----
-  for (const [text, why] of [['{{{ not json', 'in JSON at position'], ['{"v":1,"use":"x"}', '不像状态文件（v=1）'], ['{"v":2,"use":{"tick":[]}}', '不像状态文件（v=2）']]) {
+  for (const [text, why] of [['{{{ not json', 'in JSON at position'], ['{"v":1,"use":"x"}', '不像状态文件（v=1）'], ['{"v":2,"use":"x"}', '不像状态文件（v=2）'], ['{"v":3,"use":{"tick":[]}}', '不像状态文件（v=3）']]) {   // v = 3 = 将来的版本：不猜它的格式
     fs.rmSync(STATE + '.bad', { force: true }); fs.writeFileSync(STATE, text);
     setTime('10:09:00'); await start();
     eq([(await state()).usage.total, (await health()).ok], [0, true], `5 坏文件 ${text}：照样启动，从空开始`);
@@ -208,13 +251,13 @@ try {
   await start();
   await call({ messages: one });
   const s5 = await save();
-  eq([(await s5.json()).ok, saved().v, saved().recent.length, fs.existsSync(STATE + '.bad')], [true, 1, 1, true], '5d 之后的 ?save=1 重新写出一份好的（.bad 留着）');
+  eq([(await s5.json()).ok, saved().v, saved().recent.length, fs.existsSync(STATE + '.bad')], [true, 2, 1, true], '5d 之后的 POST ?save=1 重新写出一份好的 v2（.bad 留着）');
   await stop();
 
   // ---- 6. 正常退出前保存（exit 钩子）：间隔 10 秒，3.5 秒里的定时保存轮不到，只能是退出时存的 ----
   fs.rmSync(STATE, { force: true }); setConfig({ persist_file: STATE, persist_interval_s: 10 }); setTime('10:10:00'); await start([quitter]);
   await call({ messages: one });
-  ok((await (await save()).json()).ok, '6a 先 ?save=1 存一次');
+  ok((await (await save()).json()).ok, '6a 先 POST ?save=1 存一次');
   await call({ messages: one, extra: { sample: [7, 0, 0, 3] } });
   eq(saved().recent.length, 1, '6b 第 2 条记录之后离上次保存还不到 10 秒：定时保存不写');
   eq((await once(child, 'exit'))[0], 0, '6c 进程自己退出');              // quitter 在启动 3.5 秒后 process.exit(0)
@@ -223,7 +266,7 @@ try {
   ok(logText().includes('统计已落盘（退出）'), '6e 退出时那行日志也写下来了');
   setConfig(ON); await start();
   eq((await state()).recent.length, 2, '6f 再启动：两条都在');
-  await call({ id: A, messages: old, what: '6g' });                                // 这份文件是空着起步存的，A 没有绑定：带历史的会话照常走 Flash
+  await call({ id: A, messages: old, what: '6g' });                                // 这份文件是空着起步存的，A 没有绑定：有历史的不算新会话，照常走 Flash
   await save();
   const bytes1 = fs.readFileSync(STATE), mtime1 = fs.statSync(STATE).mtimeMs;
   setConfig({ persist_file: STATE }, 'p2');                                       // p2：同一个端口、同一个状态文件
@@ -243,6 +286,9 @@ try {
   eq(((h) => [h.intervalS, h.loadedAt])((await health()).persist), [2, null], '8c health 里看到已打开（这次启动没读过文件）');
   await call({ messages: one });
   ok(await until(() => saved().recent.length === 2), '8d 之后照间隔保存');
+  const quiet = fs.readFileSync(STATE, 'utf8'), quietAt = fs.statSync(STATE).mtimeMs;
+  await delay(2600);                                                               // 过了一个保存间隔，可是这中间没有新记录
+  eq([fs.readFileSync(STATE, 'utf8') === quiet, fs.statSync(STATE).mtimeMs === quietAt, (await health()).persist.dirty], [true, true, false], '8d2 没有变化不写盘（dirty 才写）');
   setConfig();                                                                     // 运行中关闭
   await delay(2600);
   eq((await health()).persist, null, '8e health 里看到已关闭');
@@ -250,16 +296,16 @@ try {
   eq(saved().recent.length, 2, '8f 关掉以后不再写（文件停在关闭那一刻）');
   setConfig({ persist_file: STATE2, persist_interval_s: 0 });                      // 换一个文件；间隔写得不合法
   ok(await until(() => fs.existsSync(STATE2) && saved(STATE2).recent.length === 3), '8g 换文件：几秒内写到新文件');
-  eq([saved().recent.length, (await health()).persist.intervalS], [2, 60], '8h 旧文件不动；persist_interval_s = 0 按 60 秒算');
+  eq([saved().recent.length, (await health()).persist.intervalS], [2, 300], '8h 旧文件不动；persist_interval_s = 0 按默认 300 秒算（16h 是 60）');
   setConfig({ persist_file: STATE2, persist_interval_s: 5000 }); await delay(2600);
   eq((await health()).persist.intervalS, 3600, '8i persist_interval_s = 5000 按 3600 秒算');
   await stop(); setConfig({ persist_file: STATE2 }); setTime('10:21:00'); await start();
-  eq((await state()).recent.length, 3, '8j 重启后从新文件读回');
+  eq([(await state()).recent.length, (await health()).persist.intervalS], [3, 300], '8j 重启后从新文件读回；间隔是默认的 300 秒');
   await stop();
 
   // ---- 9. 状态文件是旧版本的页面 JSON（第一次从没有落盘的版本换过来：切换脚本把旧实例的 ?json=1 原样存成了状态文件）----
   const nz = u => u.buckets.filter(b => b.n || b.failed), rowsOf = u => u.quota.rows.map(r => [r.key, r.model, r.relayGroup, r.calls, r.codes, r.slots]);
-  fs.rmSync(STATE, { force: true }); write('state/d/state.json', before);          // 第 2 节重启前的那份 JSON：里面没有 v，是页面 JSON 的样子（旧版本的 JSON 和它只差一个 persist 字段）
+  fs.rmSync(STATE, { force: true }); write('state/d/state.json', before);          // 第 2 节重启前的那份 JSON：里面没有 v，是页面 JSON 的样子
   setConfig(ON); setTime('10:30:00'); await start();
   const j9 = await state(), b9 = j9.usage, b0 = before.usage;
   eq(j9.recent, before.recent, '9a 最近记录原样回来（页面 JSON 里新的在前，这里转回旧的在前）');
@@ -269,26 +315,26 @@ try {
   eq([b9.tokens, rowsOf(b9), b9.quota.total, b9.tps > 0 && b9.tpsOut > 0 && b9.tpsMs > 0], [b0.tokens, rowsOf(b0), b0.quota.total, true], '9e token 合计、额度限制（每个 key × 模型的次数、错误种类、每一格几次）对得上；速率的加权总数是按调用次数摊回去的，只看有没有');
   eq([j9.sessions.length, b9.models.length, b0.models.length], [before.sessions.length, b0.models.length, b0.models.length], '9f 会话的个数也回来了（页面 JSON 里只有每个会话的统计）');
   eq(j9.sessions, before.sessions, '9f2 会话统计逐格一样（顺序还是新的在前）；绑定页面 JSON 里没有，是按各自的最近记录补的（A 最后一条是会话分流到 glm-5.4 上的 → 绑 GLM；B → 绑 Flash）');
-  ok(await until(() => fs.existsSync(STATE) && saved().v === 1 && saved().recent.length === 6), '9g 导入后 1 秒多就用状态格式把文件重写了一遍');
+  ok(await until(() => fs.existsSync(STATE) && saved().v === 2 && saved().recent.length === 6), '9g 导入后 1 秒多就用状态格式（v2）把文件重写了一遍');
   const h9 = (await health()).persist;
   eq([h9.loadedBuild, h9.loadedAt !== null, h9.saves >= 1, h9.dirty], [BUILD, true, true, false], '9h health.persist：读回了、已经按状态格式存过盘');
   ok(await until(() => logText().includes('状态文件是旧版本的页面 JSON') && logText().includes('已转成统计：最近记录 6 条') && logText().includes('会话 2 个（统计原样回来；绑定按各自的最近记录补，其中 1 个在 GLM 上）')), '9i 日志里写明是从页面 JSON 转过来的、会话的统计和补出来的绑定');
   const pre9 = saved().sessions;
-  eq([pre9.map(x => x[0]), pre9.map(x => x[1].glm), pre9.map(x => x[1].last)], [[B12, A12], [false, true], [before.sessions[1].at, before.sessions[0].at]], '9i2 导入后写出的状态文件：两个会话都按 12 位的键存着（最久没活动的在前），绑定的 GLM / Flash 和最后活动时间（= 统计里的）都在');
+  eq([pre9.map(x => x[0]), pre9.map(binds), pre9.map(x => x[1].last)], [[B12, A12], [[[flash, flash, 'opencode', 'requested-model', '']], [[flash, glm, 'new-api', 'weekday-peak', '']]], [before.sessions[1].at, before.sessions[0].at]], '9i2 导入后写出的状态文件：两个会话都按 12 位的键存着（最久没活动的在前），补出来的绑定（B → Flash / opencode，A → GLM / new-api）和最后活动时间（= 统计里的）都在');
   await call({ id: A, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });   // A 的绑定补回来了：下一条请求照旧走 GLM；统计接着数，键换成完整的 64 位
   const j9s = await state(), rowA = j9s.sessions[0];
   eq([j9s.sessions.length, rowA.id, rowA.calls, rowA.upstream, j9s.sessions[1].id, j9s.sessions[1].calls], [2, A12, 4, 'new-api', B12, 1], '9j A 的下一条请求：还是 GLM，次数 3 → 4，还是同一行（会话摘要不变）；B 没来过，原样');
   await save();
   const st9 = saved(), sb9 = st9.sessions[0];
-  eq([st9.sessions.length, st9.sessions.map(x => x[0]), sb9[1], st9.sessions[1][1].glm], [2, [B12, digest(A)], { glm: false, last: sb9[2].at }, true], '9k 状态文件：A 已经换成完整的键、带着绑定（GLM）；B 还是 12 位的键、绑定（Flash）和统计都在');
+  eq([st9.sessions.length, st9.sessions.map(x => x[0]), binds(sb9), st9.sessions[1][1].bindings[0][1]], [2, [B12, digest(A)], [[flash, flash, 'opencode', 'requested-model', '']], glm], '9k 状态文件：A 已经换成完整的键、带着绑定（GLM）；B 还是 12 位的键、绑定（Flash）和统计都在');
   await stop(); setTime('10:31:00'); await start();
   const j9b = await state();
   eq([j9b.recent.slice(1), nz(j9b.usage).length, j9b.usage.total, j9b.sessions], [before.recent, nz(b0).length + 1, b0.total + 1, j9s.sessions], '9l 再重启一次：就是普通的状态文件了，数据都在（12 位键的会话也照样读回；最近记录多了 9j 那一条、用量多 1 次 = 多一格）');
-  await call({ id: B, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });   // B 补的是 Flash、最后活动是 10:00：现在是高峰、空闲早满 10 分钟 → 照规则转 GLM
+  await call({ id: B, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });   // B 补的是 Flash、最后活动是 10:00：现在是高峰、空闲满 10 分钟，而且这段历史在安全点 → 照规则转 GLM
   const rowB = (await state()).sessions.find(s => s.id === B12);
-  eq([rowB?.calls, rowB?.upstream], [2, 'new-api'], '9m B 的下一条请求来了：认出是同一个会话，统计接着数（1 → 2）；空闲满 10 分钟照规则转 GLM');
+  eq([rowB?.calls, rowB?.upstream], [2, 'new-api'], '9m B 的下一条请求来了：认出是同一个会话，统计接着数（1 → 2）；空闲满 10 分钟 + 安全点，照规则转 GLM');
   await save();
-  eq(saved().sessions.map(x => [x[0], x[1].glm]).sort((p, q) => p[0] < q[0] ? -1 : 1), [[digest(A), true], [digest(B), true]].sort((p, q) => p[0] < q[0] ? -1 : 1), '9n 这时两个会话在文件里都是完整的键、都绑在 GLM 上');
+  eq(saved().sessions.map(x => [x[0], binds(x)]).sort((p, q) => p[0] < q[0] ? -1 : 1), [[digest(A), [[flash, glm, 'new-api', 'weekday-peak', '']]], [digest(B), [[flash, glm, 'new-api', 'weekday-peak', '']]]].sort((p, q) => p[0] < q[0] ? -1 : 1), '9n 这时两个会话在文件里都是完整的键、都绑在 GLM 上');
 
   // ---- 10. 补绑定的另外两种情况（第 9 节只覆盖了"最后一条记在 glm-5.4 上"）：说明里写着"GLM 全池限额，回到 Flash"的也算绑在 GLM 上；查不到记录的按 Flash 算 ----
   const X = randomUUID(), Y = randomUUID(), Z = randomUUID(), idOf = id => digest(id).slice(0, 12), t10 = Date.parse('2026-12-16T10:40:00+08:00');
@@ -298,19 +344,19 @@ try {
     usage: { hours: 24, step_min: 10, price: 0.01, total: 0, cost: 0, failed: 0, series: [], models: [], buckets: [], quota: { total: 0, rows: [] }, tokens: null, tps: null, tpsOut: 0, tpsMs: 0 },
     recent: [rec10(idOf(Z), flash, '', t10 - 1000), rec10(idOf(X), flash, 'GLM 全池限额，回到 Flash', t10 - 2000)], sessions: [st10(idOf(Z), 5, t10 - 1000), st10(idOf(X), 3, t10 - 4000), st10(idOf(Y), 9, t10 - 5000)] });   // 页面 JSON 里新的在前（最后活动由近到远）
   await stop(); setConfig(ON); setTime('10:40:00'); await start();                   // 周三 10:40 = 高峰窗口
-  ok(await until(() => fs.existsSync(STATE) && saved().v === 1), '10a 导入后 1 秒多就用状态格式把文件重写了一遍');
-  const f10 = saved().sessions, b10 = Object.fromEntries(f10.map(x => [x[0], x[1].glm]));
-  eq([f10.map(x => x[0]), b10], [[idOf(Y), idOf(X), idOf(Z)], { [idOf(Y)]: false, [idOf(X)]: true, [idOf(Z)]: false }], '10a2 补出来的绑定：X 最后一条的说明是"GLM 全池限额，回到 Flash" → GLM；Z 是普通的 Flash → Flash；Y 查不到记录 → Flash（键都是 12 位的，顺序 = 最后活动由早到晚）');
+  ok(await until(() => fs.existsSync(STATE) && saved().v === 2), '10a 导入后 1 秒多就用状态格式（v2）把文件重写了一遍');
+  const f10 = saved().sessions, b10 = Object.fromEntries(f10.map(x => [x[0], binds(x)[0]?.[1]]));
+  eq([f10.map(x => x[0]), b10], [[idOf(Y), idOf(X), idOf(Z)], { [idOf(Y)]: flash, [idOf(X)]: glm, [idOf(Z)]: flash }], '10a2 补出来的绑定：X 最后一条的说明是"GLM 全池限额，回到 Flash" → GLM；Z 是普通的 Flash → Flash；Y 查不到记录 → Flash（键都是 12 位的，顺序 = 最后活动由早到晚）');
   ok(logText().includes('会话 3 个（统计原样回来；绑定按各自的最近记录补，其中 1 个在 GLM 上）'), '10b 日志');
   await call({ id: X, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });
-  await call({ id: Y, messages: fresh });                                              // Y 的这条长得像新会话（没有 assistant 回合），但它有统计、不是新会话 → 不按新会话的规矩去 GLM，照 Flash 走
-  await call({ id: Z, messages: old });
+  await call({ id: Y, messages: fresh });                                              // Y 的这条长得像新会话（没有 assistant 回合），但它有统计、有补出来的绑定，不是新会话 → 不按新会话的规矩去 GLM，照 Flash 走
+  await call({ id: Z, messages: old });                                                // Z 的历史在安全点，但空闲不到 10 分钟 → 还是 Flash
   const j10 = await state(), by = Object.fromEntries(j10.sessions.map(s => [s.id, [s.calls, s.upstream]]));
-  eq([by[idOf(X)], by[idOf(Y)], by[idOf(Z)]], [[4, 'new-api'], [10, 'opencode'], [6, 'opencode']], '10c 下一条请求各走各的：X 还在 GLM 上；Y、Z 在 Flash 上（高峰期的新会话才去 GLM，这两个不是新的）；次数都接着数');
+  eq([by[idOf(X)], by[idOf(Y)], by[idOf(Z)]], [[4, 'new-api'], [10, 'opencode'], [6, 'opencode']], '10c 下一条请求各走各的：X 还在 GLM 上；Y、Z 在 Flash 上（高峰期的新会话才去 GLM，这两个不是新的；既有 Flash 会话要空闲满 10 分钟才迁）；次数都接着数');
   await save();
   eq(saved().sessions.map(x => x[0]).sort(), [digest(X), digest(Y), digest(Z)].sort(), '10d 来过请求的会话都换成了完整的键');
 } catch (e) {
-  console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 12).join('\n') : e));
+  console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 14).join('\n') : e));
   process.exitCode = 1;
 } finally {
   await stop(); mock.close(); mock.closeAllConnections();

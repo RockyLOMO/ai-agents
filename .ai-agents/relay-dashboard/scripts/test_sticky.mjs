@@ -1,5 +1,6 @@
-// 组内选 key 的 sticky 策略（2026-12-16e）：本地假上游 + 代理副本，不连接真实服务。隔离双池、全部使用假凭据。
-// 查的是：默认还是 random（组内两个 key 都会用到）；key_pick = "sticky" 后一个组盯住一个 key 用满 key_hold_seconds 才换下一个（到头绕回）、没用满不换；
+// 组内选 key 的策略（2026-12-16e；2026-12-17 起默认是 session-sticky、random 停用）：本地假上游 + 代理副本，不连接真实服务。隔离双池、全部使用假凭据。
+// 查的是：默认是 session-sticky —— 不带会话的请求在组内按顺序轮询（组内两个 key 都会用到），带会话的请求一直用它第一次用到的那把 key（第 7 节）；旧写法 random 迁移成 session-sticky 并提示；
+// key_pick = "sticky" 后一个组盯住一个 key 用满 key_hold_seconds 才换下一个（到头绕回）、没用满不换；
 // 组间照旧按组权重；盯住的 key 被限流（403）→ 同一个请求换别的 key，之后的请求也马上跟着换（不等满），它恢复后下一轮才轮回到它；
 // 带 weight 的都不可用时才用备用的（不写 weight 的），恢复后换回去；别的上游的池子同样生效；热加载 random ↔ sticky；key_pick / key_hold_seconds 写错时整份配置不生效；健康检查里的 pick / holdSeconds / sticky。
 // 用法：在 scripts 下执行 node test_sticky.mjs（临时目录默认建在 %TEMP%\ai\<当天>\relay-sticky 下，可用环境变量 RELAY_TEST_DIR 改；约 25 秒）
@@ -11,6 +12,9 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
+import { adminConfig, withAdminAuth } from './lib/relay-test-kit.mjs';   // 共用夹具：管理端点的口令（2026-12-17 起一律要，本机也不例外）
+withAdminAuth();                                          // 这一套里原来零散的 fetch(...)：管理路径自动带上口令
 
 const scratch = path.join(process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', (() => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; })(), 'relay-sticky'));
 fs.mkdirSync(scratch, { recursive: true });
@@ -34,10 +38,10 @@ const write = (file, data) => { const target = path.isAbsolute(file) ? file : pa
 const keysFile = write('keys.json', { group_weights: { a: 1, b: 1 }, keys: [{ key: 'main-0001', group: 'a' }, { key: 'main-0002', group: 'a' }, { key: 'main-0003', group: 'b' }, { key: 'main-0004', group: 'b' }], allow: ['client'] });
 const goKeys = write('go-keys.json', { keys: [{ key: 'go-0001', group: 'a' }, { key: 'go-0002', group: 'a' }] });
 const flash = 'deepseek-v4.1-flash', HOLD = 2, COOL = 1500;
-const baseCfg = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, night_opencode_enabled: false, retry_waits_ms: [20], fallback_cooldown_ms: COOL, key_pool_file: keysFile,   // 夜间规则关着（2026-12-16h 起默认开着）
+const baseCfg = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, night_opencode_enabled: false, retry_waits_ms: [20], fallback_cooldown_ms: COOL, key_pool_file: keysFile, ...adminConfig(),   // 夜间规则关着（2026-12-16h 起默认开着）
   model_upstreams: { opencode: { base_url: base + '/go', models: [flash], key_pool_file: goKeys } }, log_file: path.join(dir, 'proxy.log') };
 const cfgFile = path.join(dir, 'relay-proxy.config.json');
-fs.copyFileSync('D:/projs/ai-agents/relay-dashboard/relay-retry-proxy.mjs', path.join(dir, 'relay-retry-proxy.mjs'));
+copyBuild(dir);
 let child, n = 0;
 const eq = (a, b, what) => { n++; assert.deepEqual(a, b, what); };
 const health = async () => (await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } })).json();
@@ -50,7 +54,7 @@ async function start(cfg) {
 }
 async function stop() { if (child && child.exitCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; } }
 async function until(fn, ms = 6000) { const end = Date.now() + ms; for (;;) { try { if (await fn()) return true; } catch { /* 重试 */ } if (Date.now() > end) return false; await delay(60); } }
-const reload = async cfg => { write(cfgFile, cfg); assert.ok(await until(async () => (await health()).keyPool.pick === (cfg.key_pick ?? 'random') && (await health()).keyPool.holdSeconds === (cfg.key_hold_seconds ?? 300)), 'hot reload timeout'); await delay(150); };
+const reload = async cfg => { write(cfgFile, cfg); assert.ok(await until(async () => (await health()).keyPool.pick === (cfg.key_pick === 'random' ? 'session-sticky' : cfg.key_pick ?? 'session-sticky') && (await health()).keyPool.holdSeconds === (cfg.key_hold_seconds ?? 300)), 'hot reload timeout'); await delay(150); };
 // 发一条请求，返回用的哪个 key（响应头 x-relay-proxy-key："#1(*0001)" 这种）
 async function send(model = 'glm-5.4') {
   const res = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'x-api-key': 'client' }, body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }) });
@@ -61,11 +65,14 @@ const keysOf = async (count, model) => { const out = []; for (let i = 0; i < cou
 const uniq = a => [...new Set(a)].sort();
 const K = n => `#${n}(*000${n})`, K5 = '#5(*0009)';   // 响应头 x-relay-proxy-key 的样子：序号 + key 的末 4 位
 try {
-  // ---- 1. 默认（不写 key_pick）还是 random：组内两个 key 都会用到 ----
+  // ---- 1. 默认（不写 key_pick）是 session-sticky：不带会话的请求在组内按顺序轮询，组内两个 key 都会用到 ----
   await start(baseCfg);
   const h0 = (await health()).keyPool;
-  eq([h0.pick, h0.holdSeconds, h0.sticky], ['random', 300, {}], '1a 默认 random、保持时长默认 300 秒、没有盯住的 key');
-  eq(uniq(await keysOf(40)), [K(1), K(2), K(3), K(4)], '1b 默认时组内随机：40 条请求里 4 个 key 都用到了');
+  eq([h0.pick, h0.holdSeconds, h0.sticky], ['session-sticky', 300, {}], '1a 默认 session-sticky（2026-12-17 起）、保持时长默认 300 秒、没有盯住的 key');
+  eq(uniq(await keysOf(40)), [K(1), K(2), K(3), K(4)], '1b 默认时组内轮询：40 条请求里 4 个 key 都用到了');
+  await stop(); await start({ ...baseCfg, key_pick: 'random' });   // 旧写法：迁移成 session-sticky，日志里提示一次
+  const hr = (await health()).keyPool;
+  eq([hr.pick, logText().includes('key_pick = random 已停用')], ['session-sticky', true], '1c 旧写法 key_pick = random：按 session-sticky 处理，启动时提示一次');
 
   // ---- 2. sticky：一个组盯住一个 key 用满 2 秒才换 ----
   await reload({ ...baseCfg, key_pick: 'sticky', key_hold_seconds: HOLD });
@@ -121,21 +128,48 @@ try {
   // ---- 5. 别的上游的池子同样生效 ----
   eq(uniq(await keysOf(3, flash)), [K(1)], '5a OpenCode 那个池子（一个组两个 key）也盯住第一个');
 
-  // ---- 6. 热加载：sticky → random → sticky；写错的值整份不生效 ----
+  // ---- 6. 热加载：sticky → 默认（session-sticky）→ sticky；写错的值整份不生效 ----
   await reload({ ...baseCfg });
-  eq(uniq(await keysOf(40)), [K(1), K(2), K(3), K(4)], '6a 热加载回 random：组内又随机了（4 个 key 都用到）');
+  eq(uniq(await keysOf(40)), [K(1), K(2), K(3), K(4)], '6a 热加载回默认（session-sticky）：不带会话的请求组内轮询（4 个 key 都用到）');
   write(cfgFile, { ...baseCfg, key_pick: 'foo' });
   await delay(400); await delay(1500);
-  eq([(await health()).keyPool.pick, logText().includes('配置热加载失败，沿用旧配置：invalid key_pick')], ['random', true], '6b key_pick 写错：热加载失败、沿用旧配置，日志写明原因');
+  eq([(await health()).keyPool.pick, logText().includes('配置热加载失败，沿用旧配置：invalid key_pick')], ['session-sticky', true], '6b key_pick 写错：热加载失败、沿用旧配置，日志写明原因');
   write(cfgFile, { ...baseCfg, key_pick: 'sticky', key_hold_seconds: 0 });
   await delay(400); await delay(1500);
-  eq([(await health()).keyPool.pick, logText().includes('配置热加载失败，沿用旧配置：invalid key_hold_seconds')], ['random', true], '6c key_hold_seconds 写错：同上');
+  eq([(await health()).keyPool.pick, logText().includes('配置热加载失败，沿用旧配置：invalid key_hold_seconds')], ['session-sticky', true], '6c key_hold_seconds 写错：同上');
   await reload({ ...baseCfg, key_pick: 'sticky', key_hold_seconds: 60 });
-  const st6 = (await health()).keyPool;                    // 盯住谁的状态不随策略切换丢：random 那段时间没动它，改回 sticky 时上次盯着的还没用满（按新的 60 秒算）→ 接着盯 #1 / #4
+  const st6 = (await health()).keyPool;                    // 盯住谁的状态不随策略切换丢：默认策略那段时间没动它，改回 sticky 时上次盯着的还没用满（按新的 60 秒算）→ 接着盯 #1 / #4
   eq([st6.pick, st6.holdSeconds, [st6.sticky.a.key, st6.sticky.b.key], uniq(await keysOf(6))], ['sticky', 60, [K(1), K(4)], [K(1), K(4)]], '6d 改对了：又是 sticky（60 秒），接着盯切到 random 之前的 #1 / #4（那段状态不随策略切换丢）');
   await stop(); await start({ ...baseCfg, key_pick: 'sticky', key_hold_seconds: 300 });
-  eq([(await health()).keyPool.pick, (await health()).keyPool.holdSeconds, uniq(await keysOf(6))], ['sticky', 300, [K(1), K(3)]], '6e 启动时就配 sticky 300 秒（线上要发的样子）：同样生效，重启后从头盯 #1 / #3');
-  console.log(`PASS ${n} checks（sticky key 策略）`);
+  eq([(await health()).keyPool.pick, (await health()).keyPool.holdSeconds, uniq(await keysOf(6))], ['sticky', 300, [K(1), K(3)]], '6e 启动时就配 sticky 300 秒：同样生效，重启后从头盯 #1 / #3');
+
+  // ---- 7. session-sticky（默认策略）：带会话的 Claude Code 请求一直用它第一次用到的那把 key；不同会话按组权重分配；那把 key 被限流就换一把并一直用新的（计划 R01 / R02） ----
+  await stop(); await start(baseCfg);
+  limited.clear();
+  const sendS = async session => {
+    const res = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'x-api-key': 'client', 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'x-claude-code-session-id': session }, body: JSON.stringify({ model: 'glm-5.4', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }) });
+    await res.text();
+    return res.headers.get('x-relay-proxy-key');
+  };
+  const N = 40, sess = Array.from({ length: N }, (_, i) => `0000000${i}`.slice(-8) + '-0000-4000-8000-00000000000' + i % 10), firstKey = [];
+  for (const s of sess) firstKey.push(await sendS(s));
+  const groups = k => (k === K(1) || k === K(2) || k === K5 ? 'a' : 'b'), share = g => Math.round(firstKey.filter(k => groups(k) === g).length * 100 / N);
+  eq([share('a'), share('b')], [50, 50], `7a ${N} 个新会话按组权重 1:1 分配：a 组 ${share('a')}%、b 组 ${share('b')}%（设定 50% ± 10）`);
+  eq([uniq(firstKey), firstKey.includes(K5)], [[K(1), K(2), K(3), K(4)], false], '7b 组内带 weight 的四把 key 都分到了会话；不写 weight 的备用 key 不参与分配');
+  const seen = new Map();
+  for (const s of sess) { const ks = new Set(); for (let i = 0; i < 10; i++) ks.add(await sendS(s)); seen.set(s, ks); }
+  eq([...seen.values()].filter(ks => ks.size === 1).length, N, '7c 每个会话再发 10 条（共 400 条）：每个会话 100% 用同一把 key');
+  eq([...seen].every(([s, ks]) => ks.has(firstKey[sess.indexOf(s)])), true, '7d 这 10 条用的就是各自第一次那把 key（过了 300 秒的保持时长也不换）');
+  const victim = firstKey.find(k => k !== K5), vIdx = Number(/^#(\d)/.exec(victim)[1]), vs = sess[firstKey.indexOf(victim)];
+  limited.add(`main-000${vIdx}`);
+  const moved = [];
+  for (let i = 0; i < 6; i++) moved.push(await sendS(vs));
+  limited.delete(`main-000${vIdx}`);
+  eq([moved[0] !== victim, new Set(moved).size, moved.includes(victim)], [true, 1, false], `7e 会话绑着的 #${vIdx} 被限流：那条请求换 key 后照样成功，之后 5 条都用换到的那把（${moved[0]}），不再回头`);
+  const untouched = sess.filter(s => firstKey[sess.indexOf(s)] !== victim).slice(0, 8), others = [];
+  for (const s of untouched) others.push(await sendS(s));   // 没绑在被限流那把 key 上的会话
+  eq(others.every((k, i) => k === firstKey[sess.indexOf(untouched[i])]), true, '7f 别的会话（没绑在那把 key 上的）不受影响：还是各自原来那把 key');
+  console.log(`PASS ${n} checks（sticky / session-sticky key 策略）`);
 } catch (e) {
   console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 14).join('\n') : e));
   process.exitCode = 1;

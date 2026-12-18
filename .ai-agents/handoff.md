@@ -1,35 +1,58 @@
-## 目录（2026-12-17）
-项目根是 `D:\projs\ai-agents`。原来放在仓库根上的 AGENTS / skills / sync.bat 在 `agents\`。开发母本是 `relay-dashboard\relay-retry-proxy.mjs`（build `2026-12-16h`，SHA256 前 16 位 `3098FC571539B415`）。资料、套件、历史版本在 `.ai-agents\relay-dashboard\`。明文 key 汇总在 `relay-dashboard\private\`（不进 git）。
+## 目录（2026-12-18）
+**项目名：reply-hub**（2026-12-18 用户明确）。就是这一个中转入口守卫 / 重试代理 + 看板：仓库目录 `relay-dashboard\`（入口 `relay-retry-proxy.mjs` + `core\*.mjs` 八个模块），脚本和文档在 `.ai-agents\relay-dashboard\`。只统一了叫法 —— 目录 / 文件名 / 管理路径 `/__relay_proxy*` / 响应头 `x-relay-proxy*` / 页面标题 / 线上目录 `D:\relay-dashboard` 都没改（物理重命名要动部署路径和全部脚本，需要用户另外安排）。
 
-AnZhi-PC 运行目录已从同步目录 `D:\home\.app\relay-retry-proxy` 换成 `D:\relay-dashboard`（与 `D:\rx-mimic`、`D:\xiaowang` 同级）。计划任务仍叫 `relay-retry-proxy`，工作目录是新路径。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。以后发布用 scp 把母本放到 `.mjs.new`，不要再靠 Syncthing 传脚本。
+本次工作在独立 worktree **`D:\projs\ai-agents-relay-core`**（分支 `relay-core-routing`）。本轮计划：**`docs\2026-12-18-relay-core-routing-17f-review-fix-release-plan.md`**（17f：17e Review 的两个已复现问题，以此为准；第 7 / 8 / 9 节是验收记录）；上一轮：`docs\2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md`（17e）；更早：17d 上线阻断项最小修复、17c 最小发布收口、17b 收口、17a 拆分。线上（AnZhi-PC）交接记录是 build **2026-12-16h**（单文件），17e / 17f 都**没有重新核验、没有动、没有发布**。
 
-## 当前目标
-线上（AnZhi-PC）现在是 build **2026-12-16h = 看板改名 + 设置对话框 + 夜间规则 + 刷新默认 10 秒 + 会话备注**（含 16g）。2026-12-16 23:44 上线（用户说「接力 部署下」；快照 `builds\relay-retry-proxy.2026-12-16h.mjs`，SHA256 前 16 位 `3098FC571539B415`，305,722 字节；母本 `~/.claude/scripts/relay-retry-proxy.mjs` = 快照，冻结未动）。之前 16f 19:59 上线、16e 17:42、16d 15:57；开发母本与线上现在一致。
+## 当前状态（2026-12-17f：17e Review 的两个已复现问题已修，达到发布门槛 = 可上线；本地提交并推送分支 `relay-core-routing`，未部署；**独立 Linux F5 实测没做**）
+- **提交**：`本文件随这一次提交入库（提交号以 git log -1 relay-core-routing 为准）；推送后用 git ls-remote 核对远端 HEAD = 本地 HEAD`（基准 17e `7130fd2`）。不合并 main、不 force push。
+- **代码**（build `2026-12-17f`；改了入口 `relay-dashboard\relay-retry-proxy.mjs` 和**一个** core 模块 `core\key-pool.mjs`，其余七个与 17e 快照 SHA256 相同；配置项、页面、部署模板、状态文件格式不变）：
+  - **上游的错误原样交回、而请求体还没收完**（入口 `passThrough`）：状态码不是 2xx 就 `dropUpload(clientRes); lingerClose(clientRes);`，和 `replyJson` / `passError` 同样两步。17e 漏了这条路（`!needBody` 的那些状态直接 `writeHead` + `pipe`）：8 MiB 的请求在错误应答开始以后，剩下的请求体还整份留着并记账；预算被别的在途请求占着时多一次 Buffer 拒绝，并把已经开始交回的错误应答 `destroy` 掉（客户端只拿到前半段 + `ECONNRESET`）；`Connection: close` 的应答头还是 close。
+  - **这个请求不再选的 key（`shunned`）统一生效**：`KeyPool.candidates(model, pooled, now, lv, skip)` / `earliestKey(model, skip)` / `tryProbe(model, pooled, now, lv, skip)` 多一个 `skip`（稳定 ID 的 Set）；入口 `handle` 三处带上 `shunned` —— 选 key（原来在结果上 `.filter`）、half-open 回探、额度错误后的 key 轮换（`rest` 里过滤 `null`）。全被跳过时 `tryProbe` 回 `null` 且**不写 `probing` / `probeAt`**：不算一次回探，名额留给别的请求。17e 只在正常选 key 那一处过滤，同一个请求刚说过「不再用它发送」，转头又拿它回探 / 重发。
+- **测试**（全部本地 mock / 假时钟 / 假 key）：
+  - **先复现、后修复**：17e 快照 + 最终版测试脚本（`T:\TEMP\ai\20261218\relay17f\base\`，日志 `…\relay17f\baseline\`）：K 段 H01 / H02 / H03（`test_resources.mjs`）、H 段 H04 / H05 / H06（`test_release_routing.mjs`）、单测 D14 **共 7 块，全部 exit=1**，各自挂在预期的那条断言上；修复后同一份脚本全过。没有放宽断言、没有增大限制、没有删测试。改代码之前另用只读探针量过 17e 的表现（`…\relay17f\probe\probeA.mjs`，数在计划文档第 3 节）。
+  - 新增断言：`test_resources.mjs` K 段 13 项（H01–H03：预算被占时不掐断已经开始的错误应答、Buffer 拒绝 0；只排空不记账；两种连接上应答完整、`Connection: close` 改 keep-alive）、`test_release_routing.mjs` H 段 19 项（H04–H06：单 key 时本请求不拿放弃过的 key 回探且不占名额、别的请求同一时刻能回探恢复；多 key 时用没被放弃的 key 回探；清空熔断之后轮换也不选它）、`test_routing_core.mjs` +6（D14–D14f）。上游命中次数都是按真实发到假上游的请求断言的。
+  - **全量回归一轮**（`suites\`、`full_final.log`，960 秒）：**15 套全部 exit=0**：chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、**release_routing 319**（+19）、**resources 138**（+13）、**routing_core 477**（+6）；0 条 FAIL、0 条 PowerShell 报错。
+  - F5 量法和阈值没改；Windows 上存活堆 / ArrayBuffer 9.0 / 0.3 → 9.1 / 0.3 → 9.7 / 0.3 → 9.7 / 0.3 MiB，不 GC 的 RSS ≈66 → ≈338 → ≈683 → ≈329 MiB。
+  - 只换版本号的断言：`test_recent.ps1`（7 处）、`test_perf.ps1`（2 处）、`verify_page.mjs`、`test_settings.mjs`、`test_routing_core.mjs`（J2b）、`test_release_routing.mjs`（M01 / M34e / C14），共 19 处。
+- **部署链**：`tplcheck.mjs` **26/26**（`T:\TEMP\ai\20261218\relay17f\tplcheck.log`；`SYNC script=ABD2A09637A133AC ok=True build=2026-12-17f`）；`mirror_local.mjs` 只跑 active + persist + live 一个变体：**55 PASS / 0 FAIL、ALL PASS**（verify_page 46 + test_live 8 + 合计行；`mirror-active\`、`mirror-active.log`）。
+- **快照**：`.ai-agents\relay-dashboard\builds\relay-retry-proxy.2026-12-17f\`（入口 + `core\` 8 个 + `manifest.json` 共 9 个源码文件；入口 299,780 字节，SHA256 前 16 位 **`ABD2A09637A133AC`**，完整 `ABD2A09637A133ACEBE50DBD1D8EB966A5457AE302FC420BC093394626FC8AA6`）；`snapshot_build.mjs` 生成，并核对 9 个文件的字节数 / SHA256 与 manifest、母本一致；17a–17e / 16h 快照原样保留。
+- **文档**：`docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md`（新）、`relay-dashboard/README.md`（17f 一节；17e 一节里快照的字节数 / 哈希更正为 297,638 / `C0AAF539DF5DEFA5`，原来写的和入库快照对不上）、`.ai-agents/relay-dashboard/测试套件.md`（17f 节 + 底数）、`.ai-agents/relay-dashboard/部署与回滚.md`（17f 节：行为变化、配置核对清单没有新增、上线 / 回滚步骤）、本文件。
+- **延期（记录，不影响上线）**：O-01 `forwardPlain` 最终 429 的标记统一及其历史错误选择；O-02 `tr.sentAt` 回滚与性能指标精度；O-03 新渠道 / 同模型跨 provider 能力校验 / 分时计费；O-04 真实模型兼容矩阵、真实跨昼夜、24h 压测、旧版迁移 / 回滚演练、UI；`strict` 策略差异只记录。
+- **没做 / 未验证**：**独立 Linux F5 实测**（用户本轮要求把结果补进验收文档 —— 本机没有 Linux 环境，也没有拿到现成的结果；计划文档第 9 节写了怎么补）；真实 Claude Code CLI 端到端、真实模型能力 / 兼容性、真实昼夜切换；线上版本 / 配置 / 进程没有读取也没有核验。**Mock 通过不代表真实模型兼容性已验证；没有部署、没有声称已上线。**
 
-发布时在夜间规则时段内（23:00–08:59），**切换完线上立刻就是夜间生效状态**：`LIVE_AFTER … night="night":{"enabled":true,"from":"23:00","to":"08:59","active":true,"model":"deepseek-v4.1-flash","upstream":"opencode"} refreshS=10`，`loadedBuild=2026-12-16f`，`recent={"max":30,"count":30}`，`forced=2`；线上配置（`relay-proxy.config.json`）和 `keys.json` 没改；同步目录 `.app\relay-retry-proxy\relay-retry-proxy.mjs` 已同步为 16h、`.mjs.new` 已消失。切换输出：`LIVE_BEFORE 16f inFlight=0` → `QUIET waitedPolls=20` → `SAVE_BEFORE_STOP http=200`（30694 字节、saves=8）→ `MOVED live hash=3098FC571539B415` → `LIVE_AFTER 16h`（约 6 秒）。
-
-上线后验证（全 PASS）：`verify_page.mjs 2026-12-16h` 46 项 ALL PASS（夜间生效中，key 清单两条按放宽断言过）、`test_live.mjs` 8 项 PASS、四个 tab 截图核对（`T:\TEMP\ai\20261216\relay-deploy\deploy\live-16h-*.png`）；`live_force.mjs` 只读查看：7 个 forceModels（原文写法）、11 个会话、2 个强制中的会话（强制记录的写法/模型保留）。日志里切换后 Claude Code 流量正常 200；目前已见流量都是 Flash / 强制 Flash 走 OpenCode，夜间改发 `[夜间规则]` 的真实请求路径尚未在线上自然流量中出现（彩排已用真 OpenCode 验过：`NIGHT glm status=200 upstream=opencode model=deepseek-v4.1-flash key=#1(*C2d8)`）。
+## 17e（上一轮，随 17f 一起上线；细节见 17e 计划文档和 README 的 17e 一节）
+改了入口 + `core\transport.mjs`、`core\model-router.mjs`（其余六个 core 模块与 17d 相同）：
+- **T-01 统一路由硬约束**：`core/model-router.mjs` 的 `nightConstraint(rules, overrides, fallback)` —— 夜间的时间窗 / 允许的 provider / 宽限 / 强制截止只从编译后的 `night-limit` / `night-switch` 规则读；`routing_rules` 对这两条规则只认 `enabled` / `match.timeWindows`（恰好一个、两条一致）/ `action` / `switch` / 不能改 `phase`，别的写法整份拒绝；显式写了 `night_providers` 却有现在没有的 provider → `compile` 抛错。
+- **T-02 / T-02b 请求资源生命周期**：`Transport.budget()` 加 `closed`；`StreamBody.discard()`；入口 `clientReq.trace.live = live`，`replyJson` / `passError` 开头 `dropUpload`；`lingerClose`（请求体没收完就要应答的 `Connection: close` 连接 → 应答改成 keep-alive）。
+- **T-03 key 池热加载一致性**（入口 `handle`）：`home`、`resync()`、`gone()`；拿到并发槽之后、发送之后、`readAll` 之后都 `resync`；key 已不在池里 / 排队期间被熔断 → `finish()` + `shunned.add` + `continue`；key 专属的冷却 / 限额写入加 `!gone()`。
+- **T-04 统一最终发送准入**：`Transport.send` 的 `check()`；`handle` 的 `admitted` 依次返回 `client` / `night` / `key` / `attempts` / `budget`；`forwardPlain` 的返回 `night` / `attempts` / `budget`。被拒时 `sends--`、回滚 `sentOnce` / `attempted` / `tr.sentAt`。
+- **T-05 统一有效应答确认**（入口 `passThrough` 的 `confirm()`，幂等）：非流式等 `res` 的 `end` 且 `res.complete` 且客户端没断开；流式等完整、合法的 `message_start`。回探成功（自带凭证的也做）、清限额证据、会话绑定 / 恢复目标都在同一个点。
+- 回归：E01–E10（+ E08b–E10b）、E03 / E04a–E04c、单测 +12；17e 最终候选全量 15 套 exit=0（940 秒）。
 
 ## 已锁定约束与原因
-- **发布等用户通知**（用户 2026-12-16 原话「生产部署环境发布等我通知，本地测试环境可以随意」）：以后改完仍只做到本机（母本 + 套件 + builds 快照 + 文档），发布到 AnZhi-PC（暂存 `.mjs.new`、彩排、切换）等用户说；本地测试环境随意用。入口 `cloud.f-li.cn:6015` 全组共用，重启会打断在途请求。
-- **不改线上配置**：16h 上线不需要改它；「设置」保存进配置文件的 `recent_refresh_s` / `night_opencode_*` 是上线后用户在页面上改的；回滚到 16f 时这些键老版本不读，留着无害。
-- **夜间规则默认开着、优先于会话分流和强制模型**（用户原话「默认开启， 时间为 23:00 - 8:59 意思就是 这个时间段 不允许 调用 new-api」）：时段内发 New API 的请求改发 OpenCode 的 `deepseek-v4.1-flash`；不在 `keys ∪ allow` 的凭证、非 Anthropic 格式请求一律 503；OpenCode 报错原样交回、不兜底；时段内 `probeKeys()` 不发请求。想先别开：用户在页面「设置」里关（或往线上配置写 `night_opencode_enabled: false`）。
-- **真实 OpenCode Go 要会话提示**（2026-12-16h 发布夜发现）：既没有 `x-opencode-session` 也没有 `x-claude-code-session-id` 的请求真实 OpenCode 回 400 `MissingSessionID`（"Request is missing x-opencode-session and cannot be routed efficiently"）。真实 Claude Code 客户端都带 `x-claude-code-session-id`（实测带它 200、只带 `x-opencode-session` 200、只带 UA 或裸请求 400）；线上 16f 的 Flash 流量本来就带。只有裸 curl / 不带会话头的客户端在夜间改发 OpenCode 时会吃 400（如果要支持非 Claude Code 客户端，可考虑转发 OpenCode 时补一个合成的 `x-opencode-session`，**没做，需要用户确认**）。彩排模板那条 NIGHT 测试请求已补 `-H "x-claude-code-session-id: 00000000-0000-4000-8000-00000000a17e"`。
-- **彩排副本在夜间规则生效的时段里不关这条规则**（按线上配置算此刻生不生效：生效 → 副本原样保留、零 New API 请求、只跳过那几段真请求 `NIGHT_SKIP`；不生效 → 副本关掉规则让标准检查走 New API）。时钟用 AnZhi-PC 本地时间（= 北京时间）。
-- **母本冻结以后要再改**：改 → `scripts\run_all.ps1` 全套（十一个套件约 13 分钟，PowerShell 工具里跑）+ `scripts\tplcheck.mjs`（Bash 工具里跑，带 `NO_PROXY=127.0.0.1,localhost`）+ `scripts\mirror_local.mjs` → 重新存快照 → 记新哈希；`stage_16h.mjs` 里写死了 `3098FC571539B415`，哈希变了要同步改。部署模板 `deploy-rehearsal.tpl.ps1` 改了不影响 build 哈希（tplcheck 26 项仍全过）。
-- **会话分流规则不变**：UTC+8 周一至周五 09–12、14–18，新会话（还没有 assistant 回合）走 GLM；Flash 空闲满 `claude_session_idle_minutes`（10）才切；GLM 全池限额回 Flash。**强制模型口径**：强制优先于规则，`count_tokens` 跟着走，强制会话不被上限淘汰，强制跟着落盘，模型名按上游原文写、读回只核对「像个模型名」。**计费 tokens 是 token 数不是费用**；**落盘只在启动时读文件**；停计划任务是强杀，发布前存盘靠切换脚本 `?save=1`（线上 `persist_interval_s=1800`）。
-- **工具与坑**：PowerShell 套件从 PowerShell 工具里跑；`tplcheck.mjs` 只能从 Bash 工具跑（带 `NO_PROXY=127.0.0.1,localhost`）——PowerShell 工具是 pwsh 7，起的 powershell.exe 5.1 继承 `PSModulePath`，`Get-FileHash` 找不到造成假 FAIL。ssh 连 AnZhi-PC 用 Bash 工具（私钥 `D:/home/.envKeys/ssh/AnZhi-PC/id_ed25519`，端口 6014，`known_hosts_anzhi`）；远程多行 PS 用 `-EncodedCommand`（UTF-16LE base64）；跑全量套件时别同时开无头 Edge / 本地镜像 / tplcheck；改 `installed-tools.json` 严禁裸 `"` / `\`，改完 `ConvertFrom-Json` 校验；**不打印 key / 口令**（聊天只用「序号(末 4 位)」）；拿真实客户端本地验证用独立 `CLAUDE_CONFIG_DIR`；改了 `verify_page.mjs` / `test_live.mjs` 断言先对 `mirror_local.mjs` 跑。
+- **发布等用户明确的本次上线授权**：不碰 AnZhi-PC、不读取 / 修改线上配置、不切换线上实例；只提交并推送 `relay-core-routing`（不合并 main、不 force push、不推别的分支）。提交不加 Claude 署名行。
+- **只在 worktree `D:\projs\ai-agents-relay-core` 里干活**，不在 `D:\projs\ai-agents` 里改；别 bare `git stash`。
+- **绝不调用生产 Key**（套件全是本地 mock + 假凭据）；**不打印 key / 口令**；凭据只放 `D:\home\.envKeys\`。
+- 不得调整的既有决策：夜间 1000 > 高峰 900 > 手动 800 > 已有绑定 700 > 原请求 0；工作日 09:00–12:00 / 14:00–18:00 高峰 Flash 新会话分流 GLM、已有会话空闲满 10 分钟且安全点才迁；GLM-5.4 ↔ Kimi K3（单请求去重）、M3.1 Flash → GLM-5.3 Flash、M4 无跨模型兜底；夜间 23:00–次日 09:00、合格实际绑定宽限最多 300 秒、23:05:00 起绝不新发 New API（在途不打断）。by / want、restore、按 requested 隔离、CAS、count_tokens 只读、能力硬检查、版本化持久化、Basic Auth / 脱敏都保留。回探节奏、「同一模型同一时刻只放一个」、冷却怎么记也没动。
+- 夜间规则是硬准入：发送前同步复核必须保持到 `request()` 之间无 await。
+- 测试断言数不减少；语义变更用新行为断言并列在测试文档；新回归先在上一版快照上跑出 FAIL。
+- 工具坑：Bash 里 `cd` 会改 harness 工作目录（用绝对路径，或用完显式回项目根）；Bash 命令（包括 `node -e "…"` 的双引号串）里别带反引号；node 套件用 Bash + `NO_PROXY=127.0.0.1,localhost`，PS 套件用 PowerShell 工具；`run_all.ps1` 期间别开 Edge / `mirror_local`；给 Edit 传 `old_string` 前先 Read 那几行照抄；`ERR[400][1]`（数字键不能点访问）；往 CRLF 文件里插多行用脚本按原 EOL 写；`test_release_routing.mjs` 的段如果重写，先写到临时文件再用脚本按锚点拼接；`node http.request` 的 `headers` 里不能出现值为 `undefined` 的键；默认全局 agent（Node 19 起 keepAlive）和 `agent: false`（`Connection: close`）在"上传没结束就收到应答"的场合行为不同，探针要两种都跑。17f 新踩的：fastsh 的 `rg` 会吃掉模式里的 `\(`（复杂正则用 Grep 工具）；`grep -c $'\r$'` 在 Git Bash 里数的是全部行（判断行尾用 `git ls-files --eol`）；同一份代理日志被整套件共用，数「过载」这类行要按用例开始时的文件长度切；触发熔断的请求如果自己接着去回探，会占掉 half-open 的名额，想让"排在后面的那条请求"回探就得让它因额度错误直接收尾（429、没有别的 key 可换），不能用 503 / 401（那两种会继续换 key）。
 
-## 修改文件（本次接力 2026-12-16 23:38–23:50）
-- `D:\projs\ai-agents\.ai-agents\relay-dashboard\scripts\deploy-rehearsal.tpl.ps1`：NIGHT 段那条真 OpenCode 测试请求补 `-H "x-claude-code-session-id: 00000000-0000-4000-8000-00000000a17e"` + 一行注释；备份 `T:\TEMP\ai\20261216\relay-deploy\deploy-rehearsal.tpl.ps1.bak-before-sessionhdr`。
-- 发布产物与日志（一次性）：`T:\TEMP\ai\20261216\relay-deploy\deploy\`：`rehearsal_16h.out` / `rehearsal_16h_2.out`（补头后重跑，全对）、`switch_16h.out`、`verify_16h.out`、`test_live_16h.out`、`live-16h-{usage,recent,sessions,groups}.png`；`tplcheck_16h_after_sessionhdr.out`（26 PASS）；`docs_release_16h.cjs`。
-- 文档更新成「16h 2026-12-16 23:44 已上线」：`D:\projs\ai-agents\.ai-agents\relay-dashboard\部署与回滚.md`（16h 标题/首段/发布段补实测 + 发布夜实测一条 + 16f 节标已被 16h 接替 + 16g 节标随 16h 已发布）、`测试套件.md`（发布夜补丁一条）、`新key与key池.md`、`D:\relay-dashboard\README.md`、`D:\projs\ai-agents\relay-dashboard\private\relay-retry-key-pool.md`（含明文 key，用脚本定点改；入口行版本改 16h、变更记录/时间线改已上线）、`C:\Users\Xsy\.agents\installed-tools.json`（备注改已上线，`ConvertFrom-Json` 通过，tools=92）。
-- `D:\home\.ai-agents\handoff.md`（本文件）、记忆 `relay-retry-key-pool-doc.md`（线上版本改 16h 已上线）。
+## 修改文件（17f，相对 17e 基线 `7130fd2`）
+- 产品：`relay-dashboard/relay-retry-proxy.mjs`（`passThrough` 里的 `dropUpload` / `lingerClose`、选 key / 回探 / 轮换三处带 `shunned`、`dropUpload` 和 `shunned` 的注释、文件头 17f 段、`BUILD`）、`relay-dashboard/core/key-pool.mjs`（`candidates` / `earliestKey` / `tryProbe` 的 `skip`）。
+- 测试：`scripts/test_resources.mjs`（138：K 段 H01–H03、假上游的 `early` 回法）、`scripts/test_release_routing.mjs`（319：H 段 H04–H06；`DAY` / `res0` / `keysOf` 挪到 G 段外面；`RELAY_MATRIX_ONLY` 默认含 H）、`scripts/test_routing_core.mjs`（477：D14–D14f）、`test_recent.ps1` / `test_perf.ps1` / `verify_page.mjs` / `test_settings.mjs`（build 号 17f）。
+- 快照：`.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17f/`（新，10 个文件：9 源码 + manifest）。
+- 文档：`docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md`（新）、`relay-dashboard/README.md`、`.ai-agents/relay-dashboard/{测试套件.md,部署与回滚.md}`、`.ai-agents/handoff.md`。
+- 一次性日志 / 脚本在 `T:\TEMP\ai\20261218\relay17f\`，不入库。
 
-## 下一步
-1. **观察夜里夜间规则的实际效果**：如果是裸 curl / 非 Claude Code 客户端（不带 `x-claude-code-session-id`）在 23:00–08:59 被改发 OpenCode 吃到 400 `MissingSessionID`，先判断是否要改代码（补 `x-opencode-session`）——要改按「母本冻结以后要再改」走全套并等用户通知再发布。用户在页面上改开关：齿轮「设置」→ 夜间规则（热加载，改完立刻生效）；用户若想恢复默认/关掉也可让改配置文件（`night_opencode_enabled: false`）。
-2. 以后再有改动：`run_all.ps1` + `tplcheck.mjs` + `mirror_local.mjs` → 存快照/记哈希 → 更新文档 → 等用户通知按「部署与回滚.md」的「换 build 的安全步骤」发布（阶段脚本 `stage_16h.mjs` 的哈希要按新版本改）。
-3. 可留意（没让做）：设置里改 `model_upstreams` 只提示要重启、没有重启按钮；组成员（加 key / 换组 / 停用）不在对话框里；`test_ajax.mjs` 的 J17a 在 16e 第一次跑时「调用」tab 少显示一行，之后没再出现（再出现看它自带的逐行诊断）。
+## 17f 有意识的语义变更（相对 17e）
+1. 上游的错误经 `passThrough` 原样交回、而请求体还没收完：剩下的只排空、不缓存、不记账（不多出 Buffer 拒绝、不掐断已经开始交回的应答）；`Connection: close` 的连接应答改成 keep-alive。
+2. 一个请求不再选的 key：half-open 回探、额度错误后的 key 轮换也不选；池里的 key 都被这个请求放弃过时它不回探、也不占回探的名额，把最近一次 / 最后一次上游报错带回（带 `Retry-After`），回探由下一条请求做。
+3. 这类请求在「最近记录」里的请求大小是应答开始前已经收到的字节数（同 17e 的 `passError`）。
+4. build 号 `2026-12-17f`。
 
-## 阻塞
-无。客户端未接 PostCompact，无法确认真实压缩事件和每个客户端的窗口上限（原有）。
+## 下一步 / 阻塞
+- **可上线**：等用户明确的本次上线授权。有授权的发布执行者按 `.ai-agents/relay-dashboard/部署与回滚.md` 17f 一节执行（核对线上实际 BUILD → 备份 → 配置核对清单（17f 没有新增；17e 的两条和 17a–17d 的各条都要核对）→ 彩排 → 入口和 core 一起换（这次 `key-pool.mjs` 变了）→ 健康检查 `build=2026-12-17f` → `verify_page.mjs 2026-12-17f` / `test_live.mjs`）。
+- **独立 Linux F5 实测：没做；用户 2026-12-18 决定先按没做提交，以后再补**（不用再问怎么处理）。拿到 Linux 上的结果（Node 24、检出本分支，在 `.ai-agents\relay-dashboard\scripts` 下 `node test_resources.mjs`，打出的 `F5 内存（MiB）…` 那一行 + 最后的 `PASS <n> checks` 行）之后，用一次只改文档的提交补进计划文档第 9 节和 `测试套件.md` 的 17f 一节；在那之前这两处如实写的是「没做」。
+- 达到门槛即停止：不制定下一轮计划，不做 O-01～O-04，不自动开启下一轮全项目 Review。
+- 真实模型能力 / 真实 CLI 端到端仍待后续授权实测（`模型能力核验.md`）。

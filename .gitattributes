@@ -1,0 +1,4 @@
+# 行尾：*.mjs 在工作区里一律 LF（不受 core.autocrlf 影响）。
+# 代理的 build 哈希 = 入口文件 relay-retry-proxy.mjs 的 SHA256（发布前在本机算、在 AnZhi-PC 上核对），core\*.mjs 和 builds\ 里的快照也按字节算哈希、
+# 所以这些文件在任何一台机器上检出的字节都必须一样（2026-12-17：autocrlf=true 检出成 CRLF 以后同一份 16h 的 SHA256 就变了）。
+*.mjs text eol=lf
