@@ -1,6 +1,8 @@
-# relay-dashboard（入口版）
+# reply-hub（仓库目录 `relay-dashboard`，入口版）
 
-开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17c，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+> **项目名：reply-hub**（2026-12-18 明确）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录仍叫 `relay-dashboard\`、入口文件仍是 `relay-retry-proxy.mjs`、线上目录仍是 `D:\relay-dashboard`、管理路径和响应头仍是 `/__relay_proxy*` / `x-relay-proxy*`、页面标题仍是「relay-dashboard 中转看板」—— 这次只把叫法统一成 reply-hub，目录 / 文件名 / 接口 / 页面标题都没有改（改它们要动部署路径和全部脚本 / 断言，需要另外安排，不属于 17d 上线范围）。文档、交接、提交说明里说 reply-hub 指的就是它。
+
+开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17d，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -13,6 +15,17 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-17d：上线阻断项最小修复（并发槽所有权 / 有效应答才确认绑定 / 真实尝试次数；**只在分支 `relay-core-routing`，未发布**）
+
+> 按 `docs/2026-12-18-relay-core-routing-17d-fast-release-plan.md` 只修三个 P1 发布阻断项（R-01～R-03），**只改入口 `relay-retry-proxy.mjs`，八个 core 模块一个字节都没变**（17c / 17d 快照里 core 的 SHA256 相同）；配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。线上仍是 2026-12-16h，没有动、没有发布。
+
+1. **R-01 非 Anthropic 请求的并发槽所有权**（`forwardPlain`）：只有 `transport.acquire` 正常返回（真的占到槽位）之后才 `release`；排队满 / 排队超时 / 排队时客户端断开都没有占到槽位，不再把别人正在用的槽位放掉、把排队中的请求提前放进去 —— 在途计数不会变负，FIFO 不乱。透传期间仍由 `passThrough` 持槽到响应结束（17c 的 P1-01 不变）。
+2. **R-02 只有有效应答才确认会话绑定 / 恢复目标**（`passThrough`）：非流式要等 HTTP 完整结束（`res.complete`，而且此前没有 abort / error / 客户端先断开）；流式要等到一个被空行完整结束、`data` 能解析成 JSON 且 `type = message_start`、`message` 是对象的完整事件（`sseDecoder` 在 end / error 时补 flush 出来的半截事件不算）。只收到 2xx 响应头不算：之后断流 / 出错 / 客户端断开的，实际绑定、gen、恢复目标保持原样，也不重放。有效的 `message_start` 仍然立刻确认（不用等 `message_stop`），它之后断流不回滚；`count_tokens` 和非 Anthropic 请求本来没有绑定回调，行为不变。
+3. **R-03 真实上游尝试次数与本地路由动作分开**（`handle`）：重试预算只数真正发出去的上游请求（`sends`）；排队、跳过候选、换 key、发送前被夜间准入拒绝都不占次数（去掉旧的外层循环计数和 `attempt--` 特例）。重算 / 重试之后每次再发之前都再看一眼总预算（超了回结构化 503 + Retry-After，零新增上游请求）。并发限流的"给下一层留至少 1 次尝试 + 10 秒"改按剩余真实次数判断：剩余 ≥ 2 才再退避一次试本层，只剩 1 次直接让给下一层。`reroute` 每请求仍最多一次、`t0` 不重置、最后一步的同步 `admitted` 仍然有效。
+4. **延期（记录，不影响上线）**：O-01 `forwardPlain` 最终 429 的标记统一与历史错误选择；O-02 `tr.sentAt` 回滚与性能指标精度；O-03 新渠道 / 同模型跨 provider 能力校验 / 分时计费；O-04 真实模型兼容矩阵、真实跨昼夜、24h 压测、旧版迁移演练、UI。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17d'`；新增 D01–D06（`test_resources.mjs` I 段 20 项、`test_release_routing.mjs` F 段 41 项），十五个套件最终全 exit=0（`test_recent.ps1` 首轮有 4 项 FAIL，原因是脚本里 4 处写死的旧版本号，改脚本后单独重跑 125 / 0；产品代码两轮之间没变）；逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17d 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17d 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17d/`（入口 + `core/` 8 个 + `manifest.json`；入口 283,402 字节，SHA256 前 16 位 `22A15BBFA0662BC1`）。
 
 ## 2026-12-17c：最小发布收口（并发槽生命周期 / 发送前夜间准入 / 并发 403 归一 / 宽限按实际绑定 / 恢复目标与来源分离；**只在分支 `relay-core-routing`，未发布**）
 

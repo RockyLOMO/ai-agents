@@ -183,6 +183,18 @@
 //   · 403 并发限流：本地退避还没等完时，如果后面还有能用的候选（兜底规则给的别的模型、同模型的别的 provider），再等就要吃掉给下一层留的预算
 //     （至少 1 次尝试 + 10 秒）→ 不等了，直接换下一层；退避序列等完也一样。没有下一层照旧等完整个序列再回 429。并发限流不记熔断、不算额度耗尽。
 //   · 兜底那一层过不了激活条件 / 跨模型硬校验时整层跳过，不再被当成"回探"打一遍（17a 的漏洞）。
+// 2026-12-17c（最小发布收口计划 docs/2026-12-17-relay-core-routing-17c-minimal-release-plan.md）：只修 P1-01～P1-05。
+//   · 正常透传的并发槽由 passThrough 持有到响应流结束 / 客户端断开（不在响应头到达时提前释放）。
+//   · Transport.send 的 admitted 回调：最后一次异步准备之后、真正创建 request 之前同步复核夜间硬准入；被拒不计上游尝试，未输出时最多重算一次意图。
+//   · 403 并发限流在所有最终透传路径归一成 429 rate_limit_error（x-relay-proxy: concurrent-limit-exhausted）；真正的 403 鉴权不动。
+//   · 夜间宽限只认同一 requested 在窗口前确认的实际绑定（actualBinding），不拿别的 requested 的绑定；同一 Session 不串。
+//   · 恢复目标（binding.restore，按 requested 隔离）和实际绑定 / 历史来源（fromModel）分开：只有目标真的成功接管（generation / CAS）才清掉；
+//     count_tokens 只读；状态文件 v2 的绑定数组多一个可选的第九项，不再写会话顶上的 night。
+// 2026-12-17d（上线阻断项最小修复 docs/2026-12-18-relay-core-routing-17d-fast-release-plan.md）：只修入口里的三处，core 模块不变。
+//   · forwardPlain：只有真的占到并发槽（acquire 正常返回）才 release；排队满 / 排队超时 / 排队时断开没有槽位，不碰别人的在途计数（计数不会变负）。
+//   · 会话绑定 / 恢复目标只在确实拿到有效应答之后才确认（passThrough）：非流式等 HTTP 完整结束（res.complete，之前没有 abort / error / 客户端先断开）；
+//     流式等一个被空行完整结束、data 能解析成 type = message_start 的有效事件（end / error 时补 flush 出来的半截事件不算）。只回了 2xx 响应头不算。
+//   · handle 的重试预算只数真正发出去的上游请求（sends）：排队、跳过候选、换 key、发送前被准入拒绝都不占次数；重算 / 重试之后每次再发之前都再看一眼总预算。
 // =====================================================================================================================
 import http from 'node:http';
 import fs from 'node:fs';
@@ -200,7 +212,7 @@ import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-17c';
+const BUILD = '2026-12-17d';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -588,11 +600,21 @@ const tail4 = label => label.slice(label.lastIndexOf('(') + 2, -1);
 const OWN = '(own)';                              // 不经池子、用客户端自带凭证成功的那一类（JSON 里不能拿空字符串当名字）   // "#1(…TOK4)" → "TOK4"
 
 // 正常透传（含 SSE 流式）：并发槽持有到响应流结束。x = { req, res, status, model, via, providerId, key, keyIdx, probing, pool, isMsg, sends, finish, tag, bind, tr, lv: lv(model) }
+// 会话绑定 / 恢复目标只在确实拿到有效应答之后才确认（2026-12-17d R-02）：非流式要等 HTTP 完整结束（res.complete，而且此前没有 abort / error / 客户端先断开）；
+// 流式要等到一个被空行完整结束、data 能解析成 type = message_start 的有效事件（sseDecoder 在 end / error 时补 flush 出来的半截事件不算）。
+// 只收到 2xx 响应头不算：之后断流 / 出错 / 客户端先断开的，实际绑定、gen、恢复目标都保持原样，也不重放（已经输出过了）
+const validStart = (ev, d) => {                               // 一个完整事件是不是有效的 message_start：event 名（有的话）必须是 message_start；data 要能解析成 JSON、type === 'message_start'、message 是非 null 的对象（不要求 id / usage）
+  if (ev && ev !== 'message_start') return false;
+  let j; try { j = JSON.parse(d); } catch { return false; }
+  return !!j && typeof j === 'object' && !Array.isArray(j) && j.type === 'message_start' && !!j.message && typeof j.message === 'object' && !Array.isArray(j.message);
+};
 function passThrough(clientReq, clientRes, x) {
   const { req, res, status, tr } = x;
   if (x.probing) x.pool.probeSuccess(x.keyIdx, x.model, x.lv);   // 回探成功：这个 key × 模型恢复可用，之后的请求直接用它（切回优先级更高的模型）
-  let pendingBind = status >= 200 && status < 300 && x.bind ? x.bind : null;   // 2xx 确认会话绑定；SSE 等收到有效响应再确认
+  let pendingBind = status >= 200 && status < 300 && x.bind ? x.bind : null;   // 待确认的绑定（+ 恢复提交）：非流式等 HTTP 完整结束，流式等有效的 message_start 事件
+  let events = true;                                          // 流式应答还在正常收事件；end / error 时补 flush 出来的事件不能再确认绑定
   const bindNow = () => { if (pendingBind) { const f = pendingBind; pendingBind = null; try { f(); } catch { /* 统计 / 绑定失败不影响转发 */ } } };
+  const dropBind = () => { pendingBind = null; };            // 这次应答不算数：实际绑定、gen、恢复目标都保持原样
   const outHeaders = transport.filterHeaders(res.headers, false);
   if (x.via) outHeaders['x-relay-proxy-model'] = x.model;
   if (x.key) outHeaders['x-relay-proxy-key'] = x.key.tag;  // 只有序号和末 4 位，而且必须是 ASCII（头里不能有非 Latin-1 字符）
@@ -600,19 +622,20 @@ function passThrough(clientReq, clientRes, x) {
   tr.served = status;                                     // 上游用这个状态码开始应答了（查询页面的 24h 用量按它判断这次调用算不算数）
   tr.upstream = x.providerId; tr.headAt = Date.now();     // 上游开始应答的时刻（查询页面的"首字节"）
   tr.isSse = /event-stream/i.test(String(res.headers['content-type'] || ''));
-  if (pendingBind && !tr.isSse) bindNow();                 // 非流式 2xx 立即确认；SSE 等 message_start 再确认（失败不提交恢复）
-  clientRes.writeHead(status, outHeaders);
+  clientRes.writeHead(status, outHeaders);                 // 非流式：收到响应头时不确认绑定，等 body 完整结束（见下面 res 的 end）
   res.pipe(clientRes);
   let usage = null, outcome = null, push = null;
   if (x.isMsg && status >= 200 && status < 300) {          // /v1/messages 2xx：顺手从响应流里读 token 用量、看是正常结束还是 error / 断流（都只看不动，转发的是原字节）
     usage = new UsageTracker();
-    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (pendingBind && (ev === 'message_start' || (ev === '' && /"type"\s*:\s*"message_start"/.test(d)))) bindNow(); }); }
+    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (events && pendingBind && validStart(ev, d)) bindNow(); }); }   // 完整（空行结束）的有效 message_start：立刻确认绑定，不用等 message_stop
   } else if (x.isMsg && status >= 400) { tr.errBufs = []; tr.errLen = 0; res.on('data', c => { if (tr.errLen < 4096) { tr.errBufs.push(c); tr.errLen += c.length; } }); }   // 4xx / 5xx：顺手收前 4KB 报错原文供日志和页面点击查看
   res.on('data', c => { if (usage) { usage.push(c); if (push) push(c); } });
+  res.on('aborted', dropBind);                             // 上游的应答没发完就断了：这次不算有效应答
   res.on('end', () => {
     tr.endAt = Date.now();
     if (usage) { tr.tok = usage.tok; tr.firstTokAt = usage.firstTokAt || 0; }
-    if (push) push.end();
+    if (push) { events = false; push.end(); }               // 先停止"事件可以确认绑定"再补 flush（统计照旧）：没有空行结束的半截事件不算有效的 message_start
+    else if (pendingBind) { if (res.complete && !clientRes.destroyed) bindNow(); else dropBind(); }   // 非流式：HTTP 完整结束才确认（在释放槽 / 收尾之前）
     tr.outcome = outcome ? (outcome.error ? 'error' : outcome.complete ? 'complete' : 'incomplete') : status < 300 ? 'complete' : '';
     if (tr.errBufs?.length) { tr.errMsg = quotaMsg(Buffer.concat(tr.errBufs, Math.min(tr.errLen, 4096)).toString('utf8'), redact); tr.errBufs = null; }
     x.finish();
@@ -621,11 +644,12 @@ function passThrough(clientReq, clientRes, x) {
   res.on('error', e => {                                    // 上游的流中途断了（连接被掐、空闲超时）：应答已经开始（200），重放不了，把断开原样交给客户端；客户端还在的话这次记成"不完整"
     tr.endAt = Date.now();
     if (usage) { tr.tok = usage.tok; tr.firstTokAt = usage.firstTokAt || 0; }
-    if (push) push.end();
+    if (push) { events = false; push.end(); }
+    dropBind();                                             // 还没确认的绑定作废（补 flush 出来的半截事件也不算）
     if (!clientRes.destroyed) tr.outcome = outcome?.error ? 'error' : 'incomplete';
     x.finish(); log(`上游流错误 ${e.message} ${clientReq.url}`); clientRes.destroy();
   });
-  clientRes.on('close', () => { if (!clientRes.writableEnded) req.destroy(); x.finish(); });
+  clientRes.on('close', () => { if (!clientRes.writableEnded) { req.destroy(); dropBind(); } x.finish(); });   // 客户端在应答结束之前断开：还没确认的绑定作废
 }
 
 // 不是 Anthropic 格式的请求（别的路径、GET…）：带着客户端自己的凭证原样发主站。只保留 403 并发限流的退避重试和 gzip / 分片被拒的降级重发，不选 key、不走兜底链。
@@ -641,10 +665,11 @@ async function forwardPlain(clientReq, clientRes, body) {
     if (clientRes.destroyed) return;
     if (!primaryAdmitted()) return nightBlock();           // 循环顶部也查一次：原来在日间进队列 / 退避的请求跨过 23:00 后不再新增
     if (attempt >= snap.retry.maxAttempts || (attempt > 0 && Date.now() - t0 > snap.retry.budgetMs)) break;   // 代理内部重试的总次数 / 总时长
-    let released = false;
-    const finish = () => { if (!released) { released = true; transport.release(dest); } };
+    let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）（同 handle）
+    const finish = () => { if (!released) { released = true; if (slot) transport.release(dest); } };
     try {
       await transport.acquire(dest, clientReq.relaySignal);
+      slot = true;
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
       if (!primaryAdmitted()) { finish(); return nightBlock(); }
       const headers = transport.filterRequestHeaders(clientReq.headers);
@@ -891,11 +916,15 @@ async function handle(clientReq, clientRes, rawBody) {
     return true;
   };
   if (!(await plan(t0, decision))) return;                // 第一次：意图 → 候选（夜间截止后排队 / 退避里的重算见 reroute）
-  for (let attempt = 0; ; attempt++) {
+  const budgetOut = async () => {                          // 次数 / 总时长用完：不再发（零新增上游请求），按现有方式收尾（夜间规则 503 / 并发 429 / 最后一次真实的上游错误 / 结构化 503 + Retry-After）
+    log(`${sends >= snap.retry.maxAttempts ? `重试次数用完（${snap.retry.maxAttempts} 次）` : `重试预算用完（${snap.retry.budgetMs}ms）`}，不再重试 ${clientReq.url}${tag()}`);
+    return giveUp(sends ? '候选都用完了' : '重试预算用完', true);
+  };
+  // round = 第几轮循环，只用来区分"第一次发送之前"：第一次正常发送不受总预算限制（上传 / 排队各有自己的超时）；之后（重算过、真实重试过、本地重新选过 key）每次再发之前都要再看一眼总预算
+  for (let round = 0; ; round++) {
     if (clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端已断开（如用户中断），或上传中途出了问题（入口已经应答了），不再重发
-    if (attempt >= snap.retry.maxAttempts || (attempt > 0 && Date.now() - t0 > snap.retry.budgetMs)) {   // 代理内部重试的总次数 / 总时长（从第一次尝试算起；换 key 不重置；成功流的生成时间不受限）
-      log(`${attempt >= snap.retry.maxAttempts ? `重试次数用完（${snap.retry.maxAttempts} 次）` : `重试预算用完（${snap.retry.budgetMs}ms）`}，不再重试 ${clientReq.url}${tag()}`);
-      if (await giveUp(attempted ? '候选都用完了' : '重试预算用完', true)) return;
+    if (sends >= snap.retry.maxAttempts || (round > 0 && Date.now() - t0 > snap.retry.budgetMs)) {   // 真实尝试次数只数真正发出去的（sends，2026-12-17d R-03）：排队、跳过候选、换 key、发送前被准入拒绝都不占次数；总时长从请求进来算起、不重置（成功流的生成时间不受限）
+      if (await budgetOut()) return;
       continue;
     }
     probing = false;
@@ -968,6 +997,7 @@ async function handle(clientReq, clientRes, rawBody) {
         } else body = live && !sentOnce ? live : await whole();   // 同模型、第一次发、请求体还在收：照旧边收边压边发（普通请求的快路径）
       }
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
+      if (round > 0 && Date.now() - t0 > snap.retry.budgetMs) { finish(); if (await budgetOut()) return; continue; }   // 重算 / 重试之后总预算已经用完：发之前再查一次（排队、退避、收请求体都可能花掉时间），不再发
       if (isMsg) active.add(tr);
       const prevSentOnce = sentOnce, prevAttempted = attempted, prevSentAt = tr.sentAt;
       sentOnce = true;                                    // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
@@ -983,7 +1013,7 @@ async function handle(clientReq, clientRes, rawBody) {
       if (pooled && key && res.statusCode >= 200 && res.statusCode < 300) pool.clearQuota(keyIdx, model);
       const status = res.statusCode, at = Date.now();
       const needBody = status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415));
-      const bind = tracked ? () => {                        // 2xx 开始应答（SSE = 收到 message_start）：确认会话绑定；恢复提交也走这里（generation / CAS）
+      const bind = tracked ? () => {                        // 确实拿到有效应答才确认会话绑定（非流式 = HTTP 完整结束；SSE = 完整有效的 message_start 事件，见 passThrough）；恢复提交也走这里（generation / CAS）
         const keepTarget = decision.restore && decision.restoreTarget && decision.intentRuleId === 'existing-binding' && decision.intentModel === decision.restoreTarget.model ? decision.restoreTarget : null;
         const keep = decision.intentRuleId === 'existing-binding' ? (keepTarget || binding) : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
         const want = model !== decision.intentModel ? decision.intentModel : keep?.want || '';   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
@@ -1005,11 +1035,12 @@ async function handle(clientReq, clientRes, rawBody) {
         tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;   // 不记熔断、不算额度耗尽：换一把 key 也一样，是这条通道此刻的并发满了
         // 本地退避要不要接着等：后面还有能用的候选（兜底规则给的别的模型、同模型的别的 provider）时，给它留出至少 1 次尝试和 NEXT_RESERVE_MS 的时间 ——
         // 退避序列等完了、或者再等这一次就要吃掉这份预留，这一层就不试了，直接换下一层（这个请求里不再回来）。没有下一层照旧把整个序列等完再回 429
+        // 次数按真实发送数算（sends）：再等这一次 = 本层还要发 1 次，下一层至少还剩 1 次 → 剩余（maxAttempts − sends）≥ 2 才等；只剩 1 次就直接让给下一层
         const hasNext = await nextCandidate(), w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
-        const keepWaiting = !hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - attempt >= 3);   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
+        const keepWaiting = !hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2);   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
         if (waits < snap.WAITS.length && keepWaiting) {
           waits++;
-          log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${attempt + 1} 次，休眠 ${w}ms${kLabel()}`);
+          log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${sends} 次，休眠 ${w}ms${kLabel()}`);
           if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;   // 等的过程中客户端断了就不重发
           continue;
         }
@@ -1112,7 +1143,7 @@ async function handle(clientReq, clientRes, rawBody) {
             log(`重试预算用完（${snap.retry.budgetMs}ms），准入拒绝后不再重算发送 ${clientReq.url}${tag()}`);
             return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: retry budget exhausted (${snap.retry.budgetMs}ms) before reroute`), { 'retry-after': String(snap.retry.finalRetryAfterS) });
           }
-          attempt--; continue;                            // admission-denied 没创建上游 request、不计一次上游尝试
+          continue;                                        // admission-denied 没创建上游 request：sends 已经扣回去了，不占一次真实尝试（循环顶上按 sends / 总预算判断还要不要再发）
         }
         if (r === 'replied') return;
         if (clientRes.headersSent || clientRes.destroyed || clientReq.uploadFailed) return;

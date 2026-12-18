@@ -4,7 +4,7 @@
 // 2026-12-17a 起：night 多 graceSeconds / policy，设置多 policy / config，pool.pick 是 session-sticky 或 sticky；GET ?save=1 只能回 405（写操作只认 POST + 口令）。
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-const BUILD = process.argv[2] || '2026-12-17c', outDir = process.argv[3] || '';
+const BUILD = process.argv[2] || '2026-12-17d', outDir = process.argv[3] || '';
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass) throw new Error('credential file format changed');

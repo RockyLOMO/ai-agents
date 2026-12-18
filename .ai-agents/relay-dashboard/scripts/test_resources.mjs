@@ -8,7 +8,10 @@
 //   D 重试预算：总次数 ≤ max_attempts、总时长 ≤ retry_budget_ms（换 key 不重置）；流式应答已经开始后不重放；
 //   E 整池额度耗尽 + 50 并发：冷却期间打到上游的请求数 = 0；回探同一时刻只放一个；不会出现强制请求风暴；
 //   F 50 并发 × 5MiB、100 并发 × 5MiB（再加 100 × 6MiB 逼出预算拒绝、再来一波 50 × 5MiB 回环）：留住的 Buffer 不越预算、压力大时明确拒绝、结束后计数回到 0、常驻内存不随请求量线性涨；
-//   G 上游错误应答只读有界的 64 KiB；压缩过的错误体有界解开再分类，解不开的原编码透传。
+//   G 上游错误应答只读有界的 64 KiB；压缩过的错误体有界解开再分类，解不开的原编码透传；
+//   H 并发槽生命周期（2026-12-17c C01 / C02）：SSE / 慢非流式响应没结束不提前放槽，abort / 断流 / 正常结束都恰好释放一次；
+//   I 非 Anthropic 请求（GET /v1/models → forwardPlain）的并发槽所有权（2026-12-17d D01 / D02）：队列满 / 排队超时 / 排队时断开都没有占到槽位，不 release，
+//     不扣别人的在途计数（inFlight 从不负数）；A 结束之前排队的不提前发给上游。
 // 用法：在 scripts 下执行 node test_resources.mjs（约 1 分钟，端口随机，临时目录在 %TEMP%\ai\<当天>\relay-resources 下；全过才自己清掉）。
 import fs from 'node:fs';
 import http from 'node:http';
@@ -31,8 +34,10 @@ const ADMIN = { authorization: ADMIN_AUTH };
 // ---- 假上游 ----
 const mode = { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gz429For: '', slowKey: '', holdMs: 0 };
 const hits = [], held = [];
+let live = 0;                                              // 假上游此刻真正在处理（还没回完）的请求数，不含后台探测：I 段用来看"同一时刻真实在途不超过并发上限"
 const mock = await serve(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) { req.resume(); res.end('{}'); return; }
+  live++; res.on('close', () => { live--; });
   let text = '', gz = false;
   try { ({ text, gz } = await readBody(req)); } catch { return; }   // 代理那边超限 / 断开：这次上传作废
   const auth = String(req.headers.authorization || ''), m = mode;
@@ -472,6 +477,80 @@ try {
     const [s2] = await Promise.all([sp, s.done]);
     ok(s2.status === 200 && /true}/.test(s.text()) && hits.length === n0 + 2 && settled(await untilSettled()) && (await activeEmpty()).every(n => n === 0), 'C02m 慢响应结束后 S2 才发送；最终 inFlight / queued / active 归零');
   }
+  // ================= I 非 Anthropic 请求的并发槽所有权（2026-12-17d T-01；D01 / D02） =================
+  console.log('=== I ===');
+  const plain = () => {                                      // 一个不是 Anthropic 格式的请求（GET /v1/models → forwardPlain），带着客户端自己的凭证原样发主站
+    const r = http.request({ host: '127.0.0.1', port, method: 'GET', path: '/v1/models', agent: false, headers: { authorization: 'Bearer client', 'user-agent': 'claude-cli/2.2.0 (external, cli)' } });
+    const s = { req: r, status: 0, headers: {}, chunks: [], err: '' };
+    s.done = new Promise(resolve => {
+      r.on('response', x => { s.status = x.statusCode; s.headers = x.headers; x.on('data', c => s.chunks.push(c)); x.on('end', () => resolve(s)); x.on('aborted', () => resolve(s)); x.on('error', () => resolve(s)); });
+      r.on('error', e => { s.err = e.code || e.message; resolve(s); });
+    });
+    s.text = () => Buffer.concat(s.chunks).toString('utf8');
+    return s;
+  };
+  // 整个 I 段反复采样健康检查和假上游：在途 / 排队从来没出现负数，也没超过配置的上限 1；假上游同一时刻真正在处理的请求也不超过 1（不只看最后归零）
+  const live0 = live, seen = { n: 0, min: Infinity, qmin: Infinity, inFlight: 0, queued: 0, live: 0 };
+  let sampling = true;
+  const sampler = (async () => { while (sampling) { try { const r = await H(); seen.n++; seen.min = Math.min(seen.min, r.inFlight); seen.qmin = Math.min(seen.qmin, r.queued); seen.inFlight = Math.max(seen.inFlight, r.inFlight); seen.queued = Math.max(seen.queued, r.queued); } catch { /* 代理重启的那一瞬间连不上 */ } seen.live = Math.max(seen.live, live - live0); await delay(8); } })();
+  sampler.catch(() => {});
+  {                                                       // D01：队列满被拒的 C 没有占到槽位，不能 release（不然会把排队中的 B 提前放进去）
+    await boot({ max_concurrent: 1, max_queued: 1, queue_timeout_ms: 3000 });
+    mode.reply = 'hold';
+    const A = plain(); A.req.end();
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'D01 A（GET /v1/models）占着主站唯一的并发槽，上游压着不应答');
+    const B = plain(), Bp = tag('d01-b', B.done); B.req.end(); Bp.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'D01b B（同样 GET /v1/models）排进队列（队列上限 1）');
+    const C = plain(); C.req.end(); await C.done;
+    const h1 = await H();
+    eq([C.status, JSON.parse(C.text()).error?.type, Number(C.headers['retry-after']) > 0, h1.rejected.queue, hits.length, h1.inFlight, h1.queued], [503, 'overloaded_error', true, 1, 1, 1, 1], 'D01c C 发起时队列已满：立刻 503 overloaded_error + Retry-After，不排队、不打上游；A 还没结束 → 上游手里只有 A 这 1 个（B 还没发），inFlight = 1、queued = 1');
+    mode.reply = 'ok'; held.shift().end();                  // 放行 A：B 这才拿到槽位发往上游
+    const [a, b] = await Promise.all([A.done, Bp]);
+    ok(a.status === 200 && b.status === 200 && hits.length === 2, 'D01d A 结束以后 B 才发给上游，两个都正常 200（上游一共收到 A、B 两个请求）');
+    const end = await untilSettled();
+    eq([settled(end), end.endpoints.every(e => e.inFlight === 0 && e.queued === 0), (await activeEmpty()).every(n => n === 0)], [true, true, true], 'D01e 结束后 inFlight / queued / buffered = 0（每个上游的端点计数也是 0），active 无残留');
+  }
+  {                                                       // D02a：排队的 B 等到排队超时（queue_timeout_ms = 300）
+    await boot({ max_concurrent: 1, max_queued: 1, queue_timeout_ms: 300 });
+    mode.reply = 'hold';
+    const A = plain(); A.req.end();
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'D02a A 占着唯一的并发槽');
+    const B = plain(); B.req.end(); await B.done;
+    const h1 = await H();
+    eq([B.status, JSON.parse(B.text()).error?.type, Number(B.headers['retry-after']) >= 1, hits.length, h1.inFlight, h1.queued, h1.rejected.queueTimeout], [503, 'overloaded_error', true, 1, 1, 0, 1], 'D02b 排队的 B 等了 300ms 没轮到：503 overloaded_error + Retry-After，上游没有多收到请求；A 还在途 —— 它的槽位没有被扣（inFlight 仍 = 1、queued = 0）');
+    const C = plain(), Cp = tag('d02a-c', C.done); C.req.end(); Cp.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'D02c 超时之后新来的 C 照常排队（没有被提前放进上游：A 还占着槽）');
+    const h2 = await H();
+    eq([h2.inFlight, h2.queued, hits.length, held.length], [1, 1, 1, 1], 'D02d A 结束之前 C 没有发给上游（上游手里还是只有 A）；inFlight = 1、queued = 1');
+    mode.reply = 'ok'; held.shift().end();
+    const [a, c] = await Promise.all([A.done, Cp]);
+    ok(a.status === 200 && c.status === 200 && hits.length === 2, 'D02e A 结束后 C 才发送并正常 200');
+    const end = await untilSettled();
+    ok(settled(end) && end.endpoints.every(e => e.inFlight === 0 && e.queued === 0) && (await activeEmpty()).every(n => n === 0), 'D02f 最终 inFlight / queued / buffered / active 全部归零');
+  }
+  {                                                       // D02b：排队的 B 客户端主动断开
+    await boot({ max_concurrent: 1, max_queued: 1, queue_timeout_ms: 3000 });
+    mode.reply = 'hold';
+    const A = plain(); A.req.end();
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'D02g A 占着唯一的并发槽');
+    const B = plain(); B.req.end();
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'D02h B 排进队列');
+    B.req.destroy(); await B.done;
+    ok(!!(await waitUntil(async () => (await H()).queued === 0, { timeoutMs: 3000, stepMs: 10 })), 'D02i B 的客户端断开：B 从队列里撤掉');
+    const h1 = await H();
+    eq([B.status, hits.length, h1.inFlight, h1.queued], [0, 1, 1, 0], 'D02j 排队中的 B 客户端断开：没有应答、上游没有多收到请求；A 的槽位没被扣（inFlight 仍 = 1、queued = 0）');
+    const C = plain(), Cp = tag('d02b-c', C.done); C.req.end(); Cp.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'D02k 随后新来的 C 照常排队（没有被提前放进上游）');
+    const h2 = await H();
+    eq([h2.inFlight, h2.queued, hits.length, held.length], [1, 1, 1, 1], 'D02l A 结束之前 C 没有发给上游；inFlight = 1、queued = 1');
+    mode.reply = 'ok'; held.shift().end();
+    const [a, c] = await Promise.all([A.done, Cp]);
+    ok(a.status === 200 && c.status === 200 && hits.length === 2, 'D02m A 结束后 C 才发送并正常 200');
+    const end = await untilSettled();
+    ok(settled(end) && end.endpoints.every(e => e.inFlight === 0 && e.queued === 0) && (await activeEmpty()).every(n => n === 0), 'D02n 最终 inFlight / queued / buffered / active 全部归零');
+  }
+  sampling = false; await sampler;
+  eq([seen.n >= 20, seen.min >= 0, seen.qmin >= 0, seen.inFlight, seen.queued, seen.live, live - live0], [true, true, true, 1, 1, 1, 0], `D02o D01 / D02 全程采了 ${seen.n} 次健康检查：inFlight / queued 从没出现负数，也没超过配置的上限 1；假上游同一时刻真正在处理的请求最多 1 个；全部结束后为 0`);
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {
@@ -479,4 +558,4 @@ try {
   if (failed) console.error('sandbox: ' + sb.dir); else sb.rm();
 }
 if (failed) process.exit(1);
-console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游）`);
+console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游 / 并发槽生命周期）`);
