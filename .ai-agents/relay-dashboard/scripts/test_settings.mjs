@@ -24,7 +24,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-17d', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-17e', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -139,7 +139,7 @@ try {
 
   console.log('=== 1 默认值；页面改名；"设置"按钮和对话框的骨架；JSON / 健康检查里的新字段 ===');
   const h0 = await health(), j0 = await state(), p0 = await page(), s0 = await html('sessions'), a0 = await ajax('usage'), g0 = await getSettings();
-  check('1a 健康检查：build 2026-12-17d；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
+  check('1a 健康检查：build 2026-12-17e；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-dashboard 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-dashboard 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-dashboard 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
   const ids = ['s_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];

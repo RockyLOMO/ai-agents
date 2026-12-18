@@ -2,7 +2,7 @@
 
 > **项目名：reply-hub**（2026-12-18 明确）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录仍叫 `relay-dashboard\`、入口文件仍是 `relay-retry-proxy.mjs`、线上目录仍是 `D:\relay-dashboard`、管理路径和响应头仍是 `/__relay_proxy*` / `x-relay-proxy*`、页面标题仍是「relay-dashboard 中转看板」—— 这次只把叫法统一成 reply-hub，目录 / 文件名 / 接口 / 页面标题都没有改（改它们要动部署路径和全部脚本 / 断言，需要另外安排，不属于 17d 上线范围）。文档、交接、提交说明里说 reply-hub 指的就是它。
 
-开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17d，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-dashboard\`（build 2026-12-17a 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；本分支最新是 2026-12-17e，结构同）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,21 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-17e：P1 修复收口（统一夜间硬约束 / 请求资源生命周期 / key 池热加载一致性 / 统一最终发送准入 / 有效应答才确认；**只在分支 `relay-core-routing`，未发布**）
+
+> 按 `docs/2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md` 修 17d Review 的四项 P1 和「回探拿到 500 被当成回探成功」。改了入口 `relay-retry-proxy.mjs` 和**两个** core 模块（`core/transport.mjs`、`core/model-router.mjs`），其余六个 core 模块没改（与 17d 快照的 SHA256 相同）；八个模块的结构、配置项、页面、部署模板、持久化格式都没动。规则优先级、高峰 / 夜间默认窗口、兜底链、能力硬校验、CAS、Basic Auth 等既有决策不变。线上仍是 2026-12-16h，没有动、没有发布。
+
+1. **夜间硬约束只有一份**（`core/model-router.mjs` 的 `nightConstraint`）：时间窗、允许的 provider、宽限 / 强制截止都从**编译后的夜间规则**里取，规则评估（`ModelRouter.nightActive`）和发送前的准入复核（`ProviderRouter.checkAdmission`）不再一个看 `routing_rules`、一个看旧字段。`routing_rules` 里对夜间两条规则只认 `enabled` / `match.timeWindows` / `action` / `switch`（`forceAfterSeconds`，旧写法 `graceSeconds`；`mode`）；写了别的键、两条规则的时间窗不一样、改成两个时间窗 → 整份配置拒绝（热加载保留上一次有效的那份）。配置文件 / 命令行里**显式写了** `night_providers`、里面却没有现在就有的 provider → 启动和热加载都拒绝，夜间规则不会因为名字写错而失效（没显式写、也没有叫 `opencode` 的 provider 的老配置照旧不生效，日志里提示一次）。
+2. **请求资源生命周期**（`core/transport.mjs`）：Buffer 预算的记账单在请求结束时关闭，之后 `add` 直接拒绝、不记账 —— gzip 期间客户端断开时，晚到的压缩副本不再记一笔没人放的账（以前 `buffered` 会一直停在那儿）。代理提前应答而请求体还没收完时（`StreamBody.discard`）：剩下的上传只排空、一块都不留。
+3. **key 池热加载一致性**（入口 `handle`）：key 一律按稳定 `keyId` 到**此刻的那一份**池子里重新找，不认发请求那一刻的实例和下标。拿到并发槽之后、每次真正发送之前都复核：排队 / 退避 / 压缩期间池子重载过、这把 key 被删了 / 停用了 / 被别的请求熔断了 → 不再发，本地重新选一把（这个请求里不再选它）。这把 key 专属的写入（冷却、限额）只在它还在当前池子里时写；session-sticky 不变。
+4. **统一最终发送准入**（`Transport.send` 的 `admitted`，`handle` 和 `forwardPlain` 共用一套判断）：所有异步准备之后、创建 HTTP request 之前同步复核 ① 客户端已取消 ② 最新的夜间硬约束 ③ 这把 key 还在池里、还可用 ④ 真实尝试次数没用完 ⑤ 重试时间预算没用完。被拒的不发、不占真实尝试次数：key 那一项是本地重新选，夜里那项是重算一次意图（每个请求最多一次），其余按现有方式收尾（夜间 503 / 并发 429 / 最后一次真实的上游错误 / 结构化 503 + Retry-After）；每被拒一次这个请求里就少一把可选的 key，不会无限重新选路。第一次正常发送仍不受总预算限制（上传 / 排队各有自己的超时），成功流的生成时间不受限。
+5. **有效应答才确认**（入口 `passThrough` 的 `confirm`）：回探成功、清这把 key 的限额证据、确认会话绑定 / 恢复目标都在同一个点做 —— 非流式要 2xx 且 HTTP 完整结束，流式要一个完整、合法的 `message_start` 事件。回探拿到 HTTP 500、只有响应头、半截 SSE 都**不算**回探成功：不解除熔断、不确认绑定、不清恢复目标。
+6. **提前应答 + `Connection: close`**（入口 `lingerClose`；计划外，新的回归 E04a 暴露的）：请求体还没收完就要应答、而这条连接是客户端要求「回完即关」的 → 应答改成 keep-alive 的。Node 对这类连接是应答一写完就关，客户端还在往里写时带着没读走的数据关连接 = 对端复位，这个应答可能丢（本机 Windows 实测：上传 8 MiB 的途中回 401，300 次里丢 10 次，17d 同样会丢；改成 keep-alive 以后 300 / 300 完整）。发完的由客户端自己关；发到一半不发的由 `upload_idle_timeout_ms` 断开。线上经 frpc（Go ReverseProxy）进来的连接本来就是 keep-alive，不受影响。
+
+**有意识的语义变化（相对 17d）**：① 夜间规则的覆盖范围收紧、显式写错的 `night_providers` 被拒（见 1）；② `clearQuota`（清限额证据）从「2xx 响应头」改到「有效应答」，`count_tokens` 的 2xx 也要等 HTTP 完整结束；回探只有有效应答才算成功（见 5）；③ 代理自己的上传方式被上游拒绝（分块上传回 400 / 411 / 415、gzip 没解开回 400 / 415）时不再把那个响应当成「上游对这个请求的结论」——重发不了（次数 / 预算用完）时回 503 + Retry-After（以前把这个 400 / 411 原样交回）；④ 提前应答的连接处理（见 6）；⑤ build 号 `2026-12-17e`。`strict` 策略和 `compatible` / `aggressive` 的差异只记录、不改（O-01～O-04 继续延期）。
+
+**版本 / 测试 / 快照**：`BUILD = '2026-12-17e'`；新增 E01–E10（`test_release_routing.mjs` G 段 49 项（含自带凭证的回探 E08b–E10b）、`test_resources.mjs` J 段 E03 / E04a / E04b / E04c 7 项）和单测 12 项（`nightConstraint`、预算关闭后不再记账），每一条都先在 17d 快照上跑出 FAIL、再在修复后跑出 PASS；F5 改成三种量法（强制 GC 后的存活堆 / ArrayBuffer 不涨 = 没有真实泄漏；不 GC 的 RSS 只用来排除「随流量线性增长」；数字进日志给 Linux 上核对），没有提高任何阈值。最终候选的完整回归一轮（`run_all.ps1`，940 秒）：十五个套件全部 exit=0 —— chain 31、keys 65、perf 53、recent 125、ajax 44、persist 132、sessions 177 次请求、upstreams、sticky 31、force 63、settings 127、model_switch 113、release_routing 300、resources 125、routing_core 471；`tplcheck.mjs` 26/26；`mirror_local.mjs`（active + persist + live）55 PASS / 0 FAIL。 逐项证据、日志和计数见 `.ai-agents/relay-dashboard/测试套件.md` 的 17e 一节，上线 / 回滚见 `.ai-agents/relay-dashboard/部署与回滚.md` 的 17e 一节。快照 `.ai-agents/relay-dashboard/builds/relay-retry-proxy.2026-12-17e/`（入口 + `core/` 8 个 + `manifest.json`；入口 297,432 字节，SHA256 前 16 位 `C4F0FBA8B7CCBA5A`）。
 
 ## 2026-12-17d：上线阻断项最小修复（并发槽所有权 / 有效应答才确认绑定 / 真实尝试次数；**只在分支 `relay-core-routing`，未发布**）
 

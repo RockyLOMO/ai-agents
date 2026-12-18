@@ -339,6 +339,36 @@ export function compileRules(builtins, overrides, registry) {
   return out;
 }
 
+// ---- 夜间硬约束（2026-12-17e）----
+// 夜间两条规则是成对的：night-limit（约束：这段时间只允许发往哪些 provider）和 night-switch（意图：到了截止就改发夜间模型）。硬约束只有一份 ——
+// 时间窗、允许的 provider、强制截止都只从编译后的 night-limit 规则里读。规则评估（ModelRouter.evaluate）和发送前的准入复核
+//（ProviderRouter.checkAdmission）用的是这一份，不存在"规则里改了时间窗 / provider、准入还按旧字段"的情况。
+// overrides = 配置里 routing_rules 那几条按 id 的覆盖。夜间规则只接受改这几样（别的写法会让"规则评估"和"发送前准入"对不上，整份拒绝）：
+//   enabled；match.timeWindows（只能有一个）；night-limit 的 action.providerIds / type、night-switch 的 action.model / whenUnavailable / type；switch 的截止和 mode
+// fallback = 夜间规则没启用时给页面显示的那一份（按旧字段 night_opencode_* / night_providers / night_model 算的）
+export function nightConstraint(rules, overrides, fallback) {
+  const bad = why => Error('routing_rules：夜间规则' + why);
+  for (const o of Array.isArray(overrides) ? overrides : []) {
+    if (!o || (o.id !== 'night-limit' && o.id !== 'night-switch')) continue;
+    const limit = o.id === 'night-limit';
+    for (const k of Object.keys(o)) if (!['id', 'enabled', 'match', 'action', 'switch'].includes(k)) throw bad(o.id + ' 的 ' + k + ' 不能改（夜间规则只能改 enabled、match.timeWindows、action、switch）');
+    for (const k of Object.keys(o.match || {})) if (k !== 'timeWindows') throw bad('只能按时间窗匹配（' + o.id + '.match 里不能写 ' + k + '）');
+    for (const [k, v] of Object.entries(o.action || {})) {
+      const want = limit ? 'restrictProviders' : 'preferModel';
+      if (k === 'type' ? v !== want : !(limit ? ['providerIds'] : ['model', 'whenUnavailable']).includes(k)) throw bad(o.id + ' 的 action.' + k + (k === 'type' ? ' 只能是 ' + want : ' 不能写（只认 ' + (limit ? 'providerIds' : 'model / whenUnavailable') + '）'));
+    }
+    for (const k of Object.keys(o.switch || {})) if (!['forceAfterSeconds', 'graceSeconds', 'mode'].includes(k)) throw bad(o.id + ' 的 switch.' + k + ' 不能写（夜间规则的截止只有 forceAfterSeconds）');
+  }
+  for (const ph of PHASES) for (const r of rules[ph]) if ((r.id === 'night-limit' || r.id === 'night-switch') && r.phase !== (r.id === 'night-limit' ? 'constraint' : 'intent')) throw bad(r.id + ' 的 phase 不能改');
+  const limit = rules.constraint.find(r => r.id === 'night-limit'), sw = rules.intent.find(r => r.id === 'night-switch');
+  if (!limit?.enabled) return { ...fallback, on: false };
+  if (limit.match.timeWindows.length !== 1) throw bad('只能有一个时间窗');
+  const w = limit.match.timeWindows[0];
+  if (sw?.enabled && (sw.match.timeWindows.length !== 1 || sw.match.timeWindows[0].from !== w.from || sw.match.timeWindows[0].to !== w.to)) throw bad(' night-limit 和 night-switch 的时间窗要写成一样');
+  const g = limit.switch.forceAfterSeconds, hm = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');   // hm = 给页面显示的时段（to 那一分钟算在内，同旧字段的写法）
+  return { on: true, window: w, providers: [...limit.action.providerIds], model: sw?.action.model || fallback.model, graceMs: g * 1000, forceAfterSeconds: g, hm: [hm(w.from), hm((w.to + 1439) % 1440)] };
+}
+
 export class ModelRouter {
   // registry = ModelRegistry；setSnapshot 换上编译好的规则和策略（热加载后整份替换，进行中的请求继续用它开始时那一份）
   constructor({ registry }) { this.registry = registry; this.snapshot = null; }

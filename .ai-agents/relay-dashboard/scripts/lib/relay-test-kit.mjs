@@ -36,6 +36,15 @@ export function withAdminAuth(auth = ADMIN_AUTH) {
   return () => { globalThis.fetch = raw; };
 }
 
+// ---- 量内存用：强制 GC（2026-12-17e）----
+// 代理副本多一个 /__relay_proxy_gc：强制 GC 两遍之后回 process.memoryUsage()（实现见 lib\gc-hook.cjs，只在测试里用 --require 加载，产品代码里没有这个端点）。
+// args 交给 startProxy 的 args；gc(relay) 取一次数
+export const gcHook = dir => {
+  const file = path.join(dir, 'gc-hook.cjs');
+  fs.copyFileSync(new URL('./gc-hook.cjs', import.meta.url), file);
+  return { args: ['--expose-gc', '--require', file], gc: async relay => (await fetch(relay + '/__relay_proxy_gc', { headers: { connection: 'close' } })).json() };
+};
+
 // ---- 临时目录 ----
 // %TEMP%\ai\<当天 YYYYMMDD>\<名字>\run-xxxxxx（环境变量 RELAY_TEST_DIR 可以把"当天"那一层换成别的目录）
 export function tempRoot(name) {

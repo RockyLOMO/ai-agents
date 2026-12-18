@@ -195,6 +195,24 @@
 //   · 会话绑定 / 恢复目标只在确实拿到有效应答之后才确认（passThrough）：非流式等 HTTP 完整结束（res.complete，之前没有 abort / error / 客户端先断开）；
 //     流式等一个被空行完整结束、data 能解析成 type = message_start 的有效事件（end / error 时补 flush 出来的半截事件不算）。只回了 2xx 响应头不算。
 //   · handle 的重试预算只数真正发出去的上游请求（sends）：排队、跳过候选、换 key、发送前被准入拒绝都不占次数；重算 / 重试之后每次再发之前都再看一眼总预算。
+// 2026-12-17e（P1 修复收口 docs/2026-12-18-relay-core-routing-17e-p1-fix-release-plan.md）：修 17d Review 的四项 P1 和"回探 500 被当成回探成功"；core 改了两个模块（transport、model-router）。
+//   · 夜间硬约束只有一份（core/model-router.mjs 的 nightConstraint）：时间窗、允许的 provider、宽限 / 强制截止从编译好的规则里取，ModelRouter 和
+//     ProviderRouter.checkAdmission 不再各看各的。routing_rules 里对夜间两条规则只认 enabled / match.timeWindows / action / switch（forceAfterSeconds、
+//     graceSeconds、mode），写别的、两条规则的时间窗不一样、改成两个窗口 → 整份配置拒绝（热加载保留上一次有效的那份）。配置文件 / 命令行里显式写了
+//     night_providers、里面却没有现在就有的 provider → 启动 / 热加载都拒绝，夜间规则不会因为名字写错而失效；没显式写、也没有叫 opencode 的 provider 的
+//     老配置照旧不生效，日志里提示一次。
+//   · 统一最终准入（Transport.send 的 admitted，handle 和 forwardPlain 共用一套判断）：所有异步准备之后、创建 HTTP request 之前同步复核 ① 客户端已取消
+//     ② 最新的夜间硬约束 ③ 这把 key 还在当前的池子里、还可用 ④ 真实尝试次数没用完 ⑤ 重试时间预算没用完。被拒的不发、不占真实尝试次数：key 那一项是
+//     本地重新选 key（这把 key 在这个请求里不再选），夜里那项是重算一次意图（每个请求最多一次），其余回结构化 503 + Retry-After —— 不会无限重新选路。
+//   · KeyPool 热加载一致性：key 按稳定 keyId 认；拿到并发槽之后、每次发送前都按当前池子重新找这把 key（排队 / 退避 / 压缩期间池子重载过、这把 key 被删了 /
+//     停用了 / 被熔断了 → 不再发）；它专属的写入（冷却 / 限额）只在这把 key 还在当前池子里时写。session-sticky 不变。
+//   · 有效应答才确认（passThrough 的 confirm）：回探成功、清限额证据、确认会话绑定 / 恢复目标都在同一个点做 —— 非流式要 2xx 且 HTTP 完整结束，
+//     流式要一个完整、合法的 message_start 事件；HTTP 500、只有响应头、半截 SSE 都不算回探成功。
+//   · 请求资源生命周期（core/transport.mjs）：预算 release 之后关闭（之后的 add 直接拒绝、不记账、不计数）—— gzip 期间客户端取消时压缩副本不再漏账；
+//     代理提前应答而请求体还没收完 → StreamBody.discard：剩下的上传只排空、一块都不留。
+//   · 提前应答 + Connection: close（入口的 lingerClose）：请求体没收完就要应答、而这条连接是客户端要求"回完即关"的 → 应答改成 keep-alive 的。Node 对这类
+//     连接是应答一写完就关，客户端还在往里写时带着没读走的数据关连接 = 对端复位，这个应答可能丢（本机 Windows 实测：上传 8 MiB 的途中回 401，
+//     300 次丢 10 次，17d 同样会丢）；改完 300 / 300 完整。发完的由客户端自己关，发到一半不发的由 upload_idle_timeout_ms 断开。
 // =====================================================================================================================
 import http from 'node:http';
 import fs from 'node:fs';
@@ -202,7 +220,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseCli, validateConfig, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS } from './core/config-store.mjs';
-import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM } from './core/model-router.mjs';
+import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM } from './core/model-router.mjs';
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
@@ -212,7 +230,7 @@ import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-17d';
+const BUILD = '2026-12-17e';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -315,6 +333,10 @@ function compile(c, reg = registryFor(c)) {
   Object.assign(chains, fb);
   const nightWindow = legacyWindow(n.night_opencode_from, n.night_opencode_to);
   const nightProviders = n.night_providers.filter(p => reg.hasProvider(p));   // 没有叫这些名字的 provider 时夜间规则不生效
+  // 2026-12-17e：night_providers 在配置文件 / 命令行里显式写了、里面却没有现在就有的 provider（名字写错了，或者新加的 provider 还没重启）→ 整份拒绝，
+  // 不能悄悄把名单滤空、让夜间规则"不生效"。夜间规则明确关着的时候不拦（本来就不生效）
+  const unknownNight = c.night_providers === undefined || c.night_providers === null ? [] : n.night_providers.filter(p => !reg.hasProvider(p));
+  if (unknownNight.length && n.night_opencode_enabled) throw Error('invalid night_providers（没有叫这些名字的 provider：' + unknownNight.join('、') + '）。夜间规则不会因为名单写错而失效：名字要是现在就有的 provider（新加的要重启代理之后才认），或者把 night_opencode_enabled 明确设成 false');
   const nightModel = canon(n.night_model || reg.providers.get(nightProviders[0])?.spec?.models?.[0] || FLASH);
   // 夜间的强制截止只有一个值：routing_rules 里显式写了 night-limit / night-switch 的 switch.forceAfterSeconds（旧写法 graceSeconds）就以它为准、两条夜间规则都用它；
   // 两条都写了而且不一样 = 配置冲突，整份拒绝；都没写 = 旧的 night_switch_grace_seconds
@@ -325,11 +347,14 @@ function compile(c, reg = registryFor(c)) {
   const rules = compileRules(builtinRules(n, { nightWindow, nightProviders, nightModel, grace }), n.routing_rules, reg);
   if (!Number.isInteger(grace) || grace < 0 || grace > 600) throw Error('routing_rules：夜间规则的 switch.forceAfterSeconds 要是 0 ~ 600 之间的整数（夜间必须有一个硬截止，不接受 null）');
   const peakRule = rules.intent.find(r => r.id === 'weekday-peak');   // 高峰分流的空闲门槛以规则里的为准：routing_rules 里显式写了 weekday-peak 的 switch.idleMinutes 就盖过旧的 claude_session_idle_minutes   // 旧字段只在这里编译一次；routing_rules 按 id 归并覆盖
+  // 夜间硬约束只从编译后的 night-limit 规则里读（2026-12-17e）：规则评估和发送前的准入复核（ProviderRouter.checkAdmission）用的是同一份时间窗 / provider / 截止
+  const night = nightConstraint(rules, n.routing_rules, { window: nightWindow, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] });
+  if (n.night_opencode_enabled && !night.on && !nightProviders.length) n.warnings.push('夜间规则开着，但没有叫 ' + n.night_providers.join('、') + ' 的 provider，夜间规则不生效（night_providers 没写时默认找叫 opencode 的 model_upstreams；新加的 provider 要重启代理之后才认）');   // 没有显式写 night_providers、也没有这个 provider 的老配置：照旧不生效，但说一声
   return {
     generation: ++GEN, raw: n, warnings: n.warnings,
     routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes: peakRule ? peakRule.switch.idleMinutes ?? 0 : n.claude_session_idle_minutes, policy: n.model_switch_policy,
     fallbacks: fb, chains, rules,
-    night: { on: n.night_opencode_enabled && nightProviders.length > 0, window: nightWindow, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] },
+    night,                                                   // { on, window, providers, model, graceMs, forceAfterSeconds, hm }：规则没启用时是旧字段那一份（给页面显示）+ on = false
     REFRESH_S: n.recent_refresh_s, RECENT_MAX: n.recent_page_count, RECENT_USER: n.recent_page_user, RECENT_HASH: n.recent_page_pass_sha256,
     SESSION_MAX: n.session_max, SESSION_TTL_MS: n.session_ttl_minutes * 60000,
     FB_PATTERN: n.FB_PATTERN, KEY_PATTERN: n.KEY_PATTERN, FB_COOLDOWN_MS: n.fallback_cooldown_ms, WAITS: n.retry_waits_ms,
@@ -569,7 +594,21 @@ const streamable = req => SNAP.STREAM && SNAP.GZIP_LEVEL && (registry.byModel.si
   && Number(req.headers['content-length']) >= Math.max(1, SNAP.GZIP_MIN) && /json/i.test(String(req.headers['content-type'] || '')) && !req.headers['content-encoding'] && !req.headers.expect;
 const NEXT_RESERVE_MS = 10000;                           // 并发限流的本地退避要给下一层候选留的时间（至少 1 次尝试 + 这么多毫秒，见 handle 的 concurrent 分支）
 const errorBody = (type, message) => ({ type: 'error', error: { type, message } });
+// 代理要提前应答了、而客户端的请求体还没收完（2026-12-17e）：剩下的上传只排空、一块都不留、不再记账（StreamBody.discard）。
+// 代理自己生成的应答（replyJson）和原样交回的上游错误（passError）都从这里走；onRequestError 的那几种（413 / 408 / 预算）收请求体的那一层已经自己排空了
+const dropUpload = clientRes => { try { clientRes.req?.trace?.live?.discard(); } catch { /* ignore */ } };
+// 同样的场合（请求体还没收完就要应答），而这条连接是客户端要求"回完即关"的（Connection: close）：应答改成 keep-alive 的，不急着关（2026-12-17e）。
+// Node 对这类连接是应答一写完就关；客户端还在往里写，带着没读走的数据关连接 = 对端复位，它手里这个应答可能就丢了（本机 Windows 实测：上传 8 MiB 的途中
+// 回 401，300 次里 10 次客户端只拿到 ECONNRESET）。改成 keep-alive 以后连接留到客户端发完、自己来关（发了 Connection: close 的客户端读完应答就关）；
+// 上传卡住不发的，由 drainRest 到 upload_idle_timeout_ms 断开。只对"声明了请求体、而且还没收完"的请求生效，没带请求体的请求照旧回完即关
+const lingerClose = clientRes => {
+  const req = clientRes.req;
+  if (!req || clientRes.headersSent || clientRes.destroyed || clientRes.shouldKeepAlive || req.readableEnded) return;
+  if (!(Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'] !== undefined)) return;
+  clientRes.shouldKeepAlive = true;
+};
 function replyJson(clientRes, status, body, headers = {}) {   // 代理自己生成的应答（结构化错误 / 过载）
+  dropUpload(clientRes); lingerClose(clientRes);
   if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
   clientRes.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD, ...headers });
   clientRes.end(JSON.stringify(body));
@@ -584,6 +623,7 @@ function concurrentReply(clientRes, retryAfterS, text = '', tr = null) {   // �
   return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit still hit after local retries (relay-retry-proxy).'), { 'retry-after': String(retryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
 }
 function passError(clientRes, e, tr, extra) {              // 把上游的错误响应原样交还客户端（已经读完上游 body；解开过 gzip 的不再带 content-encoding）。extra = 上游没带时补上的响应头（如 Retry-After）
+  dropUpload(clientRes); lingerClose(clientRes);
   if (tr && e.status >= 400 && e.body) tr.errMsg = quotaMsg(errTextOf(e), redact);
   if (isConcurrentErr(e)) return concurrentReply(clientRes, SNAP.retry.finalRetryAfterS, errTextOf(e), null);
   if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
@@ -599,10 +639,12 @@ function recordQuota(pool, k, model, kind, body, idx = -1) {   // 记进"额度�
 const tail4 = label => label.slice(label.lastIndexOf('(') + 2, -1);
 const OWN = '(own)';                              // 不经池子、用客户端自带凭证成功的那一类（JSON 里不能拿空字符串当名字）   // "#1(…TOK4)" → "TOK4"
 
-// 正常透传（含 SSE 流式）：并发槽持有到响应流结束。x = { req, res, status, model, via, providerId, key, keyIdx, probing, pool, isMsg, sends, finish, tag, bind, tr, lv: lv(model) }
+// 正常透传（含 SSE 流式）：并发槽持有到响应流结束。x = { req, res, status, model, via, providerId, key, probing, live(): { pool, keyIdx }（此刻的池子和这把 key 在里面的下标；客户端自带凭证的请求 key 为空、下标 NO_KEY）, isMsg, sends, finish, tag, bind, tr, lv: lv(model) }
 // 会话绑定 / 恢复目标只在确实拿到有效应答之后才确认（2026-12-17d R-02）：非流式要等 HTTP 完整结束（res.complete，而且此前没有 abort / error / 客户端先断开）；
 // 流式要等到一个被空行完整结束、data 能解析成 type = message_start 的有效事件（sseDecoder 在 end / error 时补 flush 出来的半截事件不算）。
 // 只收到 2xx 响应头不算：之后断流 / 出错 / 客户端先断开的，实际绑定、gen、恢复目标都保持原样，也不重放（已经输出过了）
+// 2026-12-17e：回探成功、清限额证据也走同一个确认点（confirm）—— 回探拿到 500 / 不完整的流不算成功。非 /v1/messages 的应答（count_tokens、非 Anthropic 请求）
+// 同样等 HTTP 完整结束（它们没有绑定回调，这里只关系到"清这把 key 的限额证据"）
 const validStart = (ev, d) => {                               // 一个完整事件是不是有效的 message_start：event 名（有的话）必须是 message_start；data 要能解析成 JSON、type === 'message_start'、message 是非 null 的对象（不要求 id / usage）
   if (ev && ev !== 'message_start') return false;
   let j; try { j = JSON.parse(d); } catch { return false; }
@@ -610,11 +652,18 @@ const validStart = (ev, d) => {                               // 一个完整事
 };
 function passThrough(clientReq, clientRes, x) {
   const { req, res, status, tr } = x;
-  if (x.probing) x.pool.probeSuccess(x.keyIdx, x.model, x.lv);   // 回探成功：这个 key × 模型恢复可用，之后的请求直接用它（切回优先级更高的模型）
-  let pendingBind = status >= 200 && status < 300 && x.bind ? x.bind : null;   // 待确认的绑定（+ 恢复提交）：非流式等 HTTP 完整结束，流式等有效的 message_start 事件
-  let events = true;                                          // 流式应答还在正常收事件；end / error 时补 flush 出来的事件不能再确认绑定
-  const bindNow = () => { if (pendingBind) { const f = pendingBind; pendingBind = null; try { f(); } catch { /* 统计 / 绑定失败不影响转发 */ } } };
-  const dropBind = () => { pendingBind = null; };            // 这次应答不算数：实际绑定、gen、恢复目标都保持原样
+  const ok = status >= 200 && status < 300;
+  let confirmed = false;                                      // 这次应答已经确认过是"有效应答"（只确认一次）
+  let pending = x.isMsg && ok && !!x.bind, events = true;     // /v1/messages：绑定等有效应答（非流式等 HTTP 完整结束，流式等有效的 message_start 事件）；流式应答还在正常收事件时 end / error 补 flush 出来的事件不能再确认
+  const confirm = () => {                                     // 统一的有效应答确认（2026-12-17e）：回探成功（解除这把 key × 模型的熔断）、清这把 key 的限额证据、确认会话绑定 / 恢复提交 —— 只在这里做，拿到有效应答之前一样都不做（和这个请求有没有会话绑定无关）
+    if (confirmed || !ok) return;                             // 不是 2xx：回探不算成功（500 也原样交给客户端），绑定和恢复目标都不动
+    confirmed = true;
+    const { pool, keyIdx } = x.live();                      // 这期间 key 池可能热加载过：按稳定 ID 到此刻的那一份池子里找这把 key（已经被删掉的就不记）
+    if (x.probing && (!x.key || keyIdx >= 0)) pool.probeSuccess(keyIdx, x.model, x.lv);   // 回探成功：解除这把 key × 模型的冷却和整级的冷却。客户端自带凭证的回探（key 为空、下标 NO_KEY）也要解除整级冷却（test_chain D7 / D8）
+    if (x.key && keyIdx >= 0) pool.clearQuota(keyIdx, x.model);
+    if (pending) { pending = false; const f = x.bind; x.bind = null; try { f(); } catch { /* 统计 / 绑定失败不影响转发 */ } }
+  };
+  const dropBind = () => { pending = false; };               // 这次应答不算数：实际绑定、gen、恢复目标都保持原样
   const outHeaders = transport.filterHeaders(res.headers, false);
   if (x.via) outHeaders['x-relay-proxy-model'] = x.model;
   if (x.key) outHeaders['x-relay-proxy-key'] = x.key.tag;  // 只有序号和末 4 位，而且必须是 ASCII（头里不能有非 Latin-1 字符）
@@ -627,7 +676,7 @@ function passThrough(clientReq, clientRes, x) {
   let usage = null, outcome = null, push = null;
   if (x.isMsg && status >= 200 && status < 300) {          // /v1/messages 2xx：顺手从响应流里读 token 用量、看是正常结束还是 error / 断流（都只看不动，转发的是原字节）
     usage = new UsageTracker();
-    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (events && pendingBind && validStart(ev, d)) bindNow(); }); }   // 完整（空行结束）的有效 message_start：立刻确认绑定，不用等 message_stop
+    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (events && validStart(ev, d)) confirm(); }); }   // 完整（空行结束）的有效 message_start：立刻确认（回探成功 / 清限额证据 / 绑定），不用等 message_stop
   } else if (x.isMsg && status >= 400) { tr.errBufs = []; tr.errLen = 0; res.on('data', c => { if (tr.errLen < 4096) { tr.errBufs.push(c); tr.errLen += c.length; } }); }   // 4xx / 5xx：顺手收前 4KB 报错原文供日志和页面点击查看
   res.on('data', c => { if (usage) { usage.push(c); if (push) push(c); } });
   res.on('aborted', dropBind);                             // 上游的应答没发完就断了：这次不算有效应答
@@ -635,11 +684,12 @@ function passThrough(clientReq, clientRes, x) {
     tr.endAt = Date.now();
     if (usage) { tr.tok = usage.tok; tr.firstTokAt = usage.firstTokAt || 0; }
     if (push) { events = false; push.end(); }               // 先停止"事件可以确认绑定"再补 flush（统计照旧）：没有空行结束的半截事件不算有效的 message_start
-    else if (pendingBind) { if (res.complete && !clientRes.destroyed) bindNow(); else dropBind(); }   // 非流式：HTTP 完整结束才确认（在释放槽 / 收尾之前）
+    else if (ok && res.complete && !clientRes.destroyed) confirm();   // 非流式（含 count_tokens、非 Anthropic 请求）：HTTP 完整结束才算有效应答（在释放槽 / 收尾之前）；中断的不算（pending 留给 dropBind 清）
+    else pending = false;
     tr.outcome = outcome ? (outcome.error ? 'error' : outcome.complete ? 'complete' : 'incomplete') : status < 300 ? 'complete' : '';
     if (tr.errBufs?.length) { tr.errMsg = quotaMsg(Buffer.concat(tr.errBufs, Math.min(tr.errLen, 4096)).toString('utf8'), redact); tr.errBufs = null; }
     x.finish();
-    log(`${status} ${clientReq.method} ${clientReq.url} ${Date.now() - tr.t0}ms${x.tag()}${x.probing ? '(回探成功)' : ''}${x.sends > 1 ? `(含重试${x.sends - 1}次)` : ''}${perfTag(tr)}${status >= 400 && tr.errMsg ? ` err=「${tr.errMsg.slice(0, 120)}」` : ''} inFlight=${transport.inFlight} queued=${transport.queued}`);
+    log(`${status} ${clientReq.method} ${clientReq.url} ${Date.now() - tr.t0}ms${x.tag()}${x.probing ? (confirmed ? '(回探成功)' : '(回探未成功)') : ''}${x.sends > 1 ? `(含重试${x.sends - 1}次)` : ''}${perfTag(tr)}${status >= 400 && tr.errMsg ? ` err=「${tr.errMsg.slice(0, 120)}」` : ''} inFlight=${transport.inFlight} queued=${transport.queued}`);
   });
   res.on('error', e => {                                    // 上游的流中途断了（连接被掐、空闲超时）：应答已经开始（200），重放不了，把断开原样交给客户端；客户端还在的话这次记成"不完整"
     tr.endAt = Date.now();
@@ -674,12 +724,18 @@ async function forwardPlain(clientReq, clientRes, body) {
       if (!primaryAdmitted()) { finish(); return nightBlock(); }
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter('anthropic').authHeaders('anthropic', true, headers, null);
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted: primaryAdmitted }, tr);
+      const admitted = () => {                             // 统一最终准入（同 handle，2026-12-17e）：Transport.send 在异步 gzip 之后、创建 request 之前同步调用；返回 '' = 可以发，否则是原因
+        if (!primaryAdmitted()) return 'night';
+        if (sends + 1 > snap.retry.maxAttempts) return 'attempts';          // 这时 sends 还没把这一次算进去
+        if (sends && Date.now() - t0 > snap.retry.budgetMs) return 'budget';   // 第一次发送不受总时长限制（上传 / 排队各有自己的超时），重发的才看
+        return '';
+      };
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr);
       sends++;
       const status = res.statusCode;
       if (!(status === 403 || (req.gzipped && (status === 400 || status === 415)))) {       // 其余状态（含真鉴权 403、SSE）原样透传
         clientRes.setHeader('x-relay-proxy-upstream', dest.name);
-        return passThrough(clientReq, clientRes, { req, res, status, model: '', via: '', providerId: dest.name, key: null, probing: false, pool: null, isMsg: false, sends, finish, tag: () => '', tr });
+        return passThrough(clientReq, clientRes, { req, res, status, model: '', via: '', providerId: dest.name, key: null, probing: false, live: () => ({ pool: null, keyIdx: NO_KEY }), isMsg: false, sends, finish, tag: () => '', tr });
       }
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: true });
       finish();                                           // 错误响应已收完，连接结束
@@ -704,7 +760,11 @@ async function forwardPlain(clientReq, clientRes, body) {
     } catch (e) {
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed) return;
-      if (e instanceof TransportError && e.code === 'admission-denied') return nightBlock();
+      if (e instanceof TransportError && e.code === 'admission-denied') {   // 统一最终准入没有通过（这次一个字节都没发）
+        if (e.reason === 'night') return nightBlock();
+        if (e.reason !== 'client') { log(`重试${e.reason === 'attempts' ? '次数' : '预算'}用完，不再重试 ${clientReq.url}`); break; }   // 次数 / 总时长用完：按循环走完的收尾（有上游错误原样交回，否则 429）
+        return;
+      }
       if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {
         log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
@@ -802,6 +862,7 @@ async function handle(clientReq, clientRes, rawBody) {
   const quotaGaveUp = new Set();                          // 这个请求因为额度错误放弃了的模型（放弃之后才轮到"只在这种情况下才用"的兜底，见规则的 match.failureKinds）
   const yielded = new Set();                              // 意图那一层在这个请求里因为别的失败放弃过（现在只有"并发限流退避耗尽"）：只在这种失败之后才用的兜底这时才算数
   const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
+  const shunned = new Set();                              // 发送前发现已经不可用 / 被删掉的 key 的稳定 ID：这个请求里不再选它（2026-12-17e）。每被拒一次就少一把可选的，所以"本地重新选 key"的次数是有限的
   let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
   let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '';   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403（它不能原样交回客户端）
   const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
@@ -943,7 +1004,7 @@ async function handle(clientReq, clientRes, rawBody) {
         }   // 夜间硬准入：这个 provider 此刻不能发
         const pool = poolOf(u.t.providerId), pooled = pooledFor(u);
         const probes = u.lv === levels[0] && decision.intentRuleId === 'weekday-peak' ? Math.max(snap.KEY_PROBES, pool.KEYS.length) : snap.KEY_PROBES;   // 时段分流最多检查一轮活动池，仍受总探测时长限制
-        const avail = u.done ? [] : pool.candidates(model, pooled, now, lv(model));   // 这一层这个 provider 现在可用的 key；本请求已放弃它的视为没有
+        const avail = u.done ? [] : pool.candidates(model, pooled, now, lv(model)).filter(i => i < 0 || !shunned.has(pool.KEYS[i].id));   // 这一层这个 provider 现在可用的 key（本请求已放弃的、发送前被发现不可用的，都视为没有）；本请求已放弃它的视为没有
         if (avail.length && u.fails < probes) {           // 本请求在这一层的试 key 额度用完就不再选
           keyIdx = pool.choose(model, avail, binding && binding.model === model && binding.providerId === u.t.providerId ? binding : null, now);
           key = keyIdx !== null && keyIdx >= 0 ? pool.KEYS[keyIdx] : null;
@@ -963,12 +1024,18 @@ async function handle(clientReq, clientRes, rawBody) {
       }
     }
     haveKey = false;
-    const u = units[ui], model = u.t.logicalModel, providerId = u.t.providerId, dest = transport.endpoint(providerId), pool = poolOf(providerId), pooled = pooledFor(u);
+    const u = units[ui], model = u.t.logicalModel, providerId = u.t.providerId, dest = transport.endpoint(providerId), home = poolOf(providerId), pooled = pooledFor(u);
     if (probeChain) { probeChain = false; probing = true; }   // 回探失败后换下一把 key 接着探（同一条回探链）：这一次仍然算回探，不受"它还在熔断"的限制
     via = u.lv === levels[0] ? '' : model;                 // via 非空 = 本次请求已改用兜底模型
     tr.upstream = providerId;                              // 这条记录算在哪个上游头上（没等到 2xx 就被换掉的尝试也要有：页面的色条、统计都按它）
+    let pool = home;                                       // pool = 读 / 记这把 key 状态用的"此刻的那一份池子"（key 池可能在这个请求排队 / 等请求体 / 压缩的期间热加载过 → 每次 await 之后 resync()）；home = 选 key、登记回探时的那一份
+    // 2026-12-17e：key 的状态一律按稳定 ID 到"此刻的那一份池子"里重新找，不认发请求那一刻的实例和下标。返回这把 key 在当前池里的下标；
+    // 走池子的请求 < 0 = 已经不在池里（删掉 / 停用了）；不走池子的请求（客户端自带凭证）一直是 NO_KEY
+    const resync = () => { pool = poolOf(providerId); return key ? pool.indexOf(key.id) : pooled ? -1 : NO_KEY; };
+    const gone = () => pooled && !!key && keyIdx < 0;      // 这把 key 已经不在当前池里：冷却 / 限额这些不往池子里写（下标是 -1，写了也没人读）
+    let prevSentOnce = false, prevAttempted = false, prevSentAt;   // 这一次发送之前的几个状态（发送前被准入拒绝时要原样退回去）
     let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
-    const finish = () => { if (!released) { released = true; active.delete(tr); if (probing) pool.probeDone(model); if (slot) transport.release(dest); } };
+    const finish = () => { if (!released) { released = true; active.delete(tr); if (probing) home.probeDone(model); if (slot) transport.release(dest); } };
     try {
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
       slot = true;
@@ -980,7 +1047,10 @@ async function handle(clientReq, clientRes, rawBody) {
         if (r === 'replied') return;
         u.done = true; ui++; continue;
       }   // 排队的这段时间里可能过了夜间截止
-      if (pooled && key && !probing && !pool.usable(pool.indexOf(key.id), model, Date.now())) { finish(); continue; }   // 排队的时候别的请求把它熔断了：重新选
+      keyIdx = resync();                                    // 排队 / 等请求体的这段时间里 key 池可能热加载过：按稳定 ID 到当前池里重新找这把 key
+      if (pooled && key && (keyIdx < 0 || (!probing && !pool.usable(keyIdx, model, Date.now())))) {   // 排队期间它被删掉 / 停用了，或者别的请求把它熔断了：不再用它发，重新选（回探本来就用熔断中的 key，只看它还在不在；2026-12-17e）
+        finish(); shunned.add(key.id); log(`key ${key.label} ${keyIdx < 0 ? '已经不在 key 池里' : '排队期间被熔断'}，不再用它发送，重新选 ${clientReq.url}`); continue;
+      }
       const sentAt = Date.now();
       tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.keyRaw = key?.key || ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : ''; tr.caps = u.t.caps;   // 这次发往上游用的是哪个 key 和它在中转的分组（页面要显示；key 池随时可能热加载，所以记字符串；keyRaw 只在内存里用来结束时补查 keyInfo，绝不进 RECENT / 日志）
       if (!tr.sentAt) tr.sentAt = sentAt;
@@ -999,18 +1069,27 @@ async function handle(clientReq, clientRes, rawBody) {
       if (clientRes.destroyed || clientReq.uploadFailed) { finish(); return; }   // 客户端断开了，或上传中途出了问题（入口已经应答了）
       if (round > 0 && Date.now() - t0 > snap.retry.budgetMs) { finish(); if (await budgetOut()) return; continue; }   // 重算 / 重试之后总预算已经用完：发之前再查一次（排队、退避、收请求体都可能花掉时间），不再发
       if (isMsg) active.add(tr);
-      const prevSentOnce = sentOnce, prevAttempted = attempted, prevSentAt = tr.sentAt;
+      prevSentOnce = sentOnce; prevAttempted = attempted; prevSentAt = tr.sentAt;
       sentOnce = true;                                    // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter(u.t.adapterId).authHeaders(u.t.adapterId, dest === primary, headers, key ? key.key : null);
       if (u.t.wireModel !== requestedRaw) clientRes.setHeader('x-relay-proxy-model', model);
       clientRes.setHeader('x-relay-proxy-upstream', providerId);
       attempted = true; sends++;                           // 这次发送先记上（同 16h：排队之后就算"打过上游"）：连不上 / 被对端掐断也是一次真实的尝试（attempts、日志里的"含重试 N 次"都算它）
-      const admitted = () => providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok;   // 最后一个 await 之后、真正创建 request 前的同步复核（读最新 SNAP）
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr).catch(e => { if (e instanceof TransportError && (e.code === 'budget' || e.code === 'admission-denied')) sends--; if (e instanceof TransportError && e.code === 'admission-denied') { sentOnce = prevSentOnce; attempted = prevAttempted; tr.sentAt = prevSentAt; } throw e; });   // 发之前就在本地被拒（压缩副本超出缓冲预算 / 准入拒绝）的不算
+      // 统一最终准入（2026-12-17e）：Transport.send 在所有异步准备（排队之后的请求体、异步 gzip）都完成、真正创建 request 之前同步调用，每个 await 之后都来一遍。
+      // 返回 '' = 可以发；否则是原因：client（客户端已经取消）/ night（最新的夜间硬约束不准发）/ key（这把 key 已经不可用或被删）/ attempts（真实尝试次数用完）/ budget（重试总时长用完）
+      const admitted = () => {
+        if (clientRes.destroyed || clientReq.uploadFailed) return 'client';
+        if (!providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok) return 'night';
+        if (pooled && key) { const p = poolOf(providerId), i = p.indexOf(key.id); if (i < 0 || (!probing && !p.usable(i, model, Date.now()))) return 'key'; }   // 每次真正发送前都查最新的那一份 key 池
+        if (sends > snap.retry.maxAttempts) return 'attempts';          // 这时 sends 已经把这一次算进去了
+        if (round > 0 && Date.now() - t0 > snap.retry.budgetMs) return 'budget';   // 第一次正常发送不受总预算限制（上传 / 排队各有自己的超时，同 17d）；成功流的生成时间不受限（这里只在创建 request 之前）
+        return '';
+      };
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr).catch(e => { if (e instanceof TransportError && e.code === 'budget') sends--; throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
+      keyIdx = resync();                                    // 发送期间（异步 gzip）key 池可能又热加载过：结果要记到当前池里的同一把 key 上
       attempted = true; tr.attempts = sends;
       if (!tr.firstHead) tr.firstHead = Date.now();
-      if (pooled && key && res.statusCode >= 200 && res.statusCode < 300) pool.clearQuota(keyIdx, model);
       const status = res.statusCode, at = Date.now();
       const needBody = status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415));
       const bind = tracked ? () => {                        // 确实拿到有效应答才确认会话绑定（非流式 = HTTP 完整结束；SSE = 完整有效的 message_start 事件，见 passThrough）；恢复提交也走这里（generation / CAS）
@@ -1022,9 +1101,10 @@ async function handle(clientReq, clientRes, rawBody) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
       } : null;
-      if (!needBody) return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, keyIdx, probing, pool, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）
+      if (!needBody) return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, probing, live: () => { const p = poolOf(providerId); return { pool: p, keyIdx: key ? p.indexOf(key.id) : pooled ? -1 : NO_KEY }; }, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）；回探成功 / 清限额证据 / 确认绑定都在它拿到有效应答的时候做（live() = 那一刻的池子和这把 key 的下标）
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: true });   // 错误应答：有界读完再分类
       finish();                                           // 错误响应已收完，并发槽放掉
+      keyIdx = resync();                                    // 读错误应答的这段时间里 key 池也可能热加载过
       const dec = transport.decodeBody(res.headers, raw), errText = dec.body.toString('utf8');
       lastErr = { status, headers: res.headers, body: dec.body, decoded: dec.decoded }; lastErrConcurrent = false;
       pool.rememberError(model, status, res.headers, dec.body);
@@ -1060,14 +1140,14 @@ async function handle(clientReq, clientRes, rawBody) {
       }
       if (f.kind === 'key') {                             // 这个 key 自身的问题（被封禁 / 额度用尽 / 分组下没有这个模型 / 令牌没开这个模型…）：熔断它，同一个请求换下一个 key 重发
         if (f.quotaRecord) recordQuota(pool, key, model, 'key', errText, keyIdx);
-        if (f.keyOnly) pool.pairCool.set(pairKey(keyIdx, model), f.until); else pool.keyCool.set(keyIdx, f.until);
-        if (f.quotaEvidence) pool.noteQuota(keyIdx, model, f.until, true);
+        if (!gone()) { if (f.keyOnly) pool.pairCool.set(pairKey(keyIdx, model), f.until); else pool.keyCool.set(keyIdx, f.until); }   // 这把 key 已经被删掉了就不往池子里写（gone）
+        if (f.quotaEvidence && !gone()) pool.noteQuota(keyIdx, model, f.until, true);
         tr.reason = f.reason; tr.switches++;
         log(`key 切换 ${key.label}：上游 403「${logError(errText, redact)}」；${mins(f.until - at)}内${f.keyOnly ? `不用它请求 ${model}` : '不使用它'}`);
         continue;
       }
       if (f.kind === 'key-invalid') {                     // 401 = key 无效 / 过期：这个 key 对所有模型都不用了，同一个请求换下一个 key 重发
-        pool.keyCool.set(keyIdx, f.until);
+        if (!gone()) pool.keyCool.set(keyIdx, f.until);
         tr.reason = f.reason; tr.switches++;
         log(`key 切换 ${key.label}：上游 401「${logError(errText, redact)}」；${mins(f.until - at)}内不使用它`);
         continue;
@@ -1089,15 +1169,14 @@ async function handle(clientReq, clientRes, rawBody) {
       }
       if (f.kind === 'key-limit') {                       // 中转侧对这个 key / 用户的频率或额度限制：换 key 就能解决，不算"模型的额度用尽"
         if (f.quotaRecord) recordQuota(pool, key, model, 'key', errText, keyIdx);
-        pool.keyCool.set(keyIdx, f.until); pool.noteQuota(keyIdx, model, f.until, true);
+        if (!gone()) { pool.keyCool.set(keyIdx, f.until); pool.noteQuota(keyIdx, model, f.until, true); }
         tr.reason = f.reason; tr.switches++;
         log(`key 切换 ${key.label}：上游 429「${logError(errText, redact)}」；${mins(f.until - at)}内不使用它`);
         continue;
       }
       if (f.kind === 'model-quota') {                     // 额度类错误：熔断"这个 key × 这个模型"，同一个请求先换一个 key 试，不行再换模型（429 表示请求未被处理，重发没有副作用）
         recordQuota(pool, pooled ? key : null, model, 'quota', errText, keyIdx);
-        pool.pairCool.set(pairKey(keyIdx, model), f.until);
-        if (pooled) pool.noteQuota(keyIdx, model, f.until, false);
+        if (!gone()) { pool.pairCool.set(pairKey(keyIdx, model), f.until); if (pooled) pool.noteQuota(keyIdx, model, f.until, false); }
         tr.reason = f.reason; u.fails++; u.failMs += Date.now() - sentAt;
         const probes = u.lv === levels[0] && decision.intentRuleId === 'weekday-peak' ? Math.max(snap.KEY_PROBES, pool.KEYS.length) : snap.KEY_PROBES;
         if (pooled && u.fails < probes && u.failMs < snap.KEY_PROBE_BUDGET_MS) {   // 失败回得快（多半是这个 key 自己的限额）就在这个模型上多试几个 key；回得慢就尽快换下一级模型
@@ -1119,12 +1198,14 @@ async function handle(clientReq, clientRes, rawBody) {
       }
       if (req.streamed && (status === 400 || status === 411 || status === 415) && RE.streamReject.test(errText)) {   // 我们是分块上传（不带 Content-Length）的，上游这次没收：同一个请求改回"收完再发"重发，10 分钟内不再边收边发
         dest.streamUntil = Date.now() + 10 * 60e3;
+        lastErr = null;                                  // 这次被拒是代理自己的上传方式造成的、代理正要换一种方式重发：不算上游对这个请求的结论。重发不了（次数 / 预算用完）时也不把它交回客户端，按 503 + Retry-After 收尾（2026-12-17e）
         tr.reason = '中转不收分块上传，改收完再发';
         log(`中转没收分块上传的请求体（${status}「${logError(errText, redact)}」），改用整份重发 ${clientReq.url}${tag()}；10 分钟内不再边收边发`);
         haveKey = true; continue;
       }
       if (req.gzipped && (status === 400 || status === 415) && RE.gzipReject.test(errText)) {   // 我们把请求体 gzip 了，而上游这次没解开：同一个请求改用不压缩重发，10 分钟内不再压缩
         dest.gzipUntil = Date.now() + 10 * 60e3;
+        lastErr = null;                                  // 同上：代理自己的压缩被拒、正要不压缩重发，不算上游的结论
         tr.reason = '中转没解开 gzip，改不压缩重发';
         log(`中转没解开 gzip 压缩的请求体（${status}「${logError(errText, redact)}」），改用不压缩重发 ${clientReq.url}${tag()}；10 分钟内不再压缩`);
         haveKey = true; continue;
@@ -1134,9 +1215,15 @@ async function handle(clientReq, clientRes, rawBody) {
     } catch (e) {
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端在发请求体的途中 / 排队 / 等重试时就断了，或上传中途出了问题（入口已经应答了）：没什么可重发的
-      if (e instanceof TransportError && e.code === 'admission-denied') {   // 最后一个 await 之后、真正创建 request 前被夜间准入拒绝：不发了，未输出就按当前时刻重算一次（最多一次）
+      if (e instanceof TransportError && e.code === 'admission-denied') {   // 统一最终准入没有通过（2026-12-17e）：最后一个 await 之后、真正创建 request 之前被拒 —— 这次一个字节都没发，不占真实尝试次数
+        sends--; sentOnce = prevSentOnce; attempted = prevAttempted; tr.sentAt = prevSentAt;
         clientRes.removeHeader('x-relay-proxy-model'); clientRes.removeHeader('x-relay-proxy-upstream');
-        const r = await reroute();
+        if (e.reason === 'client') return;
+        if (e.reason === 'key') {                           // 准备发送的这段时间里这把 key 不可用 / 被删了：本地重新选（不占次数；它在这个请求里不再选）
+          shunned.add(key.id); log(`发送前复核：key ${key.label} ${poolOf(providerId).indexOf(key.id) < 0 ? '已经不在 key 池里' : '此刻不可用'}，不用它发，重新选 ${clientReq.url}`); haveKey = false; continue;
+        }
+        if (e.reason === 'attempts' || e.reason === 'budget') { if (await budgetOut()) return; continue; }   // 真实尝试次数 / 重试总时长用完（压缩这段时间里过了预算也算）：不再发，按现有方式收尾
+        const r = await reroute();                        // 夜间硬约束：客户端还没收到任何内容 → 按当前时刻重算一次意图（最多一次）
         if (r === 'again') {
           if (Date.now() - t0 > snap.retry.budgetMs) {   // 总重试预算不因强制切换重置：预算已经用完就明确报错，不再发 New API 也不无限重试
             tr.reason = '重试预算用完';
@@ -2384,6 +2471,7 @@ const server = http.createServer((clientReq, clientRes) => {
   }
   // 上传中途出了问题（预算不够 / 超限 / 卡住）：下面这个回调马上按原因应答，并中止这条请求别处的等待（排队、退避、上游发送）—— 不然要等 handle 下一次来拿请求体才发现，可能是一两分钟之后
   const live = streamable(clientReq) ? new StreamBody(clientReq, transport, clientReq.trace.budget, e => { clientReq.uploadFailed = true; controller.abort(); onRequestError(clientReq, clientRes, e); }) : null;    // 要 gzip 的大请求：不等收完就开始往上游发（readMs 由 StreamBody 收完时填）
+  clientReq.trace.live = live;                             // 代理提前应答的时候靠它通知这个还没收完的请求体：剩下的只排空、不保留（dropUpload）
   (live ? Promise.resolve(live) : transport.readRequest(clientReq, clientReq.trace.budget))
     .then(body => { if (!live) clientReq.trace.readMs = Date.now() - clientReq.trace.t0; return handle(clientReq, clientRes, body); })
     .catch(e => { if (clientReq.uploadFailed) return; onRequestError(clientReq, clientRes, e); });   // 读请求体 / 路由 / 池子的异常：按原因回 413 / 408 / 503 / 502，不旁路转发（上传中途出的问题上面已经应答过了）

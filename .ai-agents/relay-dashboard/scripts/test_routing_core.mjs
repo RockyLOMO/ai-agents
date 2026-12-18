@@ -158,6 +158,23 @@ try {
   eq(r0.constraint[0].action.providerIds, ['opencode'], 'B4 night-limit 的允许名单来自 nightProviders');
   eq([r0.constraint[0].switch.forceAfterSeconds, r0.constraint[0].switch.graceSeconds], [300, undefined], 'B4b night-limit 的强制截止（switch.forceAfterSeconds）来自 night_switch_grace_seconds；旧字段 graceSeconds 不再保留');
   eq(r0.constraint[0].match.timeWindows[0], NW, 'B4c 旧字段 night_opencode_from/to 只编译一次成分钟窗口');
+  // nightConstraint（2026-12-17e）：夜间硬约束只从编译后的 night-limit 规则里读 —— 规则评估（ModelRouter）和发送前准入（ProviderRouter.checkAdmission）用的是同一份
+  const NW2 = { from: 22 * 60 + 30, to: 7 * 60 }, FB0 = { window: NW, providers: ['opencode'], model: FLASH, graceMs: 300000, forceAfterSeconds: 300, hm: ['23:00', '08:59'] };
+  const nightOf = (overrides = []) => MR.nightConstraint(rulesOf(N0, overrides), overrides, FB0);
+  eq(nightOf(), { ...FB0, on: true }, 'B4d nightConstraint 默认：开着，时间窗 / provider / 模型 / 宽限都来自编译后的夜间规则');
+  eq(nightOf([{ id: 'night-limit', match: { timeWindows: [{ from: '22:30', toExclusive: '07:00' }] } }, { id: 'night-switch', match: { timeWindows: [{ from: '22:30', toExclusive: '07:00' }] } }]),
+    { ...FB0, on: true, window: NW2, hm: ['22:30', '06:59'] }, 'B4e routing_rules 覆盖了夜间时间窗：硬约束跟着规则走（旧字段的窗口不再参与准入）');
+  eq(nightOf([{ id: 'night-limit', switch: { forceAfterSeconds: 45 } }]), { ...FB0, on: true, graceMs: 45000, forceAfterSeconds: 45 }, 'B4f 强制截止只认 night-limit 编译后的值');
+  eq(nightOf([{ id: 'night-limit', enabled: false }]), { ...FB0, on: false }, 'B4g night-limit 被停用：硬约束关着（设置页要显示的值还是旧字段那份）');
+  for (const [o, re, what] of [
+    [[{ id: 'night-switch', match: { timeWindows: [{ from: '22:30', toExclusive: '07:00' }] } }], /时间窗要写成一样/, 'B4h 两条夜间规则的时间窗不一样'],
+    [[{ id: 'night-limit', match: { timeWindows: [{ from: '22:30', toExclusive: '07:00' }, { from: '12:00', toExclusive: '13:00' }] } }], /只能有一个时间窗/, 'B4i 夜间规则写了两个时间窗'],
+    [[{ id: 'night-limit', match: { weekday: [1, 2, 3] } }], /只能按时间窗匹配/, 'B4j 夜间规则按星期匹配（发送前的准入复核不看这个条件，两边会对不上）'],
+    [[{ id: 'night-limit', priority: 1500 }], /不能改/, 'B4k 改夜间规则的 priority'],
+    [[{ id: 'night-limit', action: { type: 'preferModel', model: GLM } }], /action/, 'B4l 把 night-limit 的动作改成别的'],
+    [[{ id: 'night-switch', action: { providerIds: ['opencode'] } }], /action/, 'B4m night-switch 里写 providerIds'],
+    [[{ id: 'night-limit', phase: 'intent' }], /phase 不能改/, 'B4n 改夜间规则的 phase'],
+  ]) throws(() => nightOf(o), re, what);
   const rOff = rulesOf(CS.validateConfig({}));
   eq([rOff.intent.find(r => r.id === 'weekday-peak').enabled, rOff.intent.find(r => r.id === 'night-switch').enabled], [false, true], 'B5 claude_session_routing 默认关 → weekday-peak 停用（仍列出来）；夜间规则默认开');
   const rOv = rulesOf(N0, [{ id: 'weekday-peak', priority: 1500 }, { id: 'night-switch', enabled: false }, { id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: ['minimax-m4'] } }]);
@@ -822,6 +839,7 @@ try {
   eq([budget.add(60), budget.add(50), tr.buffered, tr.rejected.budget, budget.held], [true, false, 60, 1, 60], 'I4 Buffer 预算：放不下就拒绝并计数，放进的记账');
   budget.release(); budget.release();
   eq([tr.buffered, budget.held], [0, 0], 'I4b release 幂等：一次归零');
+  eq([budget.add(60), tr.buffered, tr.rejected.budget, budget.held], [false, 0, 1, 0], 'I4c 2026-12-17e：预算关掉（请求已经结束）以后不再记账 —— add 返回 false、全局计数不变、不算一次预算拒绝');
   const bigJson = Buffer.from(JSON.stringify({ msg: '0123456789abcdefghij'.repeat(50) }));
   const gzRes = await tr.gzipFor({ gzipUntil: 0 }, { 'content-type': 'application/json' }, bigJson);
   ok(gzRes.gz && zlib.gunzipSync(gzRes.body).toString() === bigJson.toString(), 'I5 gzipFor：JSON ≥ 阈值且压完更小 → 压缩，解开是原文');
@@ -927,7 +945,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这八个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-17d', '2026-12-17d'], 'J2b buildOf 从入口读出当前版本号（2026-12-17d）');
+  eq([buildOf(), buildIdEntry], ['2026-12-17e', '2026-12-17e'], 'J2b buildOf 从入口读出当前版本号（2026-12-17e）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

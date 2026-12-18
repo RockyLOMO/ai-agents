@@ -61,9 +61,9 @@ export class Transport {
   stats() { return { inFlight: this.inFlight, queued: this.queued, buffered: this.buffered, peakBuffered: this.peak, maxBuffered: this.limits.maxBufferedBytes, maxQueued: this.limits.maxQueued, rejected: { ...this.rejected }, endpoints: [...this.endpoints.values()].map(e => ({ name: e.name, inFlight: e.inFlight, queued: e.queue.size, maxConcurrent: Number.isFinite(e.limit) ? e.limit : null, sockets: Number.isFinite(e.sockets) ? e.sockets : null })) }; }
   // ---- Buffer 预算 ----
   budget() {                                              // 一个请求的记账单：add 放不下返回 false；release 把这个请求放过的全部放掉（幂等）
-    const t = this; let held = 0;
-    return { get held() { return held; }, add(n) { if (t.buffered + n > t.limits.maxBufferedBytes) { t.rejected.budget++; return false; } t.buffered += n; held += n; if (t.buffered > t.peak) t.peak = t.buffered; return true; },
-      release() { t.buffered -= held; held = 0; } };
+    const t = this; let held = 0, closed = false;         // 2026-12-17e：release 之后（请求已经结束）这份记账单就关了，之后的 add 一律返回 false、不再记 —— 不然晚到一步的（异步 gzip 的压缩副本、提前应答之后还在收的请求体）记上去的账再没人放
+    return { get held() { return held; }, add(n) { if (closed) return false; if (t.buffered + n > t.limits.maxBufferedBytes) { t.rejected.budget++; return false; } t.buffered += n; held += n; if (t.buffered > t.peak) t.peak = t.buffered; return true; },
+      release() { t.buffered -= held; held = 0; closed = true; } };
   }
   // ---- 并发槽：最多 limit 个请求同时打这个上游，其余 FIFO 排队 ----
   acquire(ep, signal) {
@@ -169,22 +169,28 @@ export class Transport {
     return p;
   }
   // 发出去。o = { method, path, headers（给上游的，已含认证）, clientHeaders（客户端原始的，gzip 判断用）, body（Buffer 或 StreamBody）, signal, admitted }；tr = 这次调用的记录（可以不传）。
-  // admitted = 可选的最后一道同步准入检查（如夜间硬准入）：在所有异步准备完成之后、真正创建上游 request 之前调用；返回假 → 抛 admission-denied，不建 socket / request。
+  // admitted = 可选的最后一道同步准入检查（统一最终准入，2026-12-17e）：在所有异步准备完成之后、真正创建上游 request 之前调用，每个 await 之后都来一遍。
+  //   返回空字符串 / true = 可以发；返回非空字符串 = 拒绝的原因（抛 admission-denied，e.reason 带着它）；返回 false = 拒绝（老写法，原因记 admission）。不建 socket / request、不记任何账。
+  //   这一步之前客户端已经取消的，抛 client-aborted。
   // 返回 { req, res }。只负责发送和连接，不做任何选路。
   async send(ep, o, tr = null) {
     const headers = o.headers, signal = o.signal, admitted = typeof o.admitted === 'function' ? o.admitted : null;
     let body = o.body;
     const options = { hostname: ep.url.hostname, port: ep.url.port || undefined, agent: ep.agent, method: o.method, path: ep.prefix + o.path, headers, signal };
-    const checkAdmitted = () => { if (admitted && !admitted()) throw new TransportError('admission-denied', 'upstream admission denied before send', { status: 503 }); };   // 同步：之后直到 request() 不能再有 await
+    const check = () => {                                  // 同步：之后直到 request() 不能再有 await
+      if (signal?.aborted) throw CLIENT_ABORTED;           // 等待（排队之后的请求体、异步 gzip）的这段时间里客户端断开了：不发了，也不给压缩副本记账
+      const r = admitted ? admitted() : '', why = typeof r === 'string' ? r : r ? '' : 'admission';
+      if (why) throw new TransportError('admission-denied', 'upstream admission denied before send', { status: 503, reason: why });
+    };
     if (body instanceof StreamBody && (body.buf || !this.canStream(ep))) body = await body.full();   // 已经整份拿在手里的（改过 model / 等客户端发完过）按整份发
     if (body instanceof StreamBody) {                     // 请求体还在从客户端收：边收边压边发（分块上传，不带 Content-Length）
-      checkAdmitted();
+      check();
       headers['content-encoding'] = 'gzip';
       if (tr) { tr.bytes = body.len; tr.stream = 1; }
       return body.send(ep, options, tr);
     }
     const z = await this.gzipFor(ep, o.clientHeaders || headers, body);   // 上行只有约 8 Mbps：大的请求体先 gzip 再发，上传时间只有原来的几分之一
-    checkAdmitted();
+    check();
     if (z.gz && tr?.budget) { if (!tr.budget.add(z.body.length)) throw new TransportError('budget', 'buffer budget exceeded', { status: 503 }); tr.gzHeld = z.body.length; }
     if (body.length) { headers['content-length'] = z.body.length; if (z.gz) headers['content-encoding'] = 'gzip'; }
     if (tr) { tr.bytes = body.length; tr.gzBytes = z.gz ? z.body.length : 0; }
@@ -281,6 +287,15 @@ export class StreamBody {
     if (this.onFail) { try { this.onFail(e); } catch { /* ignore */ } }
   }
   headOf() { return this.cs.length === 1 ? this.cs[0].subarray(0, 256) : Buffer.concat(this.cs, Math.min(this.len, 256)); }
+  discard() {                                              // 代理已经提前应答了（请求体还没收完；2026-12-17e）：剩下的上传有多少丢多少、一块都不留（见 drainRest）；还等着完整请求体的几个等待以 client-aborted 结束
+    if (this.over) return;
+    this.over = true; this.cs = []; this.buf = null; clearTimeout(this.timer);
+    this.untap();                                          // 之后的块不再喂给上游；被暂停的客户端放行
+    if (!this.headDone) { this.headDone = true; this.rejectHead(CLIENT_ABORTED); }
+    this.rejectFull = CLIENT_ABORTED;
+    this.doneResolvers?.forEach(r => r());
+    drainRest(this.req, this.t);
+  }
   head() { return this.headP; }                           // 开头的 256 字节（读 model 用）；请求体更短就是整份
   untap() {                                               // 摘掉水龙头（之后的块只留在内存里）；被暂停的客户端放行
     this.tap = null;

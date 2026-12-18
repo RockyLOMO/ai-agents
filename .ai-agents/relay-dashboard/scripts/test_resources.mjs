@@ -7,11 +7,15 @@
 //     （同一条 keep-alive 连接上的下一个请求照常到达、照常应答），剩下的上传有多少丢多少、之后卡住过 upload_idle_timeout_ms 才断开；不压缩和边收边压边发两种收法各过一遍；
 //   D 重试预算：总次数 ≤ max_attempts、总时长 ≤ retry_budget_ms（换 key 不重置）；流式应答已经开始后不重放；
 //   E 整池额度耗尽 + 50 并发：冷却期间打到上游的请求数 = 0；回探同一时刻只放一个；不会出现强制请求风暴；
-//   F 50 并发 × 5MiB、100 并发 × 5MiB（再加 100 × 6MiB 逼出预算拒绝、再来一波 50 × 5MiB 回环）：留住的 Buffer 不越预算、压力大时明确拒绝、结束后计数回到 0、常驻内存不随请求量线性涨；
+//   F 50 并发 × 5MiB、100 并发 × 5MiB（再加 100 × 6MiB 逼出预算拒绝、再来一波 50 × 5MiB 回环）：留住的 Buffer 不越预算、压力大时明确拒绝、结束后计数回到 0；
+//     内存分三种量（2026-12-17e）：强制 GC 之后还活着的堆 / ArrayBuffer 不涨（真实泄漏）、不 GC 的 RSS 不随请求量线性增长（它跟着 GC 时机和分配器波动）、峰值在途的留存 ≤ 预算；
 //   G 上游错误应答只读有界的 64 KiB；压缩过的错误体有界解开再分类，解不开的原编码透传；
 //   H 并发槽生命周期（2026-12-17c C01 / C02）：SSE / 慢非流式响应没结束不提前放槽，abort / 断流 / 正常结束都恰好释放一次；
 //   I 非 Anthropic 请求（GET /v1/models → forwardPlain）的并发槽所有权（2026-12-17d D01 / D02）：队列满 / 排队超时 / 排队时断开都没有占到槽位，不 release，
 //     不扣别人的在途计数（inFlight 从不负数）；A 结束之前排队的不提前发给上游。
+//   J 请求资源生命周期（2026-12-17e E03 / E04）：异步 gzip 期间客户端取消，不给压缩副本记账；上传还没结束时代理提前应答，剩下的请求体只排空、不记账；
+//     结束后 inFlight / queued / buffered 都是 0。提前应答的时候客户端还在往这条 Connection: close 的连接里写（open() 的默认）：应答要完整送到
+//     （不能被"回完就关连接"的复位弄丢，E04a / E04b；入口的 lingerClose），应答之后不再上传的连接在 upload_idle_timeout_ms 内断开（E04c）。
 // 用法：在 scripts 下执行 node test_resources.mjs（约 1 分钟，端口随机，临时目录在 %TEMP%\ai\<当天>\relay-resources 下；全过才自己清掉）。
 import fs from 'node:fs';
 import http from 'node:http';
@@ -22,7 +26,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ADMIN_AUTH, adminConfig, call, freePort, health, readBody, sandbox, serve, startProxy, waitUntil, FRESH } from './lib/relay-test-kit.mjs';
+import { ADMIN_AUTH, adminConfig, call, freePort, gcHook, health, readBody, sandbox, serve, startProxy, waitUntil, FRESH } from './lib/relay-test-kit.mjs';
 
 const sb = sandbox('relay-resources', { entryName: 'proxy.mjs' });
 const port = await freePort(), relay = 'http://127.0.0.1:' + port;
@@ -38,6 +42,10 @@ let live = 0;                                              // 假上游此刻真
 const mock = await serve(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) { req.resume(); res.end('{}'); return; }
   live++; res.on('close', () => { live--; });
+  if (mode.reply === 'early-400') {                          // 2026-12-17e E04b：请求头一到就回 400、不等请求体（代理那头客户端还在上传）；请求体照读照丢
+    hits.push({ auth: String(req.headers.authorization || ''), bytes: 0, gz: false });
+    req.resume(); res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad request"}}'); return;
+  }
   let text = '', gz = false;
   try { ({ text, gz } = await readBody(req)); } catch { return; }   // 代理那边超限 / 断开：这次上传作废
   const auth = String(req.headers.authorization || ''), m = mode;
@@ -74,12 +82,12 @@ mock.server.keepAliveTimeout = 600000;   // 假上游不要 5 秒就把空闲连
 // ---- 起停 ----
 const base = { upstream: mock.url, port, retry_waits_ms: [], key_pool_file: sb.write('main.json', { keys: keysN(2), allow: ['client'] }), log_file: path.join(sb.dir, 'proxy.log'), ...adminConfig() };
 let proc;
-const boot = async (extra = {}, keys = 2) => {
+const boot = async (extra = {}, keys = 2, args) => {   // args = 交给代理副本的 node 参数（F 段传 --expose-gc + gc-hook，F5 量内存用）
   await proc?.stop(); hits.length = 0; held.length = 0;
   Object.assign(mode, { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gzip: false, gz429For: '', gzFirst: false, slowKey: '', holdMs: 0 });
   sb.write('main.json', { keys: keysN(keys), allow: ['client'] });
   sb.write('relay-proxy.config.json', { ...base, ...extra });
-  proc = await startProxy(sb.script, relay);
+  proc = await startProxy(sb.script, relay, args ? { args } : {});
 };
 const H = async () => (await health(relay)).resources;
 const settled = r => r.inFlight === 0 && r.queued === 0 && r.buffered === 0;
@@ -356,12 +364,13 @@ try {
 
   // ================= F 50 / 100 并发 × 5MiB =================
   console.log('=== F ===');
-  await boot({ max_concurrent: 0, upstream_gzip_level: 1 });
+  const gh = gcHook(sb.dir);                             // F 段的代理副本带 --expose-gc 和 gc-hook.cjs（夹具里）：F5 强制 GC 之后量活着的堆 / ArrayBuffer
+  await boot({ max_concurrent: 0, upstream_gzip_level: 1 }, 2, gh.args);
   mode.reply = 'echo';
-  const b5 = size(5 * MiB), s5 = sha(b5), rss0 = (await H()).rss;
+  const b5 = size(5 * MiB), s5 = sha(b5), rss0 = (await H()).rss, m0 = await gh.gc(relay);
   const f1 = await wave(50, b5), f1r = await untilSettled();
   ok(f1.every(x => x.status === 200 && x.json?.sha === s5 && x.json?.len === 5 * MiB) && f1r.peakBuffered <= BUDGET, `F1 50 并发 × 5 MiB：全部 200、上游收到的内容逐字节一致（sha 相同）；留住的 Buffer 峰值 ${f1r.peakBuffered} ≤ 预算 ${f1r.maxBuffered}；结束后计数回到 0`);
-  const rss1 = (await H()).rss;
+  const rss1 = (await H()).rss, m1 = await gh.gc(relay);
   // 100 并发 × 5 MiB、上游压着不应答：全部留在内存里（约 500 MiB）
   mode.reply = 'hold';
   let done2 = 0, got2 = 0;
@@ -382,16 +391,25 @@ try {
   const f3m = await H();
   for (const h of held.splice(0)) h.end();
   const f3 = await f3p;
-  const rss3 = (await H()).rss;
+  const rss3 = (await H()).rss, m3 = await gh.gc(relay);
   ok(c(f3, 503) > 0 && c(f3, 503) + c(f3, 200) === 100 && f3.filter(x => x.status === 503).every(x => x.json?.error?.type === 'overloaded_error') && f3m.peakBuffered <= BUDGET && f3m.rejected.budget >= c(f3, 503), `F3 100 并发 × 6 MiB（600 MiB > 预算 512 MiB）：超出的 ${c(f3, 503)} 个明确拒绝（503 overloaded），其余 ${c(f3, 200)} 个照常完成；峰值 ${f3m.peakBuffered} 仍不超过预算`);
   const f3e = await untilSettled(15000);
   ok(settled(f3e) && f3e.peakBuffered <= BUDGET, `F4 三波大请求（50 × 5、100 × 5、100 × 6 MiB，一共 1.7 GiB 的请求体）之后计数回到 0，整个过程峰值 ${f3e.peakBuffered} ≤ 预算`);
-  // 再看常驻内存会不会随着请求量一直涨：紧接着跑一波 50 × 5 MiB 的回环（顺带让分配器回收掉上一波的临时 Buffer），量 RSS
+  // 再看内存（2026-12-17e 改了量法，把三件事分开）：
+  //   ① 真实泄漏 —— 请求都结束以后还活着的对象 / Buffer：强制 GC 两遍以后量 heapUsed / arrayBuffers。它们只反映"还活着的"，和 GC 什么时候跑、分配器还不还内存给操作系统无关，
+  //      所以在哪个平台上都是同一个结论（本机实测 17d 代码跑三轮共约 4.6 GiB 请求体：存活堆 9 → 10 MiB、ArrayBuffer 0.3 MiB 不变）；
+  //   ② 临时对象 —— 请求在途时留着的那一份：F1 / F2 / F4 量过峰值 ≤ 预算；
+  //   ③ GC 时机和分配器保留内存 —— 不强制 GC 的 RSS（健康检查里的 resources.rss）。实测它随 GC 时机在很大范围里波动（同一份代码同一轮负载，三波大请求之后 614–673 MiB、
+  //      回环之后 298–335 MiB），所以它不能当"有没有泄漏"的判据；只拿它排除"随流量线性增长"：回环那一波和第一波是同一个负载（50 × 5 MiB），中间隔了约 1.5 GiB 的请求体。
+  const M = n => (n / MiB).toFixed(1);
   mode.reply = 'echo';
   const f5 = await wave(50, b5), f5e = await untilSettled(15000);
   await delay(1500);
-  const rss2 = (await H()).rss;
-  ok(f5.every(x => x.status === 200 && x.json?.sha === s5) && settled(f5e) && rss2 <= rss0 + BUDGET, `F5 紧接着又来一波 50 × 5 MiB 照常 200；这时的常驻内存 ${(rss2 / MiB) | 0} MiB，没有随请求量线性增长（开始 ${(rss0 / MiB) | 0} MiB、第一波之后 ${(rss1 / MiB) | 0} MiB、三波之后暂时 ${(rss3 / MiB) | 0} MiB 没回收，回环之后回到 ${(rss2 / MiB) | 0} MiB；上限 = 开始 + 预算 ${((rss0 + BUDGET) / MiB) | 0} MiB）`);
+  const rss2 = (await H()).rss, m5 = await gh.gc(relay), slack = 32 * MiB;
+  console.log(`F5 内存（MiB）：不 GC 的 RSS —— 起点 ${M(rss0)}、第一波之后 ${M(rss1)}、三波大请求之后 ${M(rss3)}、回环之后 ${M(rss2)}；强制 GC 之后还活着的 堆 / ArrayBuffer —— 起点 ${M(m0.heapUsed)} / ${M(m0.arrayBuffers)}，第一波之后 ${M(m1.heapUsed)} / ${M(m1.arrayBuffers)}，三波之后 ${M(m3.heapUsed)} / ${M(m3.arrayBuffers)}，回环之后 ${M(m5.heapUsed)} / ${M(m5.arrayBuffers)}`);
+  ok(f5.every(x => x.status === 200 && x.json?.sha === s5) && settled(f5e), 'F5 紧接着又来一波 50 × 5 MiB 照常 200；结束后计数回到 0');
+  ok([m1, m3, m5].every(m => m.arrayBuffers <= m0.arrayBuffers + slack && m.heapUsed <= m0.heapUsed + slack), `F5a 没有真实泄漏：第一波之后、三波大请求之后（约 1.7 GiB 的请求体）、回环之后各强制 GC 两遍，还活着的 ArrayBuffer / 堆 = ${[m1, m3, m5].map(m => M(m.arrayBuffers) + ' / ' + M(m.heapUsed)).join('、')} MiB，都不超过起点（${M(m0.arrayBuffers)} / ${M(m0.heapUsed)} MiB）+ 32 MiB（32 MiB = 6 个 5 MiB 的请求体：只要有一个请求体在请求结束以后还被留着就过不了）`);
+  ok(rss2 <= Math.max(rss1, rss0) + BUDGET, `F5b 常驻内存不随请求量线性增长：回环那一波之后不强制 GC 的 RSS ${M(rss2)} MiB，没有比第一波之后（${M(rss1)} MiB）多出一个预算（512 MiB）—— 两波是同一个负载，中间隔了约 1.5 GiB 的请求体；三波大请求之后曾经到过 ${M(rss3)} MiB（临时对象 + 分配器留着的那部分，不是泄漏，见 F5a）`);
   // ================= G 上游错误应答：有界读取、压缩错误体 =================
   console.log('=== G ===');
   await boot({ fallback_error_pattern: '2056|Token Plan' });
@@ -551,6 +569,55 @@ try {
   }
   sampling = false; await sampler;
   eq([seen.n >= 20, seen.min >= 0, seen.qmin >= 0, seen.inFlight, seen.queued, seen.live, live - live0], [true, true, true, 1, 1, 1, 0], `D02o D01 / D02 全程采了 ${seen.n} 次健康检查：inFlight / queued 从没出现负数，也没超过配置的上限 1；假上游同一时刻真正在处理的请求最多 1 个；全部结束后为 0`);
+  // ================= J 请求资源生命周期（2026-12-17e T-02；E03 / E04） =================
+  console.log('=== J ===');
+  const hexPad = n => { const b = Buffer.allocUnsafe(Math.ceil(n / 2)); for (let i = 0; i < b.length; i += 65536) crypto.randomFillSync(b, i, Math.min(65536, b.length - i)); return b.toString('hex').slice(0, n); };   // 半可压缩的填充：gzip 后约 54%，48 MiB 压一遍约 1.7 秒（本机实测）
+  const bigOf = mib => { const h = msg(); return Buffer.from(h.slice(0, -1) + ',"pad":"' + hexPad(mib * MiB - 200) + '"}'); };
+  const J = name => !process.env.RELAY_J_CASES || process.env.RELAY_J_CASES.split(',').includes(name);   // 环境变量 RELAY_J_CASES=E03,E04a：只跑这几个用例（排查用）
+  if (J('E03')) { // E03：异步 gzip 期间客户端取消 → 不再给压缩副本记账；并发槽 / Buffer 归零
+    await boot({ upstream_stream: false, upstream_gzip_level: 6 });   // 不边收边发：请求体收完以后整份 gzip（异步）再发
+    const body = bigOf(48), x = open({ 'content-length': String(body.length) });
+    x.req.end(body);
+    ok(!!(await waitUntil(async () => (await H()).buffered >= body.length, { timeoutMs: 15000, stepMs: 20 })), 'E03 代理已经收完 48 MiB 的请求体（都在记账里），正在异步 gzip');
+    await delay(120);
+    x.req.destroy();                                     // gzip 还在进行（本机约 1.7 秒）的时候客户端断开
+    const end = (await untilSettled()) || (await H());            // 等不到归零就把当时的计数拿出来（下面的断言会失败，而不是抛 TypeError）
+    eq([x.status, hits.length, settled(end), end.endpoints.every(e => e.inFlight === 0 && e.queued === 0)], [0, 0, true, true], 'E03b 上游没有收到这个请求（客户端断开时它还在压缩）；之后 inFlight / queued / buffered = 0（压缩副本没有在请求结束以后再记一笔没人放的账）');
+  }
+  if (J('E04a')) { // E04a：上传还在进行，代理就提前回了错误（这里：这个模型有专用上游、客户端凭证不在名单里 → 401）→ 剩下的请求体只排空、不记账
+    const alt = sb.write('alt.token', 'alt-token-1');
+    await boot({ model_upstreams: { alt: { base_url: mock.url, models: ['glm-5.4'], token_file: alt } } });
+    const body = bigOf(8), x = open({ 'content-length': String(body.length), authorization: 'Bearer stranger', 'user-agent': UA });
+    x.req.end(body); await x.done;
+    const end = await untilSettled(), j4 = x.text();
+    let type = ''; try { type = JSON.parse(j4).error?.type; } catch { type = 'not-json(' + j4.length + 'B)'; }   // 应答体不是完整 JSON 时把长度亮出来（断言照样失败），不抛 SyntaxError
+    eq([x.status, type, x.err, hits.length, settled(end)], [401, 'authentication_error', '', 0, true], 'E04a 代理只收到开头的 256 字节就回了 401（没打到上游）；客户端把剩下的 8 MiB 发完以后 buffered = 0（提前应答之后的请求体只排空、不记账）');
+  }
+  if (J('E04b')) { // E04b：上传还在进行，上游就回了错误、代理原样交回 → 同样只排空、不记账
+    await boot({});
+    mode.reply = 'early-400';
+    const body = bigOf(8), x = open({ 'content-length': String(body.length), 'user-agent': UA });
+    x.req.end(body);
+    await Promise.all([x.done, Promise.race([once(x.req, 'finish'), delay(8000)])]);   // 代理的应答到了，客户端也把请求体发完了
+    const end = await untilSettled();
+    eq([x.status, x.err, hits.length, settled(end)], [400, '', 1, true], 'E04b 上游在请求头一到就回 400、代理原样交回（此时客户端还在上传，上游只收到这 1 个请求的开头）；客户端发完以后 buffered = 0');
+  }
+  if (J('E04c')) { // E04c：提前应答到了以后客户端不再发了、也不关连接（半截请求挂在这条连接上）→ upload_idle_timeout_ms 内代理断开它，不留着。Node 的客户端读完应答自己就关了，这里用一条裸 TCP 连接装这个客户端
+    const alt = sb.write('alt.token', 'alt-token-1');
+    await boot({ model_upstreams: { alt: { base_url: mock.url, models: ['glm-5.4'], token_file: alt } }, upload_idle_timeout_ms: 1200 });
+    const s = net.connect({ host: '127.0.0.1', port }), c = { got: [], closed: 0 };
+    s.on('data', d => c.got.push(d)); s.on('error', () => {});
+    s.on('close', () => { c.closed = Date.now(); });
+    await once(s, 'connect');
+    s.write('POST /v1/messages?beta=true HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: ' + (msg().length + 4 * MiB) + '\r\nauthorization: Bearer stranger\r\nuser-agent: ' + UA + '\r\nconnection: close\r\n\r\n' + msg().slice(0, -1) + ',"pad":"');
+    s.write(Buffer.alloc(256 * KiB, 112));                   // 只发开头 256 KiB，剩下的不发、也不关
+    const text = () => Buffer.concat(c.got).toString('utf8'), t0c = Date.now();
+    ok(await waitUntil(() => /^HTTP\/1\.1 401\b/.test(text()) && text().endsWith('0\r\n\r\n'), { timeoutMs: 5000, stepMs: 20 }), 'E04c 代理回了 401，应答完整到了客户端（分块的应答体收全）');
+    const tRep = Date.now();
+    ok(!!(await waitUntil(() => c.closed, { timeoutMs: 6000, stepMs: 50 })) && c.closed - tRep >= 1100 && c.closed - tRep < 5500, `E04c 应答到了以后 ${c.closed - tRep} ms 代理断开了这条不再上传的连接（upload_idle_timeout_ms = 1.2 秒）`);
+    const end = await untilSettled();
+    eq([/authentication_error/.test(text()), /^connection: keep-alive\r?$/im.test(text()), hits.length, settled(end), end.rejected.drainStall], [true, true, 0, true, 1], 'E04c 这条连接客户端要求回完即关（Connection: close），代理的应答是 keep-alive 的（不急着关：剩下的上传它自己会关，卡住不发的上面已经断开）；没打到上游；不留槽位 / Buffer；这次断开记成一次 drainStall');
+  }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {
@@ -558,4 +625,4 @@ try {
   if (failed) console.error('sandbox: ' + sb.dir); else sb.rm();
 }
 if (failed) process.exit(1);
-console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游 / 并发槽生命周期）`);
+console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游 / 并发槽生命周期 / 请求资源生命周期）`);
