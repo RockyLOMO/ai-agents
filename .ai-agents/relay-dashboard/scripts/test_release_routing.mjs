@@ -4,6 +4,7 @@
 //   A 模型路由与兜底（M01–M11）   B 高峰期分流（M12–M20）   C 优先级与夜间（M21–M30）   D 并发 / 断开 / 未验证 / 状态与管理端（M31–M34）
 //   E 2026-12-17c 最小发布回归（C03 / C05–C08 / C10 / C12–C14）   F 2026-12-17d 上线阻断项回归（D03 / D04 有效应答才确认绑定；D05 / D06 真实尝试次数与预算）
 //   G 2026-12-17e 最小发布回归（E01 / E02 统一路由硬约束；E05 / E06 key 池热加载一致性；E07 统一最终发送准入；E08–E10 有效应答才算回探成功）
+//   H 2026-12-17f 最小修复回归（H04–H06：这个请求不再选的 key —— half-open 回探、额度错误后的 key 轮换都遵守，别的请求照常回探）
 // 真实模型的能力、真实 Claude Code 的昼夜切换不在这里（R18 等按计划暂缓，由用户上线后在日常使用里验证）；这里通过只说明路由和协议结构转发是对的。
 // 用法：在 scripts 下执行 node test_release_routing.mjs（约 1 分钟；端口随机，临时目录在 %TEMP%\ai\<当天>\relay-release-routing 下，全过才自己清掉）。
 //       环境变量 RELAY_MATRIX_ONLY=AC 只跑某几段（排查用；每一段都从重新启动代理副本开始，互不依赖）。
@@ -140,7 +141,7 @@ const clearAct = model => { delete acts['new-api|' + model]; delete acts['openco
 const TOOL_STEP = [...LOOP_OPEN, { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_02', name: 'Read', input: { file_path: 'b.txt' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_02', content: 'next' }] }];   // 工具循环又走了一步（仍然是最后一条带 tool_result）
 const noNewApi = async (n, what) => eq(total('new-api'), n, what);
 
-const ONLY = (process.env.RELAY_MATRIX_ONLY || 'ABCDEFG').toUpperCase().split('');   // 只跑哪几段（排查用）；默认全跑
+const ONLY = (process.env.RELAY_MATRIX_ONLY || 'ABCDEFGH').toUpperCase().split('');   // 只跑哪几段（排查用）；默认全跑
 let failed = false;
 try {
   // ================= A 模型路由与兜底（M01–M11） =================
@@ -149,7 +150,7 @@ try {
   await setT('12:30:00');                                  // 周四午休：不是高峰、不是夜间
   await boot({ fallbacks: CHAINS });
   { const h = await H(), pk = h.routing.rules.find(r => r.id === 'weekday-peak'), ns = h.routing.rules.find(r => r.id === 'night-switch');
-    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-17e', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
+    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-17f', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
     eq(h.routing.rules.filter(r => r.phase === 'intent').map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'M01b 规则表（健康检查 routing.rules）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
     eq([pk.enabled, pk.switch, ns.switch, h.routing.rules.find(r => r.id === 'peak-glm-exhausted')?.enabled], [true, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, false], 'M01c 高峰规则 prefer-safe / 10 分钟 / 不强制；夜间规则 force / 300 秒；peak-glm-exhausted（GLM 限额退回 Flash）停用'); }
   await reconfig({ fallbacks: { ...CHAINS, [M31]: [G53, M4] } });
@@ -610,7 +611,7 @@ try {
     eq(o.v, 2, 'M34d 状态文件是 v2');
     await proc.stop(); proc = await startProxy(sb.script, relay, { args: clock.args });
     { const h = await H(), st = await state();
-      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-17e', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-17c，两个会话和它们的统计 / 实际模型都读回来了'); }
+      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-17f', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-17c，两个会话和它们的统计 / 实际模型都读回来了'); }
     await setT('18:20:00');
     eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
     const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
@@ -783,7 +784,7 @@ try {
   await setT('09:00:10', 19);
   await boot(E12);                                        // 重启：从状态文件读回当前版绑定与恢复目标
   { const h = await H(), b = bind12(await save12());
-    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-17e', '2026-12-17e', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
+    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-17f', '2026-12-17f', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
   { const stBefore = await save12(), n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: rg12, count: true });
     const stAfter = await save12();
     eq([r.status, up(r), hits['new-api'].at(-1)?.path, hits['new-api'].slice(n0).map(h => h.model), JSON.stringify(bind12(stAfter)), JSON.stringify(bind12(stBefore))],
@@ -978,14 +979,15 @@ try {
     eq([r.status, viaHeader(r), since('new-api', n0), (await recent())[0].attempts], [200, GLM, want, want.length], what);
   }
   }   // F 段结束
+  // G / H 段共用的三样（2026-12-17f 把它们从 G 段里挪到外面，H 段也用）
+  const DAY = { fallbacks: CHAINS };                    // 白天用的配置（baseCfg 里夜间规则是关着的）
+  const res0 = async () => { const r = (await H()).resources; return [r.inFlight, r.queued, r.buffered]; };                     // 并发槽 / 队列 / Buffer：都应该是 0
+  const keysOf = n => Array.from({ length: n }, (_, i) => ({ key: 'main-' + String(i + 1).repeat(4), group: 'a' }));            // n 把 key 放在同一个组：组内按顺序轮询，第 i 个请求用第 (i mod n + 1) 把
   // ================= G 2026-12-17e 最小发布回归（E01 / E02 统一路由硬约束；E05 / E06 key 池热加载一致性；E07 统一最终发送准入；E08–E10 有效应答才算回探成功） =================
   console.log('=== G ===');
   if (ONLY.includes('G')) {
-  const DAY = { fallbacks: CHAINS };                    // 白天用的配置（baseCfg 里夜间规则是关着的）
   const G = name => !process.env.RELAY_G_CASES || process.env.RELAY_G_CASES.split(',').includes(name);   // 环境变量 RELAY_G_CASES=E05a,E07：只跑这几个用例（排查用；每个用例自己起一份代理副本，互不依赖）
   const plainGet = () => fetch(relay + '/v1/models', { headers: { authorization: 'Bearer client', 'user-agent': 'claude-cli/2.2.0 (external, cli)', connection: 'close' } });   // 不是 Anthropic 格式的请求（forwardPlain）
-  const res0 = async () => { const r = (await H()).resources; return [r.inFlight, r.queued, r.buffered]; };                     // 并发槽 / 队列 / Buffer：都应该是 0
-  const keysOf = n => Array.from({ length: n }, (_, i) => ({ key: 'main-' + String(i + 1).repeat(4), group: 'a' }));            // n 把 key 放在同一个组：组内按顺序轮询，第 i 个请求用第 (i mod n + 1) 把
   const hexPad = n => { const b = Buffer.allocUnsafe(Math.ceil(n / 2)); for (let i = 0; i < b.length; i += 65536) randomFillSync(b, i, Math.min(65536, b.length - i)); return b.toString('hex').slice(0, n); };   // 半可压缩的填充：gzip 后约 54%，48 MiB 压一遍约 1.7 秒（本机实测）
   const bigBody = (mib, model) => Buffer.from(JSON.stringify(req(model, FRESH, { pad: hexPad(mib * 1048576 - 200) })));
   const post = (data, session, auth = 'Bearer client') => {   // 原始连接发一条 /v1/messages（上游中途断开时 fetch 会抛错，这里把收到的部分留下来）；auth 不是许可名单里的 = 客户端自带凭证（不走池子）
@@ -1162,6 +1164,84 @@ try {
     eq(await res0(), [0, 0, 0], 'E08b–E10b 结束后并发槽 / 队列 / Buffer 归零');
   }
   }   // G 段结束
+  // ================= H 2026-12-17f 最小修复回归（H04–H06：这个请求不再选的 key —— half-open 回探、额度错误后的 key 轮换都遵守；别的请求照常回探） =================
+  console.log('=== H ===');
+  if (ONLY.includes('H')) {
+  const HC = name => !process.env.RELAY_H_CASES || process.env.RELAY_H_CASES.split(',').includes(name);   // 环境变量 RELAY_H_CASES=H04,H05：只跑这几个用例（排查用；每个用例自己起一份代理副本，互不依赖）
+  // shunned = 这个请求在发送前发现"已经不可用 / 被删掉"的 key（按稳定 ID）：这个请求里不再选它。17e 只在"正常选 key"那一处过滤；回探（tryProbe 挑冷却最早到期的 key）和
+  // 额度错误后的 key 轮换没有过滤 —— 同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。这三条用的都是真实发到上游的请求（用的是哪把 key）来查
+
+  // H04：池里只有一把 key。R 排队期间别的请求把这把 key 熔断了 → R 不再用它：不拿它发，也不拿它回探（17e 基线：R 自己拿这把它刚放弃的 key 回探了一次）。
+  // R 没有能回探的 key 就不占回探的名额：紧接着来的 Y（没放弃过 key）同一时刻就能回探、恢复
+  if (HC('H04')) { sb.write(mainKeys, { keys: keysOf(1), allow: ['client'] });
+    await boot({ ...DAY, fallbacks: { [KIMI]: [GLM] }, max_concurrent: 1 });
+    await setT('12:30:00');
+    acts['new-api|' + KIMI] = '429';
+    acts['new-api|' + GLM + '|main-1111'] = ['hold', '429'];   // Z 的那一次：压着；之后用 main-1111 发 glm 的请求：额度错误
+    const Z = call(relay, req(KIMI), { session: sid() }); Z.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'H04 Z（请求 Kimi，额度错误后兜底到 GLM）正用池里唯一的那把 key main-1111 发 GLM，压在上游、占着唯一的并发槽');
+    const R = call(relay, req(GLM), { session: sid() }); R.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).resources.queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'H04b R 到达：此刻 main-1111 还可用，R 选了它、排在 Z 的后面');
+    const n1 = total('new-api');
+    held.shift().fail(503, ERR[503][1]);                   // Z 的 GLM 这一级回 503：main-1111 × glm-5.4 熔断 5 分钟
+    const z = await Z;
+    eq([z.status, since('new-api', n1)], [503, []], 'H04c Z：GLM 这一级只有这一把 key，503 交回；这个请求到此为止（上游在它之后没有新请求）');
+    const r = await R;
+    eq([r.status, since('new-api', n1)], [503, []], 'H04d R 拿到槽时 main-1111 已经熔断 → 这个请求不再用它：不拿它发、也不拿它回探；池里没有别的 key → 不回探，把最近一次的上游报错（Z 的 503）带回。上游在 Z 之后没有再收到 R 的请求');
+    acts['new-api|' + GLM + '|main-1111'] = 'ok';
+    const y = await call(relay, req(GLM), { session: sid() });
+    eq([y.status, since('new-api', n1), (await H()).keyPool.keys[0].state], [200, [GLM], 'active'], 'H04e 紧接着来的 Y（没有放弃过 key）：R 没有占掉回探的名额 —— Y 同一时刻就能用 main-1111 回探，上游给 200 → 回探成功，main-1111 恢复可用');
+    eq(await res0(), [0, 0, 0], 'H04f 结束后并发槽 / 队列 / Buffer 归零');
+  }
+
+  // H05：池里有三把 key。2222 / 3333 早已因 401 熔断（60 分钟），R 排队期间 main-1111 也（额度错误）熔断了 → R 不再用它。整层都在熔断、到了回探间隔 →
+  // 用"没被这个请求放弃的 key 里冷却最早到期的那把"（2222）回探。17e 基线：R 拿它刚放弃的 main-1111 回探
+  if (HC('H05')) { const ks = [{ key: 'main-2222', group: 'a' }, { key: 'main-3333', group: 'a' }, { key: 'main-1111', group: 'a' }];
+    sb.write(mainKeys, { keys: ks, allow: ['client'] });
+    await boot({ ...DAY, fallbacks: { [KIMI]: [GLM] }, max_concurrent: 1 });
+    await setT('12:30:00');
+    acts['new-api|' + GLM + '|main-2222'] = '401'; acts['new-api|' + GLM + '|main-3333'] = '401';   // 组内按顺序轮询：第一个请求先拿到 2222、第二个先拿到 3333，都是 401（换到 1111 成功）
+    const z0 = await call(relay, req(GLM), { session: sid() }), z1 = await call(relay, req(GLM), { session: sid() });
+    eq([z0.status, z1.status, seq('new-api', 0), (await H()).keyPool.keys.map(k => k.state)], [200, 200, ['main-2222:glm-5.4', 'main-1111:glm-5.4', 'main-3333:glm-5.4', 'main-1111:glm-5.4'], ['cooling 60min', 'cooling 60min', 'active']], 'H05 准备：2222 / 3333 各被 401 熔断 60 分钟，两个请求都换到 main-1111 成功；现在只有 main-1111 可用');
+    acts['new-api|' + GLM + '|main-2222'] = '429'; acts['new-api|' + KIMI] = '429';
+    acts['new-api|' + GLM + '|main-1111'] = ['hold', '429'];   // Z 的那一次：压着；之后用 main-1111 发 glm 的请求：额度错误
+    const Z = call(relay, req(KIMI), { session: sid() }); Z.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'H05b Z（请求 Kimi，额度错误后兜底到 GLM）正用 main-1111 发 GLM，压在上游、占着唯一的并发槽');
+    const R = call(relay, req(GLM), { session: sid() }); R.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).resources.queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'H05c R 到达：此刻 main-1111 还可用，R 选了它、排在 Z 的后面');
+    const n1 = total('new-api');
+    held.shift().fail(429, ERR[429][1]);                    // Z 的 GLM 这一级报额度错误：main-1111 × glm-5.4 熔断 5 分钟（Z 没有别的 key 可换，429 交回、不回探）
+    const z = await Z;
+    eq([z.status, since('new-api', n1)], [429, []], 'H05d Z：GLM 这一级没有别的 key 可换，429 交回；这个请求到此为止（上游在它之后没有新请求）');
+    const r = await R;
+    eq([r.status, seq('new-api', n1)], [429, ['main-2222:glm-5.4']], 'H05e R 拿到槽时 main-1111 已经熔断 → 这个请求不再用它；整层都在熔断、到了回探间隔 → 用没被它放弃的 key 里冷却最早到期的 main-2222 回探（额度错误，429 交回）。上游在 Z 之后收到的回探请求用的是 2222，没有 R 用 1111 发的');
+    eq(await res0(), [0, 0, 0], 'H05f 结束后并发槽 / 队列 / Buffer 归零');
+  }
+
+  // H06：额度错误之后的 key 轮换也不选这个请求已经放弃的 key —— 哪怕此刻它又可用了（这里：请求在途的时候清空了熔断）
+  if (HC('H06')) { const ks = keysOf(2);
+    sb.write(mainKeys, { keys: ks, allow: ['client'] });
+    await boot({ ...DAY, fallbacks: {}, max_concurrent: 1 });
+    await setT('12:30:00');
+    acts['new-api|' + GLM] = 'hold';
+    const R1 = call(relay, req(GLM), { session: sid() }); R1.catch(() => {});
+    ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'H06 R1（main-1111）占着主站唯一的并发槽，上游压着');
+    sb.write(mainKeys, { keys: ks, allow: ['client'], group_notes: { a: 'reloaded' } });   // 同一批 key 重新写一遍：新的池实例，组内轮询从头来
+    ok(!!(await settle(h => h.keyPool.groupNotes.a === 'reloaded')), 'H06b key 池重新加载了（实例换了，key 还是那两把）');
+    const rSid = sid(), R = call(relay, req(GLM), { session: rSid }); R.catch(() => {});
+    ok(!!(await waitUntil(async () => (await H()).resources.queued === 1, { timeoutMs: 3000, stepMs: 10 })), 'H06c R 到达：轮询从头来，又选到 main-1111，排在 R1 的后面');
+    held.shift().fail(429, ERR[429][1]);                   // R1 的 main-1111 报额度错误 → main-1111 × glm-5.4 熔断 5 分钟
+    ok(!!(await waitUntil(() => held.length === 1 && held[0].h.auth === 'Bearer main-2222', { timeoutMs: 3000, stepMs: 10 })), 'H06d R 先拿到槽：不再用已经熔断的 main-1111，换 main-2222 发出（上游压着）；R1 排在它后面，等着换 key 重发');
+    const n2 = total('new-api');                           // 从这里起上游收到的请求：R 的那一枚已经发出去了（上面的 main-2222），接下来只该有 R / R1 换 key 之后的重发
+    await reset();                                         // 清空熔断：main-1111 又可用了
+    eq((await H()).keyPool.keys.map(k => k.state), ['active', 'active'], 'H06e 清空熔断之后两把 key 都可用');
+    delete acts['new-api|' + GLM];
+    held.shift().fail(429, ERR[429][1]);                   // R 的 main-2222 也报额度错误 → 这个请求要换 key
+    const [x1, x] = await Promise.all([R1, R]), after = hits['new-api'].slice(n2);
+    eq([x.status, x1.status, after.map(h => h.auth.replace(/^Bearer /, '')), after.filter(h => h.session === rSid).length], [429, 200, ['main-1111'], 0], 'H06f R 换 key 的时候不选它已经放弃过的 main-1111（哪怕清空熔断之后它又可用了）；池里没有别的可换 → 429 交回，上游没有再收到 R 用 main-1111 发的请求。这之后上游多收到的那个请求是 R1 重发的（它没放弃过 main-1111；它的 main-2222 刚被 R 的额度错误熔断，所以换回 1111）、200');
+    eq(await res0(), [0, 0, 0], 'H06g 结束后并发槽 / 队列 / Buffer 归零');
+  }
+  }   // H 段结束
   await proc?.stop(); proc = null;
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
@@ -1174,4 +1254,4 @@ try {
   if (failed) console.error('sandbox: ' + sb.dir); else sb.rm();
 }
 if (failed) process.exit(1);
-console.log(`PASS ${T.n} checks（收口矩阵 M01–M34 + 17c E 段 + 17d F 段 + 17e G 段：模型路由 / 双向兜底 / 并发退避 / 高峰分流 / 夜间强制与截止 / 优先级 / 状态与管理端 / 有效应答才确认绑定 / 真实尝试次数 / 统一硬约束 / key 池热加载 / 统一最终准入 / 有效应答才回探成功）`);
+console.log(`PASS ${T.n} checks（收口矩阵 M01–M34 + 17c E 段 + 17d F 段 + 17e G 段 + 17f H 段：模型路由 / 双向兜底 / 并发退避 / 高峰分流 / 夜间强制与截止 / 优先级 / 状态与管理端 / 有效应答才确认绑定 / 真实尝试次数 / 统一硬约束 / key 池热加载 / 统一最终准入 / 有效应答才回探成功 / 放弃过的 key 不再选）`);

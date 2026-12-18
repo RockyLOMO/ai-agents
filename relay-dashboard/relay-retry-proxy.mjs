@@ -213,6 +213,13 @@
 //   · 提前应答 + Connection: close（入口的 lingerClose）：请求体没收完就要应答、而这条连接是客户端要求"回完即关"的 → 应答改成 keep-alive 的。Node 对这类
 //     连接是应答一写完就关，客户端还在往里写时带着没读走的数据关连接 = 对端复位，这个应答可能丢（本机 Windows 实测：上传 8 MiB 的途中回 401，
 //     300 次丢 10 次，17d 同样会丢）；改完 300 / 300 完整。发完的由客户端自己关，发到一半不发的由 upload_idle_timeout_ms 断开。
+// 2026-12-17f（17e Review 的两个已复现问题，docs/2026-12-18-relay-core-routing-17f-review-fix-release-plan.md）：改了入口和 core/key-pool.mjs，其余七个 core 模块不变。
+//   · 上游的错误原样交回（passThrough 里不读错误体、直接交回的那些状态）：请求体还没收完的时候，同 replyJson / passError 一样走 dropUpload / lingerClose ——
+//     剩下的上传只排空、不保留、不记账。17e 只在 passError 那条路上做了：这一条路上请求体还在整份留着（8 MiB 的请求记账涨到 8 MiB），预算被别的在途请求
+//     占着的时候会多出一次 Buffer 拒绝，并把已经开始交回的错误应答掐断（客户端只拿到前半段 + ECONNRESET）；Connection: close 的连接也还会被复位弄丢应答。
+//   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
+//     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
+//     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
 // =====================================================================================================================
 import http from 'node:http';
 import fs from 'node:fs';
@@ -230,7 +237,7 @@ import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-17e';
+const BUILD = '2026-12-17f';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -595,7 +602,8 @@ const streamable = req => SNAP.STREAM && SNAP.GZIP_LEVEL && (registry.byModel.si
 const NEXT_RESERVE_MS = 10000;                           // 并发限流的本地退避要给下一层候选留的时间（至少 1 次尝试 + 这么多毫秒，见 handle 的 concurrent 分支）
 const errorBody = (type, message) => ({ type: 'error', error: { type, message } });
 // 代理要提前应答了、而客户端的请求体还没收完（2026-12-17e）：剩下的上传只排空、一块都不留、不再记账（StreamBody.discard）。
-// 代理自己生成的应答（replyJson）和原样交回的上游错误（passError）都从这里走；onRequestError 的那几种（413 / 408 / 预算）收请求体的那一层已经自己排空了
+// 代理自己生成的应答（replyJson）和原样交回的上游错误（passError；passThrough 里不读错误体、直接交回的那些状态也是，2026-12-17f）都从这里走；
+// onRequestError 的那几种（413 / 408 / 预算）收请求体的那一层已经自己排空了
 const dropUpload = clientRes => { try { clientRes.req?.trace?.live?.discard(); } catch { /* ignore */ } };
 // 同样的场合（请求体还没收完就要应答），而这条连接是客户端要求"回完即关"的（Connection: close）：应答改成 keep-alive 的，不急着关（2026-12-17e）。
 // Node 对这类连接是应答一写完就关；客户端还在往里写，带着没读走的数据关连接 = 对端复位，它手里这个应答可能就丢了（本机 Windows 实测：上传 8 MiB 的途中
@@ -671,6 +679,7 @@ function passThrough(clientReq, clientRes, x) {
   tr.served = status;                                     // 上游用这个状态码开始应答了（查询页面的 24h 用量按它判断这次调用算不算数）
   tr.upstream = x.providerId; tr.headAt = Date.now();     // 上游开始应答的时刻（查询页面的"首字节"）
   tr.isSse = /event-stream/i.test(String(res.headers['content-type'] || ''));
+  if (!ok) { dropUpload(clientRes); lingerClose(clientRes); }   // 上游的错误原样交回（2026-12-17f，同 passError）：请求体还没收完 → 剩下的只排空、不保留、不记账（不去挤 Buffer 预算）；这条连接是回完即关的 → 改成 keep-alive，应答不被连接复位弄丢
   clientRes.writeHead(status, outHeaders);                 // 非流式：收到响应头时不确认绑定，等 body 完整结束（见下面 res 的 end）
   res.pipe(clientRes);
   let usage = null, outcome = null, push = null;
@@ -863,6 +872,7 @@ async function handle(clientReq, clientRes, rawBody) {
   const yielded = new Set();                              // 意图那一层在这个请求里因为别的失败放弃过（现在只有"并发限流退避耗尽"）：只在这种失败之后才用的兜底这时才算数
   const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
   const shunned = new Set();                              // 发送前发现已经不可用 / 被删掉的 key 的稳定 ID：这个请求里不再选它（2026-12-17e）。每被拒一次就少一把可选的，所以"本地重新选 key"的次数是有限的
+                                                          // 正常选 key、额度错误后的 key 轮换、half-open 回探都带着它（KeyPool 的 candidates / earliestKey / tryProbe 的 skip，2026-12-17f）
   let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
   let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '';   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403（它不能原样交回客户端）
   const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
@@ -1004,7 +1014,7 @@ async function handle(clientReq, clientRes, rawBody) {
         }   // 夜间硬准入：这个 provider 此刻不能发
         const pool = poolOf(u.t.providerId), pooled = pooledFor(u);
         const probes = u.lv === levels[0] && decision.intentRuleId === 'weekday-peak' ? Math.max(snap.KEY_PROBES, pool.KEYS.length) : snap.KEY_PROBES;   // 时段分流最多检查一轮活动池，仍受总探测时长限制
-        const avail = u.done ? [] : pool.candidates(model, pooled, now, lv(model)).filter(i => i < 0 || !shunned.has(pool.KEYS[i].id));   // 这一层这个 provider 现在可用的 key（本请求已放弃的、发送前被发现不可用的，都视为没有）；本请求已放弃它的视为没有
+        const avail = u.done ? [] : pool.candidates(model, pooled, now, lv(model), shunned);   // 这一层这个 provider 现在可用的 key（本请求已放弃的、发送前被发现不可用的，都视为没有）
         if (avail.length && u.fails < probes) {           // 本请求在这一层的试 key 额度用完就不再选
           keyIdx = pool.choose(model, avail, binding && binding.model === model && binding.providerId === u.t.providerId ? binding : null, now);
           key = keyIdx !== null && keyIdx >= 0 ? pool.KEYS[keyIdx] : null;
@@ -1012,7 +1022,7 @@ async function handle(clientReq, clientRes, rawBody) {
           break;
         }
         if (!avail.length && fbOn && !(attempted && pool.KEYS.length === 1 && levels.length === 1 && u.t.providerId !== PRIMARY && pooled)) {
-          const pr = pool.tryProbe(model, pooled, now, lv(model));   // 这一层所有 key 都在熔断，但离上次"回探"已超过 PROBE_MS → 放一个请求回去探（half-open：同一个模型同一时刻只放一个）
+          const pr = pool.tryProbe(model, pooled, now, lv(model), shunned);   // 这一层所有 key 都在熔断，但离上次"回探"已超过 PROBE_MS → 放一个请求回去探（half-open：同一个模型同一时刻只放一个）；不拿这个请求已经放弃的 key 探，池里的 key 都被它放弃过就不探（名额留给别的请求，2026-12-17f）
           if (pr) { keyIdx = pr.i; key = pr.i >= 0 ? pool.KEYS[pr.i] : null; probing = true; found = true; log(`回探 ${model}：${pooled && key ? `用 key ${key.label}` : ''}试一次，成功就切回 ${clientReq.url}`); break; }
         }
         if (!avail.length) pool.noteSkip(model, pooled, now, lv(model));   // 只记"整层都没有可用 key"的情况；"本请求额度用完"上面已经记过
@@ -1180,7 +1190,7 @@ async function handle(clientReq, clientRes, rawBody) {
         tr.reason = f.reason; u.fails++; u.failMs += Date.now() - sentAt;
         const probes = u.lv === levels[0] && decision.intentRuleId === 'weekday-peak' ? Math.max(snap.KEY_PROBES, pool.KEYS.length) : snap.KEY_PROBES;
         if (pooled && u.fails < probes && u.failMs < snap.KEY_PROBE_BUDGET_MS) {   // 失败回得快（多半是这个 key 自己的限额）就在这个模型上多试几个 key；回得慢就尽快换下一级模型
-          const rest = probing ? [pool.earliestKey(model)] : pool.candidates(model, true, at, lv(model));
+          const rest = (probing ? [pool.earliestKey(model, shunned)] : pool.candidates(model, true, at, lv(model), shunned)).filter(i => i !== null);   // 不选这个请求已经放弃过的 key（2026-12-17f）；都没有 → 不换
           const nxt = rest.length ? pool.weightedPick(rest, at) : null;
           if (nxt !== null && nxt !== keyIdx) {
             const failed = key;

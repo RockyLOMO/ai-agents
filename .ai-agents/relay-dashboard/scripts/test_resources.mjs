@@ -16,6 +16,9 @@
 //   J 请求资源生命周期（2026-12-17e E03 / E04）：异步 gzip 期间客户端取消，不给压缩副本记账；上传还没结束时代理提前应答，剩下的请求体只排空、不记账；
 //     结束后 inFlight / queued / buffered 都是 0。提前应答的时候客户端还在往这条 Connection: close 的连接里写（open() 的默认）：应答要完整送到
 //     （不能被"回完就关连接"的复位弄丢，E04a / E04b；入口的 lingerClose），应答之后不再上传的连接在 upload_idle_timeout_ms 内断开（E04c）。
+//   K 上游的错误原样透传时的请求体（2026-12-17f H01–H03）：上传还在进行、上游就回了错误、代理原样交回（passThrough，不是"读完错误体再分类"那条路）——
+//     剩下的请求体只排空、不缓存、不记账；不因为它多出一次 Buffer 拒绝、把已经开始交回的错误应答掐断（H01）；Connection: close 的连接改成 keep-alive（H02）；
+//     两种连接上错误应答都原样、完整地交回，上游只收到这 1 个请求，结束后计数归零（H03）。
 // 用法：在 scripts 下执行 node test_resources.mjs（约 1 分钟，端口随机，临时目录在 %TEMP%\ai\<当天>\relay-resources 下；全过才自己清掉）。
 import fs from 'node:fs';
 import http from 'node:http';
@@ -36,7 +39,7 @@ const keysN = n => Array.from({ length: n }, (_, i) => ({ key: 'main-' + String(
 const ADMIN = { authorization: ADMIN_AUTH };
 
 // ---- 假上游 ----
-const mode = { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gz429For: '', slowKey: '', holdMs: 0 };
+const mode = { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gz429For: '', slowKey: '', holdMs: 0, split: 0 };
 const hits = [], held = [];
 let live = 0;                                              // 假上游此刻真正在处理（还没回完）的请求数，不含后台探测：I 段用来看"同一时刻真实在途不超过并发上限"
 const mock = await serve(async (req, res) => {
@@ -45,6 +48,14 @@ const mock = await serve(async (req, res) => {
   if (mode.reply === 'early-400') {                          // 2026-12-17e E04b：请求头一到就回 400、不等请求体（代理那头客户端还在上传）；请求体照读照丢
     hits.push({ auth: String(req.headers.authorization || ''), bytes: 0, gz: false });
     req.resume(); res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":{"message":"bad request"}}'); return;
+  }
+  if (mode.reply === 'early') {                           // 2026-12-17f H01–H03：请求头一到就回上游的错误（mode.status + mode.body），不等请求体，代理原样透传；mode.split > 0 = 先发这么多字节、其余的等测试放行（held 里的 end()）
+    hits.push({ auth: String(req.headers.authorization || ''), bytes: 0, gz: false });
+    req.resume();
+    res.writeHead(mode.status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(mode.body)) });
+    res.write(mode.body.slice(0, mode.split || mode.body.length));
+    if (mode.split) held.push({ auth: '', res, end: () => { if (!res.destroyed) res.end(mode.body.slice(mode.split)); }, destroy: () => { if (!res.destroyed) res.destroy(); } }); else res.end();
+    return;
   }
   let text = '', gz = false;
   try { ({ text, gz } = await readBody(req)); } catch { return; }   // 代理那边超限 / 断开：这次上传作废
@@ -84,7 +95,7 @@ const base = { upstream: mock.url, port, retry_waits_ms: [], key_pool_file: sb.w
 let proc;
 const boot = async (extra = {}, keys = 2, args) => {   // args = 交给代理副本的 node 参数（F 段传 --expose-gc + gc-hook，F5 量内存用）
   await proc?.stop(); hits.length = 0; held.length = 0;
-  Object.assign(mode, { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gzip: false, gz429For: '', gzFirst: false, slowKey: '', holdMs: 0 });
+  Object.assign(mode, { reply: 'ok', status: 500, body: 'x', ct: 'application/json', gzip: false, gz429For: '', gzFirst: false, slowKey: '', holdMs: 0, split: 0 });
   sb.write('main.json', { keys: keysN(keys), allow: ['client'] });
   sb.write('relay-proxy.config.json', { ...base, ...extra });
   proc = await startProxy(sb.script, relay, args ? { args } : {});
@@ -618,6 +629,73 @@ try {
     const end = await untilSettled();
     eq([/authentication_error/.test(text()), /^connection: keep-alive\r?$/im.test(text()), hits.length, settled(end), end.rejected.drainStall], [true, true, 0, true, 1], 'E04c 这条连接客户端要求回完即关（Connection: close），代理的应答是 keep-alive 的（不急着关：剩下的上传它自己会关，卡住不发的上面已经断开）；没打到上游；不留槽位 / Buffer；这次断开记成一次 drainStall');
   }
+  // ================= K 上游的错误原样透传时的请求体（2026-12-17f H01–H03） =================
+  console.log('=== K ===');
+  // 上游在请求头一到就回错误、代理原样交回 —— passThrough 那条路（不是"读完错误体再分类"的 passError，E04b 走的是后者）。此时客户端还在上传 8 MiB：
+  //   剩下的请求体只排空：不缓存、不记账（H02：记账停在应答开始时已经收到的那一点上；17e 是整份 8 MiB 都留着）；
+  //   不因为剩下的请求体多出一次 Buffer 拒绝（H01：预算被别的在途请求占着的时候，17e 会把已经开始交回的错误应答掐断 —— 客户端只拿到前半段 + ECONNRESET）；
+  //   这条连接是 Connection: close 的 → 应答改成 keep-alive（入口的 lingerClose，同 E04a）；错误应答原样、完整地交回，上游只收到这 1 个请求；结束后并发槽 / 队列 / Buffer 归零
+  const K = name => !process.env.RELAY_K_CASES || process.env.RELAY_K_CASES.split(',').includes(name);   // 环境变量 RELAY_K_CASES=H01,H02：只跑这几个用例（排查用）
+  const errJson = JSON.stringify({ error: { type: 'api_error', message: 'upstream failed ' + 'x'.repeat(60000) } });   // 60 KB 的错误应答：分两段发，第二段等测试放行（应答"已经开始、还没结束"的时候，剩下的请求体到了）
+  const logFile = path.join(sb.dir, 'proxy.log'), logMark = () => { try { return fs.statSync(logFile).size; } catch { return 0; } };   // 这条用例开始之前日志已经有多长（字节）：只数它之后追加的部分 —— 前面各段（排队、Buffer 预算）本来就有"过载"的记录
+  const overloadLines = async mark => { await delay(300); return fs.readFileSync(logFile).subarray(mark).toString('utf8').split(/\r?\n/).filter(l => l.includes('过载')).length; };   // 日志是异步落盘的：稍等再数
+  const FIRST = 256 * KiB, finishOf = x => Promise.race([once(x.req, 'finish'), delay(10000)]);   // 客户端把请求体全部交出去的时刻
+  if (K('H02')) { // H02：默认预算；客户端要求回完即关（Connection: close）。17e 基线：应答头是 Connection: close，记账涨到整份 8 MiB
+    const mark = logMark();
+    await boot({});
+    Object.assign(mode, { reply: 'early', status: 500, body: errJson, split: errJson.length / 2 });
+    const body = bigOf(8), x = open({ 'content-length': String(body.length), 'user-agent': UA });
+    x.req.write(body.subarray(0, FIRST));                  // 先只发开头 256 KiB
+    ok(!!(await waitUntil(() => x.status === 500 && x.chunks.length > 0, { timeoutMs: 8000, stepMs: 10 })), 'H02 上游在请求头一到就回 500，代理开始原样交回（客户端已经收到前半段；此时它只发了开头的 256 KiB）');
+    const h1 = await H(), conn = x.headers.connection, heldNow = held.length;
+    x.req.write(body.subarray(FIRST)); x.req.end();        // 把剩下的 7.75 MiB 发完（上游的应答还差后半段）
+    await finishOf(x); await delay(300);
+    const mid = await H();
+    held.shift().end();                                   // 上游把后半段发完
+    await x.done;
+    const end = await untilSettled();
+    eq([x.status, x.text() === errJson, x.err, hits.length, end.rejected.budget, settled(end), end.endpoints.every(e => e.inFlight === 0 && e.queued === 0)], [500, true, '', 1, 0, true, true], 'H02b 错误应答原样、完整地交回（60 KB 一个字节不少，客户端没有连接错误）；上游只收到这 1 个请求；没有多出 Buffer 拒绝；结束后并发槽 / 队列 / Buffer 归零');
+    ok(mid.buffered <= FIRST, `H02c 错误应答开始以后，剩下的请求体只排空：不缓存、不记账 —— 记账停在 ${mid.buffered} 字节（应答开始时 ${h1.buffered}；不会超过客户端在那一刻之前发出去的 ${FIRST} 字节）`);
+    eq([conn, heldNow], ['keep-alive', 1], 'H02d 客户端要求回完即关、而请求体还没收完：应答是 keep-alive 的（入口的 lingerClose，同 E04a）；上游的应答那时候还差后半段没发');
+    eq(await overloadLines(mark), 0, 'H02e 这条用例里代理日志没有多出"过载（budget）"');
+  }
+  if (K('H01')) { // H01：预算被另一条在途请求占着（预算 16 MiB，A 的 12 MiB 请求体压在上游不应答）。17e 基线：剩下的请求体照旧记账 → 挤爆预算 → Buffer 拒绝 1 次，已经开始交回的 500 被掐断
+    const mark = logMark();
+    await boot({ max_request_bytes: 16 * MiB, max_buffered_bytes: 16 * MiB });
+    mode.reply = 'hold';
+    const aBody = bigOf(12), A = open({ 'content-length': String(aBody.length), 'user-agent': UA });
+    A.req.end(aBody);
+    ok(!!(await waitUntil(async () => held.length === 1 && (await H()).buffered >= 12 * MiB, { timeoutMs: 20000, stepMs: 20 })), 'H01 A 的 12 MiB 请求体收完了、压在上游不应答：16 MiB 的预算已经占着 12 MiB');
+    Object.assign(mode, { reply: 'early', status: 500, body: errJson, split: errJson.length / 2 });
+    const body = bigOf(8), x = open({ 'content-length': String(body.length), 'user-agent': UA });
+    x.req.write(body.subarray(0, FIRST));
+    ok(!!(await waitUntil(() => x.status === 500 && x.chunks.length > 0, { timeoutMs: 8000, stepMs: 10 })), 'H01b 上游对 B 请求头一到就回 500，代理开始原样交回（B 只发了开头的 256 KiB）');
+    x.req.write(body.subarray(FIRST)); x.req.end();
+    await finishOf(x); await delay(300);
+    eq(held.length, 2, 'H01c B 把剩下的 7.75 MiB 发完了：上游的错误应答还差后半段（A 也还压着）');
+    for (const h of held.splice(0)) h.end();               // 上游把 B 的后半段发完；A 也放行
+    await Promise.all([A.done, x.done]);
+    const end = await untilSettled();
+    eq([x.status, x.text() === errJson, x.err, A.status, hits.length, end.rejected.budget, settled(end)], [500, true, '', 200, 2, 0, true], 'H01d B 的错误应答原样、完整地交回（没有被掐断，客户端没有连接错误）；A 照常 200；上游只收到这 2 个请求；剩下的请求体没有去挤预算：Buffer 拒绝 0 次；结束后归零');
+    eq(await overloadLines(mark), 0, 'H01e 这条用例里代理日志没有多出"过载（budget）"');
+  }
+  if (K('H03')) { // H03：客户端一次把 8 MiB 全写出去（E04b 的发法），上游一上来就把整个错误应答发完。Connection: close（每次一条新连接）和 keep-alive 两种连接各来 6 次
+    const mark = logMark();
+    await boot({});
+    Object.assign(mode, { reply: 'early', status: 502, body: errJson, split: 0 });
+    const body = bigOf(8), rows = [];
+    for (const agent of [false, ka]) for (let i = 0; i < 6; i++) {
+      const x = open({ 'content-length': String(body.length), 'user-agent': UA }, '/v1/messages?beta=true', agent);
+      x.req.end(body);
+      await Promise.all([x.done, finishOf(x)]);
+      rows.push([x.status, x.text() === errJson, x.err, x.headers.connection]);
+      await untilSettled(4000);
+    }
+    eq(rows.filter(r => r[0] === 502 && r[1] && !r[2]).length, 12, 'H03 12 次都原样、完整地拿到了上游的 502 应答（60 KB），客户端没有连接错误');
+    eq([[...new Set(rows.slice(0, 6).map(r => r[3]))], rows[6][3]], [['keep-alive'], 'keep-alive'], 'H03b 请求体没收完就应答：Connection: close 的连接，应答也是 keep-alive 的（入口的 lingerClose）；本来就是 keep-alive 的照旧');
+    const end = await untilSettled();
+    eq([hits.length, end.rejected.budget, settled(end), await overloadLines(mark)], [12, 0, true, 0], 'H03c 上游只收到这 12 个请求（每个一次，没有重试）；没有多出 Buffer 拒绝、没有"过载"日志；结束后并发槽 / 队列 / Buffer 归零');
+  }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {
@@ -625,4 +703,4 @@ try {
   if (failed) console.error('sandbox: ' + sb.dir); else sb.rm();
 }
 if (failed) process.exit(1);
-console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游 / 并发槽生命周期 / 请求资源生命周期）`);
+console.log(`PASS ${t.n} checks（资源上限 / 重试预算 / 熔断期间不打上游 / 并发槽生命周期 / 请求资源生命周期 / 上游错误原样透传时的请求体）`);

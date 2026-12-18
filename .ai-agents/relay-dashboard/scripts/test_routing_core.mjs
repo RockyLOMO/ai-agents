@@ -489,6 +489,22 @@ try {
   ok(fb[GLM] && fb[GLM].using.includes('临时兜底') && fb[GLM].skip[0] === GLM && fb[GLM].until === new Date(nowK + 5 * 60e3).toISOString() && fb[GLM].down503.length === 0, 'D13b fbOpenNow：源模型这一级在熔断 → 跳过并记下最早恢复时间');
   const p9 = mkPool(true).load({ keys: [{ key: 'main-1111', group: 'a' }] });
   eq(p9.fbOpenNow(), {}, 'D13c 没有已知源模型 / 没有跳过的级：fbOpenNow 是空的');
+  // shunned（2026-12-17f）：一个请求不再选的 key（发送前发现已经不可用 / 被删掉的，按稳定 ID 记）。正常选 key 的候选、key 轮换用的候选、half-open 回探挑的 key 都不带它们；
+  // 这个请求没有能回探的 key 时不占回探的名额（probing / probeAt 都不动）—— 别的请求照常回探
+  nowK = 1_000_000;
+  const pS = mkPool(true).load({ keys: [{ key: 'main-1111', group: 'a' }, { key: 'main-2222', group: 'a' }, { key: 'main-3333', group: 'a' }] });
+  const shun = new Set([pS.KEYS[0].id]), allOf = () => new Set(pS.KEYS.map(k => k.id));
+  eq([pS.candidates(GLM, true, nowK), pS.candidates(GLM, true, nowK, GLM, shun), pS.candidates(GLM, false, nowK, GLM, shun)], [[0, 1, 2], [1, 2], [KP.NO_KEY]], 'D14 candidates(…, skip)：这个请求不再选的 key 不在候选里；客户端自带凭证的虚拟 key 不受影响');
+  const picksS = new Set(); for (let i = 0; i < 9; i++) picksS.add(pS.weightedPick(pS.candidates(GLM, true, nowK, GLM, shun), nowK));
+  ok(picksS.size === 2 && picksS.has(1) && picksS.has(2) && [1, 2].includes(pS.choose(GLM, pS.candidates(GLM, true, nowK, GLM, shun), { keyId: pS.KEYS[0].id }, nowK)), 'D14b 拿这些候选轮换 / 选择：9 次只会落在 2222 / 3333 上；会话绑定的正好是被放弃的那把 → 不用它，在剩下的里面分一把');
+  for (const i of [0, 1, 2]) pS.pairCool.set(KP.pairKey(i, GLM), nowK + (i + 1) * 60000);   // 三把都熔断：1111 最早到期、3333 最晚
+  eq([pS.earliestKey(GLM), pS.earliestKey(GLM, shun), pS.earliestKey(GLM, allOf())], [0, 1, null], 'D14c earliestKey(…, skip)：回探 / 回探后的 key 轮换挑冷却最早到期的那把，跳过这个请求不再选的；全都被跳过 → null');
+  const prS = pS.tryProbe(GLM, true, nowK, 'src|' + GLM, shun);
+  eq([prS && prS.i, pS.probing.has(GLM), pS.probeAt.get('src|' + GLM)], [1, true, nowK], 'D14d tryProbe(…, skip)：half-open 回探用的是没被这个请求放弃的 key 里冷却最早到期的那把（2222），不是 1111');
+  pS.probeDone(GLM);
+  eq([pS.tryProbe(GLM, true, nowK + 30000, 'src|' + GLM, allOf()), pS.probing.has(GLM), pS.probeAt.get('src|' + GLM)], [null, false, nowK], 'D14e 这个请求能回探的 key 都被它自己放弃过 → 不回探；也不占回探的名额：probing 里没留东西、回探节奏没被它重置');
+  const prO = pS.tryProbe(GLM, true, nowK + 30000, 'src|' + GLM);
+  eq([prO && prO.i, prO && prO.tag], [0, '#1(…1111)'], 'D14f 紧接着的另一个请求（没放弃过 key）照常回探：同一时刻就能探 1111');
   // ================= E SessionStore =================
   console.log('=== E SessionStore ===');
   let stNow = 1_000_000;
@@ -945,7 +961,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这八个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-17e', '2026-12-17e'], 'J2b buildOf 从入口读出当前版本号（2026-12-17e）');
+  eq([buildOf(), buildIdEntry], ['2026-12-17f', '2026-12-17f'], 'J2b buildOf 从入口读出当前版本号（2026-12-17f）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
