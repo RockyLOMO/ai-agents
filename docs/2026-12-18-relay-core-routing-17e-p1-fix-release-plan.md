@@ -116,7 +116,7 @@
 
 | ID | 名称 | 依赖 | 修改位置 | 状态 |
 | --- | --- | --- | --- | --- |
-| T-00 | 回归先行：写 G 段（E01、E02、E05–E10）、J 段（E03、E04、E07）、单测，在 17d 基线上跑出 FAIL | — | 只改测试和夹具 | 已完成（12 项在 17d 基线上全部 exit=1，见 6.5） |
+| T-00 | 回归先行：写 G 段（E01、E02、E05–E10）、J 段（E03、E04、E07）、单测，在 17d 基线上跑出 FAIL | — | 只改测试和夹具 | 已完成（13 项在 17d 基线上全部 exit=1，见 6.5） |
 | T-01 | 统一路由硬约束 | T-00 | `core/model-router.mjs`（新增 `nightConstraint`）、入口 `compile` | 已完成 |
 | T-02 | 请求资源生命周期 | T-00 | `core/transport.mjs`（`budget`、`StreamBody.discard`）、入口 server 回调 / `replyJson` / `passError` | 已完成 |
 | T-02b | 提前应答 + `Connection: close`（计划外，见 4.2） | T-00、T-02 | 入口 `lingerClose`、`test_resources.mjs` J 段 E04c | 已完成 |
