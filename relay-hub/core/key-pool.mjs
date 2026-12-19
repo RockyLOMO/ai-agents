@@ -105,11 +105,11 @@ export class KeyPool {
   groupWeight(g) { return Object.prototype.hasOwnProperty.call(this.GROUP_WEIGHTS, g) ? this.GROUP_WEIGHTS[g] : 1; }
   // 这个模型此刻可用的候选。不由池子接管的请求只有"客户端自己的 key"这一个（虚拟 key NO_KEY）
   // skip = 这个请求不再选的 key 的稳定 ID（发送前发现已经不可用 / 被删掉的，2026-12-17f）：给了就不在候选里。正常选 key、额度错误后的 key 轮换用的候选都从这里出
-  candidates(model, pooled, now = this.now(), lv = model, skip = null) {
+  candidates(model, pooled, now = this.now(), lv = model, skip = null, only = null) {
     if (this.level503Down(lv, now)) return [];           // 刚被多个 key 报了 503：只留给回探
     if (!pooled) return now >= this.pairT(NO_KEY, model) ? [NO_KEY] : [];
     const out = [];
-    this.KEYS.forEach((k, i) => { if (!skip?.has(k.id) && this.groupWeight(k.group) > 0 && this.usable(i, model, now)) out.push(i); });
+    this.KEYS.forEach((k, i) => { if (!skip?.has(k.id) && (!only || only.has(k.id)) && this.groupWeight(k.group) > 0 && this.usable(i, model, now)) out.push(i); });
     return out;
   }
   // 全池都有"仍然有效的额度耗尽证据"（每把有效组内的 key 对这个模型都报过额度错误）：兜底规则的 match.failureKinds: ['exhausted'] 用它判断激活条件。
@@ -175,15 +175,15 @@ export class KeyPool {
   }
   // 这一级所有 key 都在熔断（或整级因 503 下线）：隔了 PROBE_MS 就放一个请求回去探（half-open）。同一个模型同一时刻只放一个：成功（2xx）才解除，失败就接着熔断。
   // 回探挑冷却最早到期的那个 key（≈ 最久没试过的），这样每个回探窗口会轮到不同的 key。
-  earliestKey(model, skip = null) {                       // 冷却最早到期的那个 key（≈ 最久没试过的）：回探 / 回探后的 key 轮换用它，这样每个回探窗口会轮到不同的 key；skip 同 candidates（这个请求不再选的不挑，2026-12-17f）
+  earliestKey(model, skip = null, only = null) {                       // 冷却最早到期的那个 key（≈ 最久没试过的）：回探 / 回探后的 key 轮换用它，这样每个回探窗口会轮到不同的 key；skip 同 candidates（这个请求不再选的不挑，2026-12-17f）
     let best = null;
-    this.KEYS.forEach((k, i) => { if (skip?.has(k.id) || this.groupWeight(k.group) <= 0) return; if (best === null || Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)) < Math.max(this.keyCool.get(best) || 0, this.pairT(best, model))) best = i; });
+    this.KEYS.forEach((k, i) => { if (skip?.has(k.id) || (only && !only.has(k.id)) || this.groupWeight(k.group) <= 0) return; if (best === null || Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)) < Math.max(this.keyCool.get(best) || 0, this.pairT(best, model))) best = i; });
     return best;
   }
   // skip：这个请求不再选的 key 不拿来回探（2026-12-17f）。池里的 key 都被它放弃过 → 不回探，而且不算一次回探（probing、回探节奏都不动）—— 回探留给别的请求
-  tryProbe(model, pooled, now = this.now(), lv = model, skip = null) {  // 整级因 503 下线（levelCool）期间同样按这个节奏回探：那正是"下线后怎么恢复"的办法
+  tryProbe(model, pooled, now = this.now(), lv = model, skip = null, only = null) {  // 整级因 503 下线（levelCool）期间同样按这个节奏回探：那正是"下线后怎么恢复"的办法
     if (this.probing.has(model) || now - (this.probeAt.get(lv) || 0) < this.hot().PROBE_MS) return null;
-    const i = pooled ? this.earliestKey(model, skip) : NO_KEY;
+    const i = pooled ? this.earliestKey(model, skip, only) : NO_KEY;
     if (i === null) return null;
     this.probing.add(model); this.probeAt.set(lv, now);
     return { i, tag: i >= 0 ? this.KEYS[i].label : '' };

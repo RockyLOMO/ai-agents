@@ -24,7 +24,7 @@ import * as TR from '../../../relay-hub/core/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..', '..');
-const CORE = ['config-store.mjs', 'key-pool.mjs', 'model-router.mjs', 'provider-adapter.mjs', 'provider-router.mjs', 'session-store.mjs', 'telemetry.mjs', 'transport.mjs'];
+const CORE = ['config-store.mjs', 'go-free-pool.mjs', 'key-pool.mjs', 'model-router.mjs', 'provider-adapter.mjs', 'provider-router.mjs', 'session-store.mjs', 'telemetry.mjs', 'transport.mjs'];
 const FLASH = MR.FLASH, GLM = MR.GLM;
 const T = tally(); let N = 0;
 const ok = (c, what) => { N++; T.ok(!!c, what); };
@@ -968,10 +968,10 @@ try {
   // ================= J 静态结构 / 构建清单 / 旧单文件 build =================
   console.log('=== J 结构 / 构建 / 旧 build ===');
   const coreDir = path.join(BUILD_DIR, 'core');
-  eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这八个模块（实施计划 §3）');
+  eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-17g', '2026-12-17g'], 'J2b buildOf 从入口读出当前版本号（2026-12-17g）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19a', '2026-12-19a'], 'J2b buildOf 从入口读出当前版本号（2026-12-19a）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -983,10 +983,10 @@ try {
     }
     ok(!/\brequire\s*\(/.test(text), `J3 ${f} 不含 require()（原生 ESM）`);
   }
-  eq(badSpecs, [], 'J3b 八个 core 模块只 import node: 内置模块和 core 里的兄弟模块（没有第三方依赖、没有反向依赖入口）');
-  eq(coreDeps, ['provider-router.mjs → model-router.mjs'], 'J3c core 之间的依赖只有 provider-router → model-router（单向、无环）');
+  eq(badSpecs, [], 'J3b 九个 core 模块只 import node: 内置模块和 core 里的兄弟模块（没有第三方依赖、没有反向依赖入口）');
+  eq(coreDeps, ['go-free-pool.mjs → config-store.mjs', 'go-free-pool.mjs → model-router.mjs', 'go-free-pool.mjs → provider-adapter.mjs', 'provider-router.mjs → model-router.mjs'], 'J3c core 之间的依赖为单向无环 DAG');
   const entryText = fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8');
-  eq(CORE.filter(f => !entryText.includes(`'./core/${f}'`)), [], 'J4 入口 import 了全部八个 core 模块');
+  eq(CORE.filter(f => !entryText.includes(`'./core/${f}'`)), [], 'J4 入口 import 了全部九个 core 模块');
   const strip = l => l.replace(/\s+\/\/.*$/, '');
   const codeLines = f => fs.readFileSync(f, 'utf8').split(/\r?\n/).map((l, i) => [i + 1, l]).filter(([, l]) => { const t = l.trim(); return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')); }).map(([i, l]) => [i, strip(l)]);
   for (const f of ['transport.mjs', 'key-pool.mjs']) {
@@ -1006,7 +1006,7 @@ try {
   const cp = path.join(sb.dir, 'buildcopy');
   const cpEntry = copyBuild(cp);
   ok(fs.existsSync(cpEntry) && path.basename(cpEntry) === ENTRY && fs.existsSync(path.join(cp, 'core', 'model-router.mjs')), 'J8 copyBuild：入口 + core\\ 原样一起复制');
-  eq(verifyBuild(cp, man), null, 'J8b verifyBuild：刚复制出来的 build 和母本清单完全一致（入口 + 8 个 core 文件同版本）');
+  eq(verifyBuild(cp, man), null, 'J8b verifyBuild：刚复制出来的 build 和母本清单完全一致（入口 + 9 个 core 文件同版本）');
   fs.appendFileSync(path.join(cp, 'core', 'model-router.mjs'), '\n');
   ok(/内容/.test(verifyBuild(cp, man) || ''), 'J8c verifyBuild：任意一个 core 文件被改过 → 报内容和清单不一致');
   copyBuild(cp);
@@ -1079,6 +1079,39 @@ try {
     const postProbe = probeReqs.find(r => r.method === 'POST');
     eq([!!postProbe, postProbe && postProbe.ct, rg], [true, 'application/json', 'relay-a'], 'J12 probeKeys：POST /v1/messages 探测带 content-type: application/json，从 503 报文正确学到中转分组 relay-a（17g 回归）');
   } finally { await proc17?.stop(); await MP.close(); }
+  // 2026-12-19a：SessionStore 第 10 项 { via, parentIntent } 与嵌套 go-free 规则编译/虚拟节点
+  {
+    const KIMI = 'kimi-k3';
+    const ss10 = new SS.SessionStore({ primaryId: 'new-api' });
+    const k1 = 'a'.repeat(64);
+    ss10.confirm(k1, 'glm-5.4', { model: 'bravo-free', providerId: 'opencode', by: 'existing-binding', want: 'glm-5.4', via: 'go-free', parentIntent: 'glm-5.4' }, 0, 1000);
+    const snap10 = ss10.snapshot(2000);
+    const bArr = snap10[0][1].bindings[0];
+    eq([bArr.length, bArr[8], bArr[9]], [10, null, { via: 'go-free', parentIntent: 'glm-5.4' }], 'E12 snapshot 无 restore 时第 9 项补 null、第 10 项写 { via, parentIntent }');
+    const ss10b = new SS.SessionStore({ primaryId: 'new-api' });
+    ss10b.restore(snap10);
+    const rb = ss10b.binding(k1, 'glm-5.4');
+    eq([rb.model, rb.providerId, rb.via, rb.parentIntent], ['bravo-free', 'opencode', 'go-free', 'glm-5.4'], 'E12b restore 正确读回第 10 项 via/parentIntent');
+    const ss10c = new SS.SessionStore({ primaryId: 'new-api' });
+    ss10c.restore([[k1, { last: 1000, bindings: [['glm-5.4', 'kimi-k3', 'new-api', '1234', 'a', 1000, 'existing-binding', '']] }, null, null]]);
+    const rc = ss10c.binding(k1, 'glm-5.4');
+    eq([rc.model, rc.via, rc.parentIntent], ['kimi-k3', undefined, undefined], 'E12c 8 项旧数组向后兼容');
+  }
+  {
+    const KIMI = 'kimi-k3';
+    const regGF = new MR.ModelRegistry({ primaryId: 'new-api', upstreams: { opencode: { base_url: 'https://opencode.ai/inference/go/anthropic', models: [FLASH] } } });
+    const rulesGF = MR.compileRules(MR.builtinRules({ night_opencode_enabled: false, claude_session_routing: false }, { nightWindow: { from: 1380, to: 540 }, nightProviders: ['opencode'], nightModel: FLASH, grace: 300 }), [
+      { id: 'glm-quota-free', phase: 'fallback', priority: 750, match: { logicalModels: [GLM], failureKinds: ['exhausted'] }, action: { type: 'appendFallback', models: ['go-free'] } },
+    ], regGF);
+    const mrGF = new MR.ModelRouter({ registry: regGF });
+    mrGF.setSnapshot({ generation: 1, policy: 'aggressive', rules: rulesGF, fallbacks: { [GLM]: ['go-free', KIMI] }, chains: { [GLM]: ['go-free', KIMI] }, night: { on: false } });
+    const dGF = mrGF.evaluate({ now: Date.parse('2026-12-19T12:00:00Z'), requested: GLM, requestedRaw: GLM, hasSession: false, session: null, force: null, count: false }, MR.inspectHistory({ messages: FRESH }));
+    eq(dGF.orderedModels, [GLM, 'go-free', KIMI], 'B29 ModelRouter 重复 go-free 去重保留最高优先级槽位');
+    const prGF = new PR.ProviderRouter({ registry: regGF, getSnapshot: () => mrGF.snapshot });
+    const lvGF = prGF.levels(dGF);
+    const poolLv = lvGF.find(l => l.isGoFree);
+    eq([!!poolLv, poolLv?.kind, poolLv?.targets.length, poolLv?.ruleId, poolLv?.kinds], [true, 'pool', 0, 'glm-quota-free', ['exhausted']], 'C15 ProviderRouter 输出虚拟 pool 节点（targets 为空、不造 wireModel）');
+  }
 } catch (e) {
   failed = true;
   console.error('FAIL ' + ((e && e.stack) || e));

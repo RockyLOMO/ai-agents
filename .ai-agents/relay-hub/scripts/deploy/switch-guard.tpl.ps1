@@ -11,7 +11,9 @@ if ($gb -ne $wantBuild) { $why += 'health build=' + $gb }
 if ($null -eq $gj) { $why += 'health is not JSON' } else { foreach ($f in @('inFlight', 'queued')) { $v = $gj.PSObject.Properties[$f]; if ($v -and [int]$v.Value -lt 0) { $why += $f + ' is negative' } } }
 if (-not ($r -match '^200 ')) { $why += 'local admin page http=' + $r }
 $lh2 = (Get-FileHash "$d\relay-retry-proxy.mjs" -Algorithm SHA256).Hash; if ($lh2.Substring(0, 16) -ne $hs) { $why += 'live entry hash ' + $lh2.Substring(0, 16) + ' is not the staged ' + $hs }
-$cn = 0; if (Test-Path "$d\core") { $cn = @(Get-ChildItem "$d\core" -File -Filter '*.mjs').Count }; if ($cn -ne 8) { $why += 'live core has ' + $cn + ' files' }
+$cn = 0; if (Test-Path "$d\core") { $cn = @(Get-ChildItem "$d\core" -File -Filter '*.mjs').Count }
+$wantCn = 0; if (Test-Path "$d\manifest.json") { try { $mfG = Get-Content "$d\manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json; $wantCn = @($mfG.files | Where-Object { ([string]$_.file) -like 'core/*' }).Count } catch { $wantCn = -1 } }
+if ($wantCn -gt 0 -and $cn -ne $wantCn) { $why += 'live core has ' + $cn + ' files (manifest expects ' + $wantCn + ')' } elseif ($wantCn -lt 0) { $why += 'live manifest unreadable' }
 if ((Test-Path "$d\relay-retry-proxy.mjs.new") -or (Test-Path "$d\core.new") -or (Test-Path "$d\manifest.new.json")) { $why += 'staging files left behind' }
 "GUARD polls=$gn build=$gb inFlight=" + $(if ($gj) { $gj.inFlight } else { '?' }) + " queued=" + $(if ($gj) { $gj.queued } else { '?' }) + " liveHash=$($lh2.Substring(0, 16)) coreFiles=$cn problems=" + $(if ($why.Count) { $why -join '; ' } else { 'none' }) + " persist=" + $(if ($g -match '"persist":(\{.*?\}|null)') { $Matches[1] } else { 'n/a' })
 if ($why.Count -eq 0) { "GUARD ok: $wantBuild is up"; "SWITCH_END ok"; exit 0 }

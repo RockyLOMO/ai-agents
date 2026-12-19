@@ -75,6 +75,8 @@ export class SessionStore {
     const same = cur && cur.model === b.model && cur.providerId === b.providerId;
     // want = 规则想要的模型（时段分流想要 GLM，但 GLM 全池限额、这次由兜底的 Flash 应答了）：之后到了安全点再回到它（见 ModelRouter 的 peak-return）
     const next = { model: b.model, providerId: b.providerId, keyId: b.keyId || '', keyTail: b.keyTail || '', group: b.group || '', since: same ? cur.since : now, by: b.by, want: b.want && b.want !== b.model ? b.want : '', trusted: true, lastOk: now, gen: gen + 1 };
+    if (b.via) next.via = String(b.via);
+    if (b.parentIntent) next.parentIntent = String(b.parentIntent);
     if (b.by === 'night-switch') {
       if (cur?.restore) next.restore = { ...cur.restore };
       else if (cur && !same) next.restore = { model: cur.model, providerId: cur.providerId, keyTail: cur.keyTail || '', group: cur.group || '', since: cur.since || 0, by: cur.by || '', want: cur.want || '', trusted: !!cur.trusted, confirmed: true };
@@ -103,7 +105,10 @@ export class SessionStore {
     return [...this.map].map(([id, e]) => [id, { last: e.lastCompleted || e.last || 0,
       bindings: [...e.bindings].map(([forModel, b]) => {
         const a = [forModel, b.model, b.providerId, b.keyTail || '', b.group || '', b.since || 0, b.by || '', b.want || ''];
+        const ext = (b.via || b.parentIntent) ? { ...(b.via ? { via: b.via } : {}), ...(b.parentIntent ? { parentIntent: b.parentIntent } : {}) } : null;
         if (b.restore) a.push([b.restore.model, b.restore.providerId, b.restore.keyTail || '', b.restore.group || '', b.restore.since || 0, b.restore.by || '', b.restore.want || '', b.restore.trusted ? 1 : 0, b.restore.confirmed ? 1 : 0]);
+        else if (ext) a.push(null);
+        if (ext) a.push(ext);
         return a;
       }) },
       e.stats || null, e.force ? { model: e.force.model, as: e.force.as, at: e.force.at } : null]);
@@ -115,6 +120,11 @@ export class SessionStore {
       const b = { forModel, model: a[1], providerId: a[2], keyTail: String(a[3] || '').slice(0, 8), group: String(a[4] || '').slice(0, 16), since: Number(a[5]) || 0, by: String(a[6] || ''), want: typeof a[7] === 'string' ? a[7] : '', trusted: false, gen: 0 };
       const r = Array.isArray(a[8]) ? a[8] : null;
       if (r && r.length >= 2 && typeof r[0] === 'string' && r[0] && typeof r[1] === 'string' && r[1]) b.restore = { model: r[0], providerId: r[1], keyTail: String(r[2] || '').slice(0, 8), group: String(r[3] || '').slice(0, 16), since: Number(r[4]) || 0, by: String(r[5] || ''), want: typeof r[6] === 'string' ? r[6] : '', trusted: r[7] === 1 || r[7] === true, confirmed: r[8] === 1 || r[8] === true };
+      const ext = a[9] && typeof a[9] === 'object' && !Array.isArray(a[9]) ? a[9] : null;
+      if (ext) {
+        if (typeof ext.via === 'string' && ext.via) b.via = ext.via.slice(0, 60);
+        if (typeof ext.parentIntent === 'string' && ext.parentIntent) b.parentIntent = ext.parentIntent.slice(0, 120);
+      }
       return b;
     };
     for (const s of Array.isArray(list) ? list : []) {

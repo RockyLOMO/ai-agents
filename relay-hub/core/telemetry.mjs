@@ -15,7 +15,7 @@ const stateName = k => typeof k === 'string' && k.length > 0 && k.length <= 80 &
 const useZone = ms => new Date(ms).getTimezoneOffset() * 60e3;                          // 本地时间和 UTC 差多少毫秒
 const useIndexOf = at => Math.floor((at - useZone(at)) / USE_STEP);                      // 本地时间的"第几个 10 分钟"
 const useStartOf = h => { const ms = h * USE_STEP; return ms + useZone(ms + useZone(ms)); };   // 桶序号 → 这一刻的时间戳（时区偏移取两遍，夏令时切换的那一小时也准）
-const emptyMetrics = () => ({ attempts: 0, requests: 0, failures: Object.create(null), sseComplete: 0, sseIncomplete: 0, sseError: 0, protocolErrors: 0, afterSwitchHits: 0, afterSwitchTotal: 0, switches: 0 });
+const emptyMetrics = () => ({ attempts: 0, requests: 0, failures: Object.create(null), sseComplete: 0, sseIncomplete: 0, sseError: 0, protocolErrors: 0, afterSwitchHits: 0, afterSwitchTotal: 0, switches: 0, goFree: { entered: 0, succeeded: 0, exhausted: 0, subscriptionUsed: 0 } });
 const ring = Ctor => Array.from({ length: TOK_RING_N }, () => new Ctor(USE_N));
 // 每一圈只记非 0 的格子，写成 [槽位, 值, 槽位, 值, …]
 const sparse = a => { const o = []; for (let i = 0; i < USE_N; i++) if (a[i]) o.push(i, a[i]); return o; };
@@ -94,6 +94,13 @@ export class Telemetry {
       if (a.protocolError) m.protocolErrors++;
       if (a.outcome === 'complete') m.sseComplete++; else if (a.outcome === 'incomplete') m.sseIncomplete++; else if (a.outcome === 'error') m.sseError++;
       if (a.afterSwitch) { m.afterSwitchTotal++; if (a.cacheHit) m.afterSwitchHits++; }
+      if (a.goFreeEntered) {
+        m.goFree ||= { entered: 0, succeeded: 0, exhausted: 0, subscriptionUsed: 0 };
+        m.goFree.entered++;
+        if (a.goFreeSucceeded) m.goFree.succeeded++;
+        if (a.goFreeExhausted) m.goFree.exhausted++;
+        if (a.goFreeSubscription) m.goFree.subscriptionUsed++;
+      }
       this.dirty = this.touched = true;
     } catch { /* ignore */ }
   }
@@ -102,7 +109,8 @@ export class Telemetry {
     const totalFail = Object.values(f).reduce((x, y) => x + y, 0);
     return { attempts: m.attempts, requests: m.requests, amplification: m.requests ? Math.round(m.attempts * 100 / m.requests) / 100 : 0, failures: Object.fromEntries(Object.entries(f).sort((a, b) => b[1] - a[1]).slice(0, 12)),
       protocolErrors: m.protocolErrors, switches: m.switches, sse: { complete: m.sseComplete, incomplete: m.sseIncomplete, error: m.sseError }, failedAttempts: totalFail,
-      afterSwitch: m.afterSwitchTotal ? { hits: m.afterSwitchHits, total: m.afterSwitchTotal, rate: Math.round(m.afterSwitchHits * 1000 / m.afterSwitchTotal) / 10 } : null };
+      afterSwitch: m.afterSwitchTotal ? { hits: m.afterSwitchHits, total: m.afterSwitchTotal, rate: Math.round(m.afterSwitchHits * 1000 / m.afterSwitchTotal) / 10 } : null,
+      goFree: m.goFree ? { ...m.goFree } : { entered: 0, succeeded: 0, exhausted: 0, subscriptionUsed: 0 } };
   }
   // ---- 额度限制（近 24 小时）：哪个组 / key / 模型被上游以"额度 / 限额"拒过。和用量共用同一圈槽位，重启清零 ----
   // 只记代理认出来的两种：额度类 429 和这个 key 自身的额度 / 频率限额（kind = 'quota' / 'key'）。503、403 并发限流、401 不算。每次上游报错算一次。
@@ -235,6 +243,9 @@ export class Telemetry {
       status: r.status, switches: num(r.switches), reason: de(r.reason).slice(0, 60), err: de(r.err), kb: num(r.kb), gz: num(r.gz), read: num(r.read), ttfb: num(r.ttfb),
       tokens: t && (t.read || t.create || t.input || t.output) ? { read: num(t.read), create: num(t.create), input: num(t.input), output: num(t.output) } : null, tps: may(r.tps), gen: num(r.gen),
       outcome: ['complete', 'incomplete', 'error'].includes(r.outcome) ? r.outcome : '', attempts: num(r.attempts) };
+    if (typeof r.routePath === 'string' && r.routePath) rec.routePath = de(r.routePath).slice(0, 160);
+    if (typeof r.viaNode === 'string' && r.viaNode) rec.viaNode = txt(r.viaNode, 40);
+    if (['free', 'subscription', 'unknown'].includes(r.billing)) rec.billing = r.billing;
     Object.defineProperties(rec, { served: { value: isNum(r.served) ? r.served : (r.status >= 200 && r.status < 300 ? r.status : 0), enumerable: false }, t0: { value: isNum(r.t0) ? r.t0 : r.at, enumerable: false } });   // 和内存里的记录一样：这两个只有统计内部用，不进页面 / 文件
     return rec;
   };
@@ -265,6 +276,10 @@ export class Telemetry {
       const m = o.metrics;
       for (const k of ['attempts', 'requests', 'sseComplete', 'sseIncomplete', 'sseError', 'protocolErrors', 'afterSwitchHits', 'afterSwitchTotal', 'switches']) if (Number.isInteger(m[k]) && m[k] >= 0) this.metrics[k] = m[k];
       if (m.failures && typeof m.failures === 'object') for (const [k, v] of Object.entries(m.failures).slice(0, 24)) if (stateName(k) && Number.isInteger(v) && v >= 0) this.metrics.failures[k] = v;
+      if (m.goFree && typeof m.goFree === 'object') {
+        this.metrics.goFree ||= { entered: 0, succeeded: 0, exhausted: 0, subscriptionUsed: 0 };
+        for (const k of ['entered', 'succeeded', 'exhausted', 'subscriptionUsed']) if (Number.isInteger(m.goFree[k]) && m.goFree[k] >= 0) this.metrics.goFree[k] = m.goFree[k];
+      }
     }
     return info;
   }

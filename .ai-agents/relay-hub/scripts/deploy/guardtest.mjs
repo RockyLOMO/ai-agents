@@ -27,7 +27,7 @@ const lib = await import(pathToFileURL(path.join(path.resolve(scriptsDir), 'lib'
 const read = f => fs.readFileSync(f, 'utf8');
 const template = read(path.join(scriptsDir, 'deploy-switch.tpl.ps1')), pre = read(path.join(here, 'switch-pre.tpl.ps1')), guard = read(path.join(here, 'switch-guard.tpl.ps1'));
 const sha256 = b => crypto.createHash('sha256').update(b).digest('hex'), sha16 = f => sha256(fs.readFileSync(f)).slice(0, 16).toUpperCase();
-const WANT = '2026-12-17g', OLD = '2026-12-16h';
+const WANT = lib.buildOf(devDir), OLD = '2026-12-16h', WANT_CORE = lib.buildFiles(devDir).filter(f => f.startsWith('core/')).length;
 const OLD_HASH = sha16(oldFile), NEW_HASH = sha16(path.join(devDir, lib.ENTRY));
 if (!/^[0-9A-F]{16}$/.test(OLD_HASH)) throw new Error('bad old hash');
 
@@ -140,12 +140,12 @@ try {
     fs.copyFileSync(path.join(s.d, 'relay-retry-proxy.mjs'), path.join(s.bk, 'relay-retry-proxy.mjs')); fs.copyFileSync(s.cfg, path.join(s.bk, 'relay-proxy.config.json'));
     const sh = stage(s, 'new');
     const r = genAndRun(s, sh);
-    check('1a SYNC / LIVE_BEFORE / PRECHECK / STATE_BACKUP / SAVE 都在', new RegExp(`SYNC script=${sh} ok=True build=${WANT} core=8 staged_config_new=False`).test(r.out) && /LIVE_BEFORE build=2026-12-16h/.test(r.out) && /PRECHECK .*problems=none/.test(r.out) && /STATE_BACKUP .*bytes=\d+/.test(r.out) && /SAVE_BEFORE_STOP http=200 \{/.test(r.out), r.pick(/SYNC[^\r\n]*/) + ' | ' + r.pick(/SAVE_BEFORE_STOP[^\r\n]{0,120}/));
+    check('1a SYNC / LIVE_BEFORE / PRECHECK / STATE_BACKUP / SAVE 都在', new RegExp(`SYNC script=${sh} ok=True build=${WANT} core=${WANT_CORE} staged_config_new=False`).test(r.out) && /LIVE_BEFORE build=2026-12-16h/.test(r.out) && /PRECHECK .*problems=none/.test(r.out) && /STATE_BACKUP .*bytes=\d+/.test(r.out) && /SAVE_BEFORE_STOP http=200 \{/.test(r.out), r.pick(/SYNC[^\r\n]*/) + ' | ' + r.pick(/SAVE_BEFORE_STOP[^\r\n]{0,120}/));
     check('1b MOVED：线上入口 = 暂存哈希、core 已就位', new RegExp(`MOVED staging script left: False coreLeft: False  live hash=${sh} liveCore=True`).test(r.out), r.pick(/MOVED[^\r\n]*/));
     check('1c LIVE_AFTER / GUARD / 结束标记', new RegExp(`LIVE_AFTER build=${WANT} `).test(r.out) && /LOCAL_PAGE 200 /.test(r.out) && new RegExp(`GUARD polls=0 build=${WANT} .*problems=none`).test(r.out) && new RegExp(`GUARD ok: ${WANT} is up`).test(r.out) && /SWITCH_END ok/.test(r.out) && !/RB-|ROLLBACK/.test(r.out), r.pick(/GUARD polls[^\r\n]{0,200}/));
     const h = await waitBuild(WANT), noauth = await health(false);
     check('1d 新 build 带口令能读健康检查、不带口令 401；旧状态读回（loadedBuild=16h、recent.count=3）', !!h && noauth.status === 401 && h.persist && h.persist.loadedBuild === OLD && h.recent && h.recent.count === 3 && !(h.inFlight < 0) && !(h.queued < 0), h ? `loadedBuild=${h.persist && h.persist.loadedBuild} recent=${h.recent && h.recent.count} noauth=${noauth.status}` : 'no health');
-    check('1e 目录：入口 = 新 build、core 8 个、manifest 在、.old = 旧 build、暂存文件没有剩下', fileSha(path.join(s.d, 'relay-retry-proxy.mjs')) === NEW_HASH && fs.readdirSync(path.join(s.d, 'core')).filter(f => f.endsWith('.mjs')).length === 8 && exists(path.join(s.d, 'manifest.json')) && fileSha(path.join(s.d, 'relay-retry-proxy.mjs.old')) === OLD_HASH && !exists(path.join(s.d, 'relay-retry-proxy.mjs.new')) && !exists(path.join(s.d, 'core.new')) && !exists(path.join(s.d, 'manifest.new.json')));
+    check(`1e 目录：入口 = 新 build、core ${WANT_CORE} 个、manifest 在、.old = 旧 build、暂存文件没有剩下`, fileSha(path.join(s.d, 'relay-retry-proxy.mjs')) === NEW_HASH && fs.readdirSync(path.join(s.d, 'core')).filter(f => f.endsWith('.mjs')).length === WANT_CORE && exists(path.join(s.d, 'manifest.json')) && fileSha(path.join(s.d, 'relay-retry-proxy.mjs.old')) === OLD_HASH && !exists(path.join(s.d, 'relay-retry-proxy.mjs.new')) && !exists(path.join(s.d, 'core.new')) && !exists(path.join(s.d, 'manifest.new.json')));
     const v1 = exists(path.join(s.bk, 'relay-proxy-state.v1.json')) ? JSON.parse(read(path.join(s.bk, 'relay-proxy-state.v1.json'))) : null;
     check('1f 备份里的状态副本是旧 build 写的那份（v1、build 16h）', !!v1 && v1.v === 1 && v1.build === OLD && Array.isArray(v1.recent) && v1.recent.length === 3, v1 ? `v=${v1.v} build=${v1.build} recent=${v1.recent.length}` : 'missing');
     check('1g 切换没有碰配置文件', fs.readFileSync(s.cfg).equals(cfg0) && st0.length > 0);

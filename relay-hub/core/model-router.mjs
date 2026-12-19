@@ -148,12 +148,13 @@ export class ModelRegistry {
 // messages 里 role = system 的那几条（Claude Code 第一条请求的环境信息）不算历史。
 // 其它情况（最后一条是 assistant、user 里还有 tool_result、结构认不出来）一律按不安全处理。activeCount = 0、空闲多久都只是辅助条件，不能当安全点。
 export function inspectHistory(o) {
-  const h = { ok: false, turns: 0, safe: false, why: '', toolUse: 0, toolResult: 0, openToolUse: 0, thinking: 0, signed: 0, redacted: 0, images: 0, documents: 0, toolRef: 0, mcp: 0, bytes: 0, maxTokens: 0, thinkingOff: false, tools: 0 };
+  const h = { ok: false, turns: 0, safe: false, why: '', toolUse: 0, toolResult: 0, openToolUse: 0, thinking: 0, signed: 0, redacted: 0, images: 0, documents: 0, toolRef: 0, mcp: 0, bytes: 0, maxTokens: 0, thinkingOff: false, tools: 0, toolChoice: '' };
   if (!o || typeof o !== 'object' || !Array.isArray(o.messages)) { h.why = '请求体不是 Anthropic Messages 格式'; return h; }
   h.ok = true;
   h.maxTokens = Number.isFinite(o.max_tokens) ? o.max_tokens : 0;
   h.thinkingOff = !!o.thinking && o.thinking.type === 'disabled';
   h.tools = Array.isArray(o.tools) ? o.tools.length : 0;
+  h.toolChoice = typeof o.tool_choice === 'string' ? o.tool_choice : (o.tool_choice && typeof o.tool_choice === 'object' && typeof o.tool_choice.type === 'string' ? o.tool_choice.type : '');
   const size = s => Buffer.byteLength(typeof s === 'string' ? s : JSON.stringify(s ?? ''));
   let bytes = size(o.system ?? '') + size(o.tools ?? []);
   const ids = new Map();                                  // tool_use id → 是否已经有 tool_result
@@ -218,12 +219,16 @@ export function validateSwitch(o) {
   const c = o.to.caps, name = o.to.logicalModel + '@' + o.to.providerId, known = n => Number.isFinite(n) && n > 0;
   const no = (code, reason) => ({ ok: false, code, reason });
   if (!known(c.context_window) || !known(c.max_output_tokens)) return no('unknown', name + ' 的上下文 / 输出上限没有依据');
+  if (o.estimate === null) return no('history', '无法估算这段历史的上下文大小');
   const estimate = o.estimate || 0, maxTokens = o.maxTokens || 0;
+  if (known(c.input_limit) && estimate > c.input_limit) return no('input', `这段历史约 ${estimate} token，超过 ${name} 的输入上限 ${c.input_limit}`);
   if (estimate + maxTokens > c.context_window) return no('context', `这段历史约 ${estimate} token，加上要生成的 ${maxTokens}，超过 ${name} 的上下文 ${c.context_window}`);
   if (maxTokens > c.max_output_tokens) return no('output', `请求的 max_tokens=${maxTokens} 超过 ${name} 的输出上限 ${c.max_output_tokens}`);
   const need = o.needs || {};
   if (need.vision && c.vision !== true) return no('vision', name + ' 能不能看图没有依据');
   if (need.tools && c.tool_use !== true) return no('tools', name + ' 支不支持工具调用没有依据');
+  const tc = o.toolChoice || need.toolChoice;
+  if (tc && Array.isArray(c.tool_choices) && !c.tool_choices.includes(tc)) return no('tool-choice', `${name} 不支持 tool_choice=${tc}`);
   if (need.mcpToolUse && c.mcp_tool_use_history !== true) return no('tool-reference', '历史里有 mcp_tool_use / tool_reference 块，' + name + ' 认不认没有依据');
   if (need.thinkingOff && c.thinking === 'forced') return no('thinking', '请求里关了 thinking，而 ' + name + ' 的 thinking 关不掉');
   if (o.midLoop && !o.forced) {
@@ -316,8 +321,18 @@ export function compileRules(builtins, overrides, registry) {
       else { m[k] = list(v, where + '.' + k); if (m[k].some(x => typeof x !== 'string')) throw Error(where + '：' + k + ' 要是由名字组成的数组'); m[k] = m[k].map(x => k === 'logicalModels' ? canon(x) : x); }
     }
     const models = (a.models === undefined ? [] : list(a.models, where + '.action.models')).map(canon);
+    if (models.includes('go-free')) {
+      if (r.phase !== 'fallback' || a.type !== 'appendFallback') throw Error(where + '：go-free 只能出现在 fallback 阶段的 appendFallback.models 里');
+      if (a.chain || a.sameModel) throw Error(where + '：appendFallback 包含 go-free 时不能同时写 chain 或 sameModel');
+      if (models.filter(x => x === 'go-free').length > 1) throw Error(where + '：action.models 里 go-free 重复了');
+    }
+    if ((m.logicalModels || []).includes('go-free')) throw Error(where + '：match.logicalModels 不能包含 go-free');
+    if (a.model !== undefined && canon(a.model) === 'go-free') throw Error(where + '：action.model 不能是 go-free');
     if (a.providerIds !== undefined) { a.providerIds = list(a.providerIds, where + '.action.providerIds'); for (const p of a.providerIds) if (!registry.hasProvider(p)) throw Error(where + '：没有叫 ' + p + ' 的 provider'); }
-    for (const x of [...models, ...(a.model !== undefined ? [canon(a.model)] : [])]) if (!registry.known(x)) throw Error(where + '：不认识模型 ' + x + '（能力注册表和 provider 配置里都没有它）');
+    for (const x of [...models, ...(a.model !== undefined ? [canon(a.model)] : [])]) {
+      if (x === 'go-free') continue;
+      if (!registry.known(x)) throw Error(where + '：不认识模型 ' + x + '（能力注册表和 provider 配置里都没有它）');
+    }
     if (a.type === 'preferModel' && !a.model) throw Error(where + '：preferModel 要带 model');
     if (a.type === 'restrictProviders' && !(a.providerIds || []).length) throw Error(where + '：restrictProviders 的 providerIds 不能是空的');
     if (a.type === 'appendFallback' && !(a.chain || a.sameModel || models.length)) throw Error(where + '：appendFallback 要带 models（或 chain / sameModel）');
@@ -393,6 +408,58 @@ export class ModelRouter {
     return d;
   }
   // 这次跨模型按策略和能力能不能做（和 handle 发送前的 crossCheck 是同一个函数）。结果里的原因留在 this.switchWhy
+  resolveGoIntent(ctx) {
+    const snap = this.snapshot, now = ctx.now;
+    let allowed = null, deadline = 0;
+    const constraintRuleIds = [];
+    const base = { ...ctx, now, binding: null, force: null, weekday: bjWeekday(now), states: new Set(ctx.hasSession ? ['safe-point'] : ['no-session']), idleMinutes: null, idleMs: null, active: 0, lastCompleted: 0, failureKinds: null };
+    for (const r of snap.rules.constraint) {
+      if (!r.enabled || !this.matches(r, base)) continue;
+      constraintRuleIds.push(r.id);
+      const ids = r.action.providerIds, start = windowStart(r.match.timeWindows?.[0], now);
+      allowed = allowed ? allowed.filter(p => ids.includes(p)) : [...ids];
+      if (r.switch.forceAfterSeconds > 0 && start !== null) deadline = deadline ? Math.min(deadline, start + r.switch.forceAfterSeconds * 1000) : start + r.switch.forceAfterSeconds * 1000;
+    }
+    const providerAllowed = !allowed || allowed.includes(ctx.providerId || 'opencode');
+    return {
+      generation: snap.generation,
+      matchedRuleIds: [...constraintRuleIds],
+      constraintRuleIds,
+      intentRuleId: ctx.mode === 'pool' ? 'go-free-direct' : 'go-free-pinned',
+      reason: '',
+      requested: ctx.requested,
+      requestedRaw: ctx.requestedRaw || '',
+      policy: snap.policy,
+      intentModel: ctx.mode === 'pool' ? 'go-free' : ctx.pinnedId,
+      currentModel: ctx.binding?.model || ctx.requested,
+      fromModel: ctx.binding?.model || ctx.requested,
+      orderedModels: [],
+      fallbacks: [],
+      allowedProviders: allowed,
+      providerAllowed,
+      grace: null,
+      pendingSwitch: null,
+      deadline,
+      night: 0,
+      nightApplied: false,
+      nightKept: false,
+      forced: '',
+      recordRequested: ctx.requested,
+      crossModel: false,
+      restore: false,
+      restorePending: false,
+      restoreTarget: null,
+      nightRestore: null,
+      needHistory: false,
+      history: ctx.history || null,
+      midLoop: !!(ctx.history && !ctx.history.safe),
+      intentSwitchMode: 'prefer-safe',
+      forcedByDeadline: false,
+      switchPolicy: null,
+      goMode: ctx.mode,
+      pinnedId: ctx.pinnedId || '',
+    };
+  }
   switchOk(ctx, d) {
     const reg = this.registry, h = d.history, s = ctx.hasSession ? ctx.session : null, bound = s?.bindings.get(canon(ctx.requested)) || null;
     const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
@@ -413,6 +480,20 @@ export class ModelRouter {
     const bindingOf = m => (s && m ? s.bindings.get(canon(m)) : null) || null;
     const actualBinding = bindingOf(ctx.requested);        // 这个 requested 最后一次已确认的实际应答绑定（模型 / provider）；fromModel 与历史来源只认它
     let binding = actualBinding;                           // 参与规则匹配 / 意图的绑定；夜间结束后在安全点可临时换成恢复目标（只影响意图，不改历史来源）
+    const isNestedFreeActual = actualBinding?.via === 'go-free';
+    const outerParent = isNestedFreeActual ? (actualBinding.parentIntent || ctx.requested) : '';
+    const outerHasGoFree = () => {
+      if (!isNestedFreeActual) return false;
+      if ((snap.fallbacks[outerParent] || []).some(m => canon(m) === 'go-free')) return true;
+      for (const r of snap.rules.fallback) {
+        if (!r.enabled || r.action?.type !== 'appendFallback') continue;
+        const ms = r.action.models || [];
+        if (!ms.some(m => canon(m) === 'go-free')) continue;
+        if (!r.match.logicalModels || r.match.logicalModels.includes(canon(outerParent))) return true;
+      }
+      return false;
+    };
+    if (isNestedFreeActual && !h) d.needHistory = true;
     const idleMs = s && !s.active && s.lastCompleted ? Math.max(0, now - s.lastCompleted) : null, idleMin = idleMs === null ? null : Math.floor(idleMs / MIN);   // 空闲 = 最后一次请求结束到现在（在途的不算）。够不够按每条规则自己的 switch.idleMinutes 算，见 matches
     const night = this.nightActive(now);
     const st = new Set();
@@ -460,6 +541,23 @@ export class ModelRouter {
     // ---- intent：取最高优先级的那条有效意图。"和约束配套的"规则（带宽限 / whenUnavailable）排在最前面，优先级也必须最高 ----
     const rules = snap.rules.intent, linked = r => r.switch.forceAfterSeconds > 0 || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）
     const back = !!binding?.want && binding.want === ctx.requested;   // 这个会话现在是兜底模型在答（限额 / 故障），而客户端要的正是规则想回去的那个模型：到了安全点让出意图、回到请求的模型
+    if (isNestedFreeActual && h && !h.safe && !ctx.count) {
+      const stillInOuter = outerHasGoFree();
+      const nf = stillInOuter && typeof ctx.nestedFreeStatus === 'function' ? ctx.nestedFreeStatus(actualBinding) : null;
+      if (stillInOuter && nf?.ok) {
+        d.intentRuleId = 'existing-binding';
+        d.intentModel = actualBinding.model;
+        d.fromModel = actualBinding.model;
+        d.currentModel = actualBinding.model;
+        d.crossModel = false;
+        d.midLoop = true;
+        d.nestedFreeBinding = { binding: actualBinding, entry: nf.entry, parentIntent: outerParent };
+        d.matchedRuleIds.push('existing-binding');
+        d.orderedModels = [];
+        return d;
+      }
+      d.nestedFreeRevoked = { binding: actualBinding, parentIntent: outerParent, reason: stillInOuter ? (nf?.reason || 'ineligible') : 'removed-from-chain', stillInOuter };
+    }
     const solve = (skipLinked, from = 0) => {
       for (let i = from; i < rules.length; i++) {
         const r = rules[i];
@@ -471,7 +569,11 @@ export class ModelRouter {
         if (a.type === 'preferModel') return { ruleId: r.id, model: canon(a.model), rule: r };
         if (a.type === 'keepBinding') {
           if (!binding) continue;
-          if (back) { if (!h) d.needHistory = true; else if (h.safe) continue; }   // 先得看历史：安全点才回去，工具循环中接着用兜底模型（不反复来回切）
+          if (back || (isNestedFreeActual && (!h || h.safe))) {
+            if (!h) { d.needHistory = true; }
+            else if (h.safe) continue;
+          }
+          if (isNestedFreeActual && !h) continue;
           const next = solve(skipLinked, i + 1);           // 不阻挡迁移：后面还有匹配的 preferModel（日间分流的迁移条件成立）就让出意图
           if (next && next.rule.action.type === 'preferModel') continue;
           return { ruleId: r.id, model: binding.model, rule: r };
@@ -535,6 +637,14 @@ export class ModelRouter {
       const ms = a.chain ? (it.ruleId === 'manual-force' ? snap.chains[d.intentModel] : snap.fallbacks[d.intentModel]) || [] : a.models || [];
       // peak-glm-exhausted：这里只把 Flash 列为候选；要不要真的退到它由入口在放弃 GLM 那一刻决定（这一次请求里 GLM 报了额度错误、或者全池本来就有仍然有效的限额证据）
       for (const m of ms.map(canon)) {
+        if (m === 'go-free') {
+          if (d.orderedModels.includes('go-free')) continue;
+          if (!reg.hasProvider('opencode')) continue;
+          if (allowed && !allowed.includes('opencode')) continue;
+          d.orderedModels.push('go-free'); d.fallbacks.push({ model: 'go-free', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
+          d.matchedRuleIds.push(r.id);
+          continue;
+        }
         if (m === d.intentModel || d.orderedModels.includes(m)) continue;
         if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
         d.orderedModels.push(m); d.fallbacks.push({ model: m, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对

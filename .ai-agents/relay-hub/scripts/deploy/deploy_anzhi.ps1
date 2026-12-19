@@ -217,8 +217,9 @@ function Step-Rehearsal {
     $rOutText -split "`r?`n" | Where-Object { $_ -match '^(SYNC|NODECHECK_EXIT|CFG|NOTES|HEALTH|LOCAL_|REMOTE_|NIGHT_SKIP|CALLS|GZ_|M4REAL|KEYINFO|TOKENS|TAB_|FORCE|PERSIST|SETTINGS|NIGHT |NOTE |REHEARSAL_DIR_LEFT|DONE|FILE NOT)' } | ForEach-Object { Write-Host ('  ' + $_) }
     if ($rErrText.Trim()) { Write-Warning "rehearsal.err:`n$rErrText" }
 
-    if ($rOutText -notmatch "SYNC script=$newHash16 ok=True build=$wantBuild core=8") { throw 'Rehearsal SYNC check failed' }
-    if ($rOutText -notmatch 'NODECHECK_EXIT=0 core=8 coreBad=0') { throw 'Rehearsal NODECHECK failed' }
+    $wantCoreN = @($mf.Doc.files | Where-Object { ([string]$_.file) -like 'core/*' }).Count
+    if ($rOutText -notmatch "SYNC script=$newHash16 ok=True build=$wantBuild core=$wantCoreN") { throw 'Rehearsal SYNC check failed' }
+    if ($rOutText -notmatch "NODECHECK_EXIT=0 core=$wantCoreN coreBad=0") { throw 'Rehearsal NODECHECK failed' }
     if ($rOutText -notmatch '(?m)^REHEARSAL_DIR_LEFT False\s*$' -or $rOutText -notmatch '(?m)^DONE\s*$') { throw 'Rehearsal did not finish cleanly' }
     if ($rOutText -notmatch 'NIGHT glm status=200 upstream=opencode') { throw 'Rehearsal NIGHT routing check failed' }
     if ($rOutText -notmatch 'SETTINGS_OK \{"ok":true,' -or $rOutText -notmatch 'PERSIST after_restart build=' + [regex]::Escape($wantBuild)) { throw 'Rehearsal SETTINGS/PERSIST check failed' }

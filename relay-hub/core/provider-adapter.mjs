@@ -71,6 +71,88 @@ export const RE = {
   streamReject: /json|请求体|request body|media type|length required|chunked/i,
   gzipReject: /json|请求体|request body|media type/i,
 };
+export function parseRetryAfterMs(headers = {}, body = '', now = Date.now()) {
+  let ms = 0;
+  const ra = headers?.['retry-after'];
+  if (ra !== undefined && ra !== null && String(ra).trim() !== '') {
+    const s = String(ra).trim();
+    if (/^\d+(?:\.\d+)?$/.test(s)) ms = Math.max(ms, Math.round(Number(s) * 1000));
+    else {
+      const t = Date.parse(s);
+      if (Number.isFinite(t)) ms = Math.max(ms, t - now);
+    }
+  }
+  const resetHdr = headers?.['x-ratelimit-reset'] || headers?.['anthropic-ratelimit-requests-reset'];
+  if (resetHdr !== undefined && resetHdr !== null && String(resetHdr).trim() !== '') {
+    const s = String(resetHdr).trim();
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const num = Number(s);
+      const t = num > 1e12 ? num : num > 1e9 ? num * 1000 : now + num * 1000;
+      ms = Math.max(ms, Math.round(t - now));
+    } else {
+      const t = Date.parse(s);
+      if (Number.isFinite(t)) ms = Math.max(ms, t - now);
+    }
+  }
+  if (body) {
+    const text = typeof body === 'string' ? body : String(body);
+    try {
+      const j = JSON.parse(text);
+      const raBody = j?.error?.retry_after ?? j?.retry_after;
+      if (Number.isFinite(raBody) && raBody > 0) ms = Math.max(ms, Math.round(raBody * 1000));
+      const rst = j?.error?.resets_at ?? j?.resets_at ?? j?.error?.reset_at ?? j?.reset_at;
+      if (typeof rst === 'string') { const t = Date.parse(rst); if (Number.isFinite(t)) ms = Math.max(ms, t - now); }
+      else if (Number.isFinite(rst) && rst > 1e9) ms = Math.max(ms, Math.round((rst > 1e12 ? rst : rst * 1000) - now));
+    } catch { /* non-JSON body */ }
+  }
+  return ms > 0 ? Math.max(1000, ms) : 0;
+}
+const GO_ACCOUNT_429_RE = /\b(account|workspace|organization|org|subscription|monthly|weekly|rolling|balance|billing|spending|credit|quota)\b|账号|工作区|余额|月度|周度|套餐/i;
+const GO_MODEL_429_RE = /\b(model|per[- ]model|model[-_ ]?(?:busy|overloaded|capacity|rate[-_ ]?limit|throttl))\b|模型(?:级|繁忙|过载|限流)/i;
+const GO_MODEL_403_RE = /\b(region|geo|country|location|not available in|model.*(?:permission|access|forbidden|restricted|disabled|unavailable)|unavailable.*model)\b|地区|模型.*(?:无权|不可用|受限)/i;
+const GO_ACCOUNT_403_RE = /\b(invalid|expired|revoked|account|workspace|organization|org|client|user[-_ ]?agent|billing|subscription|forbidden|permission)\b|账号|工作区|客户端|令牌|订阅/i;
+const GO_POLICY_RE = /\b(safety|content[-_ ]?policy|moderation|policy violation|blocked by policy)\b|合规|安全策略/i;
+export function classifyGoFailure({ status, headers = {}, body = '', now = Date.now(), consecFails = 0 } = {}) {
+  const text = typeof body === 'string' ? body : String(body ?? '');
+  let codeStr = '', msgStr = text;
+  try {
+    const j = JSON.parse(text);
+    codeStr = String(j?.error?.code || j?.error?.type || j?.code || '');
+    msgStr = String(j?.error?.message || j?.message || text);
+  } catch { /* non-JSON */ }
+  const scopeHint = String(headers?.['x-ratelimit-scope'] || headers?.['x-error-scope'] || '').toLowerCase();
+  const raMs = parseRetryAfterMs(headers, text, now);
+  const combined = `${codeStr} ${msgStr}`.trim();
+  const expCoolMs = Math.min(300000, 15000 * (2 ** Math.max(0, consecFails)));
+  if (status === 401) return { kind: 'key-invalid', scope: 'key', retryModel: false, retryKey: true, stopChain: false, healthSample: false, revoke: true, coolMs: KEY_INVALID_MS, retryAfterMs: 0, reason: 'go-key-invalid' };
+  if (status === 404) return { kind: 'model-retired', scope: 'model', retryModel: true, retryKey: false, stopChain: false, healthSample: false, revoke: true, coolMs: 0, retryAfterMs: 0, reason: 'go-model-404' };
+  if (status === 403) {
+    if (scopeHint === 'model' || (GO_MODEL_403_RE.test(combined) && !/^(invalid_api_key|authentication_error|permission_error)$/i.test(codeStr) && !/\b(client|user[-_ ]?agent|account|workspace|organization)\b/i.test(combined))) {
+      return { kind: 'model-forbidden', scope: 'model', retryModel: true, retryKey: false, stopChain: false, healthSample: false, revoke: true, coolMs: 0, retryAfterMs: 0, reason: 'go-model-403' };
+    }
+    if (GO_ACCOUNT_403_RE.test(combined) || scopeHint === 'account' || scopeHint === 'workspace') {
+      return { kind: 'account-forbidden', scope: 'account', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'go-account-403' };
+    }
+    return { kind: 'account-forbidden', scope: 'account', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'go-unknown-403' };
+  }
+  if (status === 429) {
+    const modelScoped = scopeHint === 'model' || (/^model_(?:rate_limit|busy|overloaded|capacity)/i.test(codeStr)) || (GO_MODEL_429_RE.test(combined) && !GO_ACCOUNT_429_RE.test(combined) && scopeHint !== 'account' && scopeHint !== 'workspace');
+    if (modelScoped) {
+      const coolMs = Math.max(1000, raMs || 60000);
+      return { kind: 'model-rate-limit', scope: 'model', retryModel: true, retryKey: false, stopChain: false, healthSample: true, revoke: false, coolMs, retryAfterMs: coolMs, reason: 'go-model-429' };
+    }
+    const coolMs = Math.max(1000, raMs || 60000);
+    return { kind: 'account-rate-limit', scope: 'account', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs, retryAfterMs: coolMs, reason: 'go-account-429' };
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    const coolMs = Math.max(raMs, expCoolMs);
+    return { kind: 'model-transient', scope: 'model', retryModel: true, retryKey: false, stopChain: false, healthSample: true, revoke: false, coolMs, retryAfterMs: raMs || Math.ceil(expCoolMs / 1000) * 1000, reason: `go-model-${status}` };
+  }
+  if (status === 400 || status === 413 || status === 422 || GO_POLICY_RE.test(combined)) {
+    return { kind: 'terminal-client', scope: 'request', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: `go-client-${status}` };
+  }
+  return { kind: 'terminal-client', scope: 'request', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: `go-other-${status}` };
+}
 export const KEY_INVALID_MS = 60 * 60e3, KEY_BANNED_MS = 30 * 60e3, KEY_NOMODEL_MS = 30 * 60e3;
 // 一次上游应答 → 结论。o = { status, body（已读完的报错原文，字符串）, pooled（是不是池子出的 key）, primary（是不是主站）, fbOn（这个请求能不能兜底 / 换 key）,
 //        peakGlm（时段分流到 GLM 的请求；2026-12-17b 起入口不再传）, patterns: { KEY, FB }（两份配置的正则）, now, cooldownMs, coolUntil(body, now) }

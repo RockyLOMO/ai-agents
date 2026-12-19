@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起是 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 八个模块，复制时整份一起；**2026-12-18 23:12 已上线，当前线上 = `2026-12-17g`**）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-18 23:12 已上线，当前线上仍 = `2026-12-17g`**，`2026-12-19a` 尚未发布）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,26 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-19a：OpenCode Go 免费模型自动发现、`go-free` 路由与嵌套兜底（开发完成，未发布；线上仍为 `17g`）
+
+> 按 `docs/2026-12-19-relay-hub-go-free-routing-plan.md` 实施。新增 `core/go-free-pool.mjs`（core 模块 8 → 9 个，仍零第三方依赖、单向无环）。**默认关闭（`go_free.enabled = false`）**，尚未执行真实账号联调（A-32，待授权）及 AnZhi-PC 发布，当前线上仍为 `2026-12-17g`。
+
+1. **免费模型发现、评分与探针**（`core/go-free-pool.mjs`）：
+   - 仅在 `model_upstreams.opencode.base_url` 指向可信 OpenCode Go 源站时启用；拉取认证目录（`/inference/go/v1/models`），按成本、免费证据、训练数据策略（`allow_training`）、能力字段做规范化与双阶段原子发布（epoch 防旧覆盖）。
+   - **40 / 25 / 15 / 20 综合评分**与排序；后台对头部候选发起受控工具调用 SSE 探针（`report_sum`），通过后才纳入活跃免费池；单飞行 half-open 冷却（`claimCooling` / `releaseHalfOpen`）与按失败范围分级冷却（`provider-adapter.mjs` `parseRetryAfterMs` / `classifyGoFailure`）。
+   - 状态独立原子持久化至 `go-free-<port>/go-free-state.v1.json`（不污染主状态文件 v2）。
+   - 热路径零分配快路径：缓存 `_catalogIds` / `_pinnedSet`，常规模型请求（`go_free` 关闭或未引用）不分配集合、不跑正则、不触发目录/探针同步 I/O。
+2. **`go_free` 配置项**（`core/config-store.mjs`，已加入 `HOT_KEYS` 与 `ROUTING_KEYS`）：
+   - 支持 `enabled`（默认 `false`）、`refresh_minutes`、`probe_top`、`allow_training`、`pinned_ids`、`deny`、`subscription_fallback`（默认 `null`，直调 `go-free` 套餐末级须满足 **B-02** 门禁确认服务端禁用余额透支，否则 `balance-unverified` 拒发）。
+   - 保留别名 `go-free` 仅允许用于直接请求或 `fallbacks` 目标数组 / `routing_rules` `fallback` 阶段 `appendFallback.models`；禁止作为 `fallbacks` 起点、`night_model`、`fallback_force` 或带前缀写法（`opencode_go/go-free`）。
+3. **三种路由模式与嵌套兜底**：
+   - **直调 `go-free`**：进入免费池按排名尝试；**点名免费模型**（`opencode_go/<id>` 或已知免费 ID）：锁定该模型不静默换模型。
+   - **嵌套 `go-free` 兜底节点**：`ProviderRouter.levels()` 输出虚拟 `pool` 节点（不伪造 `wireModel`）；单次请求最多展开一次（防重入）；`SessionStore` 绑定数组可选追加第 10 项 `{ via, parentIntent }`（向后兼容 8 / 9 项旧快照），工具循环中安全续跑或撤销保护。
+4. **管理接口与看板**：
+   - 新增 `POST ?go_free_refresh=1` 手动刷新目录（拒绝与其它写操作混用）；`GET ?routing=1&detail=1` 暴露详细候选与追踪；看板新增可折叠 `<details class="gfp">`「Go 免费模型」面板（保留展开态、刷新按钮、状态/主用切换去重 Toast，全部字段 HTML 转义）；`Telemetry` 新增 `goFree` 计数与 `routePath` / `viaNode` / `billing` 字段。
+
+**版本 / 验证 / 快照**：`BUILD = '2026-12-19a'`；`test_go_free.mjs`（**75/75**，先在 `17g` 快照上验证 A-01 行为级 FAIL）+ `run_all.ps1` **16 个套件全过**（`routing_core` 489、`settings` 129 等）；`tplcheck.mjs` exit=0（`core=9 build=2026-12-19a`）；`guardtest.mjs` **40/40**；`mirror_local.mjs` 四变体（`off` / `default` / `pending` / `active`，带 `persist live`）各 **55 PASS / 0 FAIL**；A-31 交错压测全部门禁通过（`2-19a-off` CPU `+1.9%` / P95 `+0.53ms`；`3-19a-on-unused` CPU `+4.0%` / P95 `+0.92ms`；`sync=0/0`）。快照 `.ai-agents/relay-hub/builds/relay-retry-proxy.2026-12-19a/`（10 个源码文件 + `manifest.json`，入口 `342,169` 字节，SHA256 前 16 位 `698608CF2BEB75F0`）。**未做**：A-32 真实 OpenCode Go 账号联调（待用户授权）、AnZhi-PC 线上发布。
 
 ## 2026-12-17g：改名 relay-hub、前端美化与手机兼容、d 组权重 0 暂停 + 4 项小尾巴修复（**2026-12-18 23:12 已发布，线上 = 17g**）
 

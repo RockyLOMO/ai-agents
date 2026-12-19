@@ -205,22 +205,24 @@ export class Transport {
   }
   // 一个小请求（问 key 在中转那边的分组 / 模型清单、OpenCode 的额度）：复用连接池、有超时、有界读、可以取消；发送前再问一次 admitted()（夜间硬准入等）。
   // 回 { status, text }；连不上 / 超时 / 被取消回 null；admitted() 说不行回 { blocked: true }（一个字节都没发）
-  requestSmall(ep, { method = 'GET', path, headers = {}, body = null, timeoutMs = 15000, signal = null, admitted = null } = {}) {
+  requestSmall(ep, { method = 'GET', path, headers = {}, body = null, timeoutMs = 15000, signal = null, admitted = null, maxBytes = ERR_MAX, truncate = true, detailed = false } = {}) {
     return new Promise(resolve => {
-      if (signal?.aborted || (admitted && !admitted())) return resolve(admitted && !signal?.aborted ? { blocked: true } : null);
+      if (signal?.aborted || (admitted && !admitted())) return resolve(admitted && !signal?.aborted ? { blocked: true } : detailed ? { error: 'aborted' } : null);
       let done = false, req = null;
+      const fail = code => end(detailed ? { error: code || 'network' } : null);
       const end = v => { if (!done) { done = true; signal?.removeEventListener('abort', cancel); clearTimeout(timer); resolve(v); } };
-      const cancel = () => { if (!done) { try { req?.destroy(); } catch { /* ignore */ } end(null); } };
-      const timer = setTimeout(() => { try { req?.destroy(new Error('timeout')); } catch { /* ignore */ } end(null); }, timeoutMs);
+      const cancel = () => { if (!done) { try { req?.destroy(); } catch { /* ignore */ } fail('aborted'); } };
+      const timer = setTimeout(() => { try { req?.destroy(new Error('timeout')); } catch { /* ignore */ } fail('timeout'); }, timeoutMs);
+      timer.unref?.();
       try {
         const target = /^https?:\/\//.test(path) ? new URL(path) : null;   // path 可以写完整的网址（必须还是这个 endpoint 自己的 host），也可以写相对于 base_url 的路径
         req = ep.transport.request({ hostname: ep.url.hostname, port: ep.url.port || undefined, method, path: target && target.origin === ep.url.origin ? target.pathname + target.search : ep.prefix + path, agent: ep.agent, headers: body ? { ...headers, 'content-length': Buffer.byteLength(body) } : headers }, res => {
-          this.readAll(res, { maxBytes: ERR_MAX, truncate: true }).then(b => end({ status: res.statusCode, text: b.toString('utf8'), headers: res.headers }), () => end(null));
+          this.readAll(res, { maxBytes, truncate }).then(b => end({ status: res.statusCode, text: b.toString('utf8'), headers: res.headers }), e => fail(e?.code || 'read-error'));
         });
-        req.on('error', () => end(null));
+        req.on('error', e => fail(e?.code || 'network'));
         if (signal) signal.addEventListener('abort', cancel, { once: true });
         req.end(body);
-      } catch { end(null); }
+      } catch (e) { fail(e?.code || 'request-error'); }
     });
   }
   sleep(ms, signal = null) {                              // 可中止的等待（退避、403 重试）

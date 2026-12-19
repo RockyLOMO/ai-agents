@@ -11,7 +11,15 @@ export class ProviderRouter {
   // preferRegistry = 新会话 / 安全点：层内回到配置里的首选顺序（同模型故障转移后想切回首选 provider）；否则绑定的 provider 排最前
   levels(decision, { binding = null, preferRegistry = false, wireHints = {} } = {}) {
     const allowed = decision.allowedProviders, grace = decision.grace, out = [];
-    for (const model of decision.orderedModels) {
+    for (let idx = 0; idx < decision.orderedModels.length; idx++) {
+      const model = decision.orderedModels[idx];
+      if (model === 'go-free') {
+        if (!allowed || allowed.includes('opencode')) {
+          const fb = decision.fallbacks.find(f => f.model === 'go-free');
+          out.push({ model: 'go-free', kind: 'pool', isGoFree: true, parentIntent: decision.intentModel, outerIndex: idx, ruleId: fb?.ruleId || '', kinds: fb?.kinds || ['any'], entry: 'fallback', targets: [] });
+        }
+        continue;
+      }
       let ids = this.registry.providersOf(model).filter(p => !allowed || allowed.includes(p) || (grace && p === grace.provider && model === grace.model));
       if (binding && binding.model === model && ids.includes(binding.providerId) && !preferRegistry) ids = [binding.providerId, ...ids.filter(p => p !== binding.providerId)];
       // 上游那边的写法：强制模型用记下的原文；客户端要的那个模型照客户端的原文（glm-5.4[1m] 这种）；其余的用各自的归一名字

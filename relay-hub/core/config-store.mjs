@@ -20,13 +20,92 @@ export const DEFAULTS = Object.freeze({
   retry_budget_ms: 120000, max_attempts: 12, retry_jitter: 0,    // 代理内部重试：从第一次尝试算起的总时长、总次数、退避的随机抖动比例
   persist_interval_s: 300,                                       // 有变化时最多隔多少秒写一次状态文件
 });
+export const GO_FREE_ALIAS = 'go-free';
+export const GO_SUBSCRIPTION_FALLBACKS = Object.freeze(['deepseek-v4.1-flash', 'glm-5.3-flash']);
+export const GO_FREE_DEFAULTS = Object.freeze({
+  enabled: false,
+  allow_training: true,
+  refresh_minutes: 360,
+  probe_top: 3,
+  probe_daily_limit: 24,
+  tiers: Object.freeze({}),
+  deny: Object.freeze([]),
+  pinned_ids: Object.freeze(['beam-contributor']),
+  subscription_fallback: null,
+});
+const GO_FREE_KEYS = new Set(Object.keys(GO_FREE_DEFAULTS));
+const GO_FREE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+export function validateGoFreeConfig(raw) {
+  const cloneDefault = () => ({
+    enabled: false,
+    allow_training: true,
+    refresh_minutes: 360,
+    probe_top: 3,
+    probe_daily_limit: 24,
+    tiers: {},
+    deny: [],
+    pinned_ids: [...GO_FREE_DEFAULTS.pinned_ids],
+    subscription_fallback: null,
+  });
+  if (raw === undefined || raw === null) return cloneDefault();
+  if (!isObj(raw)) throw Error('invalid go_free（必须是一个 JSON 对象）');
+  for (const k of Object.keys(raw)) if (!GO_FREE_KEYS.has(k)) throw Error('invalid go_free.' + k + '（不认识的字段）');
+  const out = cloneDefault();
+  const bool = (k, dflt) => { if (raw[k] === undefined || raw[k] === null) out[k] = dflt; else if (typeof raw[k] !== 'boolean') throw Error('invalid go_free.' + k + '（必须是布尔值）'); else out[k] = raw[k]; };
+  const int = (k, dflt, min, max) => {
+    if (raw[k] === undefined || raw[k] === null) { out[k] = dflt; return; }
+    if (typeof raw[k] !== 'number' || !Number.isInteger(raw[k]) || raw[k] < min || raw[k] > max) throw Error(`invalid go_free.${k}（必须是 ${min}–${max} 的整数）`);
+    out[k] = raw[k];
+  };
+  bool('enabled', false);
+  bool('allow_training', true);
+  int('refresh_minutes', 360, 15, 720);
+  int('probe_top', 3, 1, 10);
+  int('probe_daily_limit', 24, 0, 100);
+  if (raw.tiers !== undefined && raw.tiers !== null) {
+    if (!isObj(raw.tiers)) throw Error('invalid go_free.tiers（必须是对象）');
+    const entries = Object.entries(raw.tiers);
+    if (entries.length > 128) throw Error('invalid go_free.tiers（最多 128 项）');
+    const seen = new Set();
+    for (const [id, v] of entries) {
+      if (!GO_FREE_ID_RE.test(id)) throw Error('invalid go_free.tiers.' + id + '（ID 格式非法）');
+      const lc = id.toLowerCase();
+      if (lc === GO_FREE_ALIAS) throw Error('invalid go_free.tiers.' + id + '（不能配置保留别名 go-free）');
+      if (seen.has(lc)) throw Error('invalid go_free.tiers.' + id + '（归一后重名）');
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) throw Error('invalid go_free.tiers.' + id + '（必须是 0–100 的整数）');
+      seen.add(lc); out.tiers[id] = v;
+    }
+  }
+  const idArray = (k, dflt) => {
+    if (raw[k] === undefined || raw[k] === null) { out[k] = [...dflt]; return; }
+    if (!Array.isArray(raw[k])) throw Error('invalid go_free.' + k + '（必须是数组）');
+    if (raw[k].length > 128) throw Error('invalid go_free.' + k + '（最多 128 项）');
+    const seen = new Set(), arr = [];
+    for (let i = 0; i < raw[k].length; i++) {
+      const id = raw[k][i];
+      if (typeof id !== 'string' || !GO_FREE_ID_RE.test(id)) throw Error(`invalid go_free.${k}[${i}]（必须是 1–120 字符合法 ID）`);
+      const lc = id.toLowerCase();
+      if (lc === GO_FREE_ALIAS) throw Error(`invalid go_free.${k}[${i}]（不能包含保留别名 go-free）`);
+      if (seen.has(lc)) throw Error(`invalid go_free.${k}[${i}]（重复或大小写冲突 ID：${id}）`);
+      seen.add(lc); arr.push(id);
+    }
+    out[k] = arr;
+  };
+  idArray('deny', []);
+  idArray('pinned_ids', GO_FREE_DEFAULTS.pinned_ids);
+  if (raw.subscription_fallback === undefined || raw.subscription_fallback === null) out.subscription_fallback = null;
+  else if (typeof raw.subscription_fallback !== 'string' || !GO_SUBSCRIPTION_FALLBACKS.includes(raw.subscription_fallback)) {
+    throw Error('invalid go_free.subscription_fallback（只能是 null 或 ' + GO_SUBSCRIPTION_FALLBACKS.join(' / ') + '）');
+  } else out.subscription_fallback = raw.subscription_fallback;
+  return out;
+}
 // 命令行里写 --xxx=false 是真的 false（其它项按字符串处理）
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled']);
 const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。upstream / port / host / max_concurrent / model_upstreams / model_providers 仍是启动时读取。
 export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
   // 2026-12-17 起
-  'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force'];
+  'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free'];
 const KNOWN = new Set([...Object.keys(DEFAULTS), ...BOOL_KEYS, ...NUM_KEYS, ...HOT_KEYS, 'host', 'upstream', 'log_file', 'model_upstreams', 'model_providers']);   // model_upstreams / model_providers 是启动时读取的结构性配置，由入口的 checkModelUpstreams 查
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 export const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -86,6 +165,7 @@ export function validateConfig(c) {
   int('night_switch_grace_seconds', DEFAULTS.night_switch_grace_seconds, 0, 600);
   const nightModel = String(c.night_model ?? DEFAULTS.night_model).trim();
   if (!nightModel || /[\s"\\\x00-\x1f\x7f]/.test(nightModel) || nightModel.length > 120) throw Error('invalid night_model（要是一个模型名）');
+  if (nightModel.toLowerCase().replace(/\[[^\]]*\]$/, '') === GO_FREE_ALIAS) throw Error('invalid night_model（不能把 go-free 作为夜间模型）');
   n.night_model = nightModel;
   const providers = c.night_providers === undefined || c.night_providers === null ? ['opencode'] : c.night_providers;
   if (!Array.isArray(providers) || !providers.length || providers.some(p => typeof p !== 'string' || !/^[a-z0-9_-]+$/i.test(p))) throw Error('invalid night_providers（要是由 provider 名组成的非空数组，如 ["opencode"]）');
@@ -120,8 +200,10 @@ export function validateConfig(c) {
     const chain = Array.isArray(v) ? v : [v];
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
     const src = fbName(k), seen = new Set();
+    if (src === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能作为兜底链起点）');
     for (const x of chain) {
       const m = fbName(x);
+      if (/^(opencode_go|opencode-go)\//i.test(x.trim()) && fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');
       if (m === src) throw Error('invalid fallbacks.' + k + '（兜底链不能指向自己）');
       if (seen.has(m)) throw Error('invalid fallbacks.' + k + '（兜底模型 ' + m + ' 重复了）');
       seen.add(m);
@@ -129,7 +211,8 @@ export function validateConfig(c) {
     n.fallbacks[k.trim().toLowerCase()] = chain.map(x => x.trim());
   }
   n.fallback_force = c.fallback_force === undefined || c.fallback_force === null ? [] : (Array.isArray(c.fallback_force) ? c.fallback_force : [c.fallback_force]).map(x => String(x).trim().toLowerCase());
-  if (n.fallback_force.some(x => !x)) throw Error('invalid fallback_force');
+  if (n.fallback_force.some(x => !x || x === GO_FREE_ALIAS)) throw Error('invalid fallback_force');
+  n.go_free = validateGoFreeConfig(c.go_free);
   // ---- 查询页面 / 落盘 ----
   int('recent_refresh_s', DEFAULTS.recent_refresh_s, 3, 300, '3 ~ 300 的整数');
   { const v = Number(c.recent_page_count ?? 20); if (!Number.isFinite(v) || v <= 0) throw Error('invalid recent_page_count'); n.recent_page_count = Math.min(Math.floor(v), 500); }

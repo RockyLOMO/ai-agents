@@ -1,5 +1,5 @@
-# run_all.ps1 — 在 PowerShell 工具里把全部套件按顺序跑一遍（PowerShell 套件必须在 PowerShell 里跑、一个接一个：它们共用端口）。
-# 顺序同 测试套件.md：test_chain → test_keys → test_perf → test_recent → test_ajax → test_persist → test_sessions → test_upstreams → test_sticky → test_force → test_settings → test_model_switch → test_release_routing → test_resources → test_routing_core。
+﻿# run_all.ps1 — 在 PowerShell 工具里把全部套件按顺序跑一遍（PowerShell 套件必须在 PowerShell 里跑、一个接一个：它们共用端口）。
+# 顺序同 测试套件.md：test_chain → test_keys → test_perf → test_recent → test_ajax → test_persist → test_sessions → test_upstreams → test_sticky → test_force → test_settings → test_model_switch → test_release_routing → test_resources → test_routing_core → test_go_free。
 # 跑的时候别同时开别的重活（无头 Edge、本地镜像）：test_recent 的 W9 按真实时钟量输出速率，被抢了 CPU 会偏。
 # 用法: pwsh -NoLogo -NoProfile -File .\run_all.ps1 [-Only test_recent.ps1,test_ajax.mjs] [-OutDir <目录>]
 #   -Only    只跑这几个（逗号分隔；默认全部）
@@ -11,7 +11,7 @@ $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() 
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 if (-not $OutDir) { $OutDir = Join-Path $env:TEMP 'ai\relay-retry-proxy\dev\suites' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$all = 'test_chain.ps1', 'test_keys.ps1', 'test_perf.ps1', 'test_recent.ps1', 'test_ajax.mjs', 'test_persist.mjs', 'test_sessions.mjs', 'test_upstreams.mjs', 'test_sticky.mjs', 'test_force.mjs', 'test_settings.mjs', 'test_model_switch.mjs', 'test_release_routing.mjs', 'test_resources.mjs', 'test_routing_core.mjs'
+$all = 'test_chain.ps1', 'test_keys.ps1', 'test_perf.ps1', 'test_recent.ps1', 'test_ajax.mjs', 'test_persist.mjs', 'test_sessions.mjs', 'test_upstreams.mjs', 'test_sticky.mjs', 'test_force.mjs', 'test_settings.mjs', 'test_model_switch.mjs', 'test_release_routing.mjs', 'test_resources.mjs', 'test_routing_core.mjs', 'test_go_free.mjs'
 $list = if ($Only.Count) { @($all | Where-Object { $Only -contains $_ }) } else { $all }
 if (-not $list.Count) { "no suite selected"; exit 1 }
 $bad = 0
