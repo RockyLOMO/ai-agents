@@ -3,6 +3,14 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
+## 19f 会话、代理和计费上线
+
+2026-12-20 已推送 5c3e69f 和 72d35d6，AnZhi 6016 运行 19f，入口 SHA256 前缀 689FF5E348C1F40E。备份 backup-20261220-pre19e 和 backup-20261220-pre19f。回退 19d 必须恢复 pre19e 配置，旧版不接受 proxy_models。19f 补齐普通 Go 订阅请求缺少的会话头，M4 从强制模型、能力表、默认探测和候选诊断移除，保留历史用量和普通透传。
+
+用户授权仅 beam-contributor 走本机 HTTP CONNECT 127.0.0.1:1080，已移出 deny。带训练标记，通过编码分类，公网 200。与 subq-savant-1.4-free 和 iceman-contributor-free 同入编码池，聊天池再加智谱 glm-4-flash。目录 60 分钟同步，手动复核无变化 10 → 10 次。无套餐兜底。入口、core、分类脚本和测试见 relay-hub/README.md。
+
+19e 定向 13 套含后续单项重测，19f 核心 624、免费池 265、双上游、镜像 55、6026 彩排和公网 54 项通过。公网实测 New API 每次 $0.01，Go 用 list_cost，免费 $0。旧版未记录的价格不补估。小凡本机仍受 Apollo 旧值覆盖，用户自行发布 app.voiceAI.llmProviders 后再核对 6410/system/status。
+
 ## 19d 免费路由与小凡
 
 按 [19d 计划](../docs/2026-12-20-relay-hub-go-free-19d-fix-plan.md) 修复计数、价格、身份保护、工作区和失败分类。用户另授权推送、部署、开启免费池。编码与聊天两个入口、增量分类、智谱末位和看板设置见 [README](../relay-hub/README.md)。小凡只调用 go-free-chat，Apollo 单项由用户发布。详细结果见[测试](relay-hub/测试套件.md)和[部署](relay-hub/部署与回滚.md)。
