@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19d', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19e', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -242,7 +242,7 @@ try {
   setTime('17', '23:30');
   const f1 = await call(U2), l1 = await lastRec(), j5 = await state(), s5 = await html('sessions'), r5 = await html('recent');
   check('4e 夜里强制 glm-5.4 的会话也改发 OpenCode：记录里 night = 2、forced = true，"要的是"写强制的那个模型；说明里写「glm-5.4 → deepseek-v4.1-flash（夜间规则，强制暂不生效）」', f1.sent[0].site === 'opencode' && f1.sent[0].model === flash && l1.night === 2 && l1.forced === true && l1.requested === glm && r5.includes('glm-5.4 → deepseek-v4.1-flash（夜间规则，强制暂不生效）'), json(l1));
-  check('4f 强制本身留着（设置没有被改掉）：JSON 里这个会话还强制着 glm-5.4，下拉框还是选中的样子', sessionOf(j5, U2).force?.model === glm && s5.includes(`<select class="fm on" data-sid="${sid(U2)}"`) && s5.includes('<option value="glm-5.4" selected>glm-5.4</option>'), json(sessionOf(j5, U2)?.force));
+  check('4f 强制本身留着（设置没有被改掉）：JSON 里这个会话还强制着 glm-5.4，下拉框还是选中的样子', sessionOf(j5, U2).force?.model === glm && s5.includes(`<select class="fm on" data-sid="${sid(U2)}"`) && s5.includes('<option value="glm-5.4" selected>New API · glm-5.4</option>'), json(sessionOf(j5, U2)?.force));
   const g1 = await call(U4), g1r = await lastRec(), g2 = await call(U3), g2r = await lastRec();
   check('4g 夜里强制 kimi-k3 的同样改发 OpenCode（night = 2）；强制 DeepSeek 的本来就是 OpenCode（night = 0、forced = true）', g1.sent[0].site === 'opencode' && g1.sent[0].model === flash && g1r.night === 2 && g2.sent[0].site === 'opencode' && g2r.night === 0 && g2r.forced === true, json([g1r.night, g2r.night, g2r.forced]));
   setTime('18', '20:00');
@@ -480,12 +480,14 @@ try {
       document.getElementById('s_delta').click();
       const interval = document.getElementById('s_interval');
       interval.value='120'; interval.dispatchEvent(new Event('change'));
+      const ids = document.getElementById('s_proxy_models');
+      ids.value='beam-contributor, demo-free'; ids.dispatchEvent(new Event('change'));
       const config = JSON.parse(document.getElementById('s_json').value).go_free;
       document.getElementById('dreset').click();
       return { order, moved: pos > form.scrollTop, config: config, reset: interval.value };
     })()`);
     check('19d-UI 按功能跳转并同步目录周期与增量探测', eq(prefs.order, ['OpenCode','New API','通用','高级']) &&
-      prefs.moved && prefs.config.probe_on_change && prefs.config.refresh_minutes === 120 && prefs.reset === '60', json(prefs));
+      prefs.moved && eq(prefs.config.proxy_models, ['beam-contributor','demo-free']) && prefs.config.probe_on_change && prefs.config.refresh_minutes === 120 && prefs.reset === '60', json(prefs));
     const draft = await ev(`(() => {
       const field = document.getElementById('s_json'), toggle = document.getElementById('s_free');
       const data = JSON.parse(field.value);

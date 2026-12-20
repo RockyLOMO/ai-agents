@@ -31,6 +31,7 @@ New-Item -ItemType Directory -Force $rh | Out-Null
 Copy-Item "$d\relay-retry-proxy.mjs.new" "$rh\relay-retry-proxy.mjs" -Force
 if (Test-Path "$d\core.new") { if (Test-Path "$rh\core") { Remove-Item "$rh\core" -Recurse -Force }; Copy-Item "$d\core.new" "$rh\core" -Recurse -Force }
 $c = Get-Content "$d\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($c.go_free) { $c.go_free | Add-Member -NotePropertyName enabled -NotePropertyValue $false -Force } # no probe against live quota
 $cred = @(Get-Content "$kd\recent-page-password.txt" -Encoding UTF8)
 $pw = ($cred[3] -replace '^[^A-Za-z0-9]+', '').Trim()
 $u = [string]$c.recent_page_user
@@ -68,7 +69,7 @@ $ra = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -H "Host: new-a
 "REMOTE_AJAX_NOAUTH " + $ra
 $tok = (Get-Content "$kd\keys.json" -Raw -Encoding UTF8 | ConvertFrom-Json).keys[0].key
 $hmNow = (Get-Date).ToString('HHmm')   # 2026-12-16h: $nightNow was worked out above (from the live config). The blocks below send real requests to New API -> skipped at night (the NIGHT block at the end still checks the rule itself)
-if ($nightNow) { "NIGHT_SKIP the real New API requests below are skipped (local time HHmm=$hmNow is inside the night window $nFrom-$nTo; the rehearsal copy keeps the rule ON, like the live instance after the switch): CALLS / GZ_REAL / GZ_BIG / M4REAL lines stay empty, KEYINFO shows 0 models" }
+if ($nightNow) { "NIGHT_SKIP the real New API requests below are skipped (local time HHmm=$hmNow is inside the night window $nFrom-$nTo; the rehearsal copy keeps the rule ON, like the live instance after the switch): CALLS / GZ_REAL / GZ_BIG lines stay empty, KEYINFO shows 0 models" }
 [IO.File]::WriteAllText("$rh\req.json", '{"model":"glm-5.4","max_tokens":64,"messages":[{"role":"user","content":"Reply with exactly: ok"}]}', (New-Object Text.UTF8Encoding($false)))
 if (-not $nightNow) { $res = @(1..3 | ForEach-Object { $x = (& curl.exe -s --noproxy "*" -m 90 -o NUL -D - -w "STATUS=%{http_code}" -H "Authorization: Bearer $tok" -H "x-api-key: $tok" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" --data-binary "@$rh\req.json" http://127.0.0.1:6026/v1/messages) -join "`n"; $st = if ($x -match 'STATUS=(\d+)') { $Matches[1] } else { '000' }; $kk = if ($x -match '(?im)^x-relay-proxy-key:\s*(\S+)') { $Matches[1] } else { 'no-key-header' }; "$st|$kk" }) }
 "CALLS " + ($res -join '  ')
@@ -85,17 +86,6 @@ if (-not $nightNow) { $g3 = (& curl.exe -s --noproxy "*" -m 90 -o "$rh\gz3.out" 
 $g3s = if ($g3 -match 'STATUS=(\d+)') { $Matches[1] } else { '000' }
 $gl = @(Get-Content 'C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\rehearsal\test.log' -Encoding UTF8)
 "GZ_BIG status=" + $g3s + " reqBytes=" + (Get-Item "$rh\req3.json").Length + " log=" + ((@($gl | Where-Object { $_ -match ' 200 POST ' }) | Select-Object -Last 1) -join '')
-# M4REAL: a real minimax-m4 request through the rehearsal instance. If the relay answers 503 for M4 the proxy must fall back to glm-5.4 in the same request (header x-relay-proxy-model).
-[IO.File]::WriteAllText("$rh\req4.json", '{"model":"minimax-m4","max_tokens":16,"messages":[{"role":"user","content":"Reply with exactly: ok"}]}', (New-Object Text.UTF8Encoding($false)))
-if (-not $nightNow) { $m4 = (& curl.exe -s --noproxy "*" -m 90 -o "$rh\m4.out" -D - -w "STATUS=%{http_code}" -H "Authorization: Bearer $tok" -H "x-api-key: $tok" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" --data-binary "@$rh\req4.json" http://127.0.0.1:6026/v1/messages) -join "`n" }
-$m4s = if ($m4 -match 'STATUS=(\d+)') { $Matches[1] } else { '000' }
-$m4m = if ($m4 -match '(?im)^x-relay-proxy-model:\s*(\S+)') { $Matches[1] } else { '' }
-$m4k = if ($m4 -match '(?im)^x-relay-proxy-key:\s*(\S+)') { $Matches[1] } else { 'no-key-header' }
-$gl = @(Get-Content 'C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\rehearsal\test.log' -Encoding UTF8)
-if ($nightNow) { [IO.File]::WriteAllText("$rh\m4.out", '', (New-Object Text.UTF8Encoding($false))) }   # at night the M4 request was skipped: an empty m4.out, so the M4REAL line can still be printed
-"M4REAL status=" + $m4s + " viaModel=" + $m4m + " key=" + $m4k + " body=" + (([IO.File]::ReadAllText("$rh\m4.out", [Text.Encoding]::UTF8)) -replace "\s+", " ").Substring(0, [Math]::Min(90, (([IO.File]::ReadAllText("$rh\m4.out", [Text.Encoding]::UTF8)) -replace "\s+", " ").Length))
-$m4l = @($gl | Where-Object { $_ -match " 503 " -or $_ -match " 200 POST /v1/messages \d+ms \[" -and $_.Length -lt 400 }) | Select-Object -Last 4
-foreach ($l in $m4l) { "M4LOG " + $l.Substring(0, [Math]::Min(230, $l.Length)) }
 "OPEN503 " + $(if ($h -match '"fallbackOpen":(\{[^}]*\})*') { $Matches[0] } else { 'n/a' })
 $h = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__relay_proxy_health) -join ''
 "OPEN503 " + $(if ($h -match '"fallbackOpen":(\{.*?"keyPool")') { $Matches[1] } else { 'n/a' })

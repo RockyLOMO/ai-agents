@@ -134,7 +134,7 @@ try {
   eq(reg.providersOf('minimax-m4'), ['new-api'], 'A36 没配专用上游的模型发主站');
   eq(reg.providersOf(FLASH), ['opencode', 'commandcode'], 'A36b model_providers 决定顺序');
   ok(reg.dedicated(FLASH) && !reg.dedicated('minimax-m4'), 'A36c dedicated：配了 provider 的模型才算专用');
-  ok(reg.known('minimax-m4') && reg.known(FLASH) && !reg.known('no-such-model'), 'A37 known：能力表或专用上游里有的才算认识');
+  ok(!reg.known('minimax-m4') && reg.known('minimax-m3.1-flash') && reg.known(FLASH) && !reg.known('no-such-model'), 'A37 known：能力表或专用上游里有的才算认识');
   eq([reg.caps(GLM, 'new-api').vision, reg.caps(GLM, 'new-api').context_window, reg.caps(GLM, 'new-api').source], ['unknown', 10000, 'docs'], 'A38 覆盖项盖在文档值上（仍保留来源）');
   eq(reg.caps(FLASH, 'opencode').max_output_tokens, 1234, 'A38b 覆盖按"模型@provider"分别生效');
   eq([reg.caps('no-such-model', 'new-api').context_window, reg.caps('no-such-model', 'new-api').usage], ['unknown', 'unknown'], 'A38c 不认识的模型：caps 全是 unknown');
@@ -178,7 +178,7 @@ try {
   ]) throws(() => nightOf(o), re, what);
   const rOff = rulesOf(CS.validateConfig({}));
   eq([rOff.intent.find(r => r.id === 'weekday-peak').enabled, rOff.intent.find(r => r.id === 'night-switch').enabled], [false, true], 'B5 claude_session_routing 默认关 → weekday-peak 停用（仍列出来）；夜间规则默认开');
-  const rOv = rulesOf(N0, [{ id: 'weekday-peak', priority: 1500 }, { id: 'night-switch', enabled: false }, { id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: ['minimax-m4'] } }]);
+  const rOv = rulesOf(N0, [{ id: 'weekday-peak', priority: 1500 }, { id: 'night-switch', enabled: false }, { id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: ['minimax-m3.1-flash'] } }]);
   eq(rOv.intent.map(r => r.id), ['weekday-peak', 'night-switch', 'manual-force', 'existing-binding', 'requested-model'], 'B6 routing_rules 按 id 归并覆盖 priority 后重新排序');
   eq(rOv.intent.find(r => r.id === 'night-switch').enabled, false, 'B6b 覆盖 enabled = false 的规则只列出来不参与评估');
   ok(rOv.fallback.some(r => r.id === 'flash-chain' && r.priority === 600), 'B6c 新 id 的规则（flash-chain）追加进规则表');
@@ -661,10 +661,32 @@ try {
   eq(tel.RECENT.length, 2, 'F3 noteRequest：最近记录只留 recentMax 条');
   const tpool = mkPool(true).load({ keys: [{ key: 'main-1234', group: 'a' }], group_weights: { a: 1 }, allow: ['client'] });
   const ctx = { primary: tpool, fbOpen: () => ({}), chainOrder: () => [], providers: [{ name: 'new-api', inFlight: 0, queued: 0, maxConcurrent: null, pool: tpool }] };
+  {
+    const bill = new TE.Telemetry({ now: () => S1 });
+    bill.noteRequest(rec());
+    bill.noteRequest(rec({ upstream: 'opencode', billing: 'subscription' }), 0.0000153);
+    bill.noteRequest(rec({ upstream: 'opencode', billing: 'free', via: 'demo-free' }), 8);
+    bill.noteRequest(rec({ upstream: 'zhipu', billing: 'free', via: 'glm-4-flash' }));
+    bill.noteRequest(rec({ upstream: 'opencode' }));
+    bill.noteRequest(rec({ upstream: 'opencode', served: 503 }), 12);
+    const restored = new TE.Telemetry({ now: () => S1 });
+    restored.restore(bill.snapshot(S1));
+    for (const t of [bill, restored]) {
+      const v = t.usageData(S1, ctx);
+      eq([v.total, v.cost, v.unpriced, v.failed, v.models.find(x=>x.model===GLM)?.cost, v.series.find(x=>x.group==='opencode/a')?.cost],
+        [5, 0.0100153, 1, 1, 0.0100153, 0.0000153], '19e 混合计费与持久化，免费、未报价、失败分开');
+      const later = S1 + 86400000;
+      t.noteRequest(rec({ t0: later, upstream: 'opencode', billing: 'free' }));
+      eq([t.usageData(later, ctx).cost,t.usageData(later, ctx).unpriced], [0,0], '19e 跨日槽位清理');
+    }
+    const pc = CS.validateGoFreeConfig({ proxy_models: ['Beam-Contributor'] });
+    ok(GF.usesGoProxy(pc, 'beam-contributor') && !GF.usesGoProxy(pc, 'other-free'), '19e 代理按模型精确匹配');
+    assert.throws(() => CS.validateGoFreeConfig({ proxy_models: ['go-free'] }));
+  }
   const u = tel.usageData(S1, ctx);
   eq(u.tokens, { read: 1, create: 2, input: 8, output: big }, 'F4 usageData：token 合计按四项相加，output 30 亿不溢出（Float64 环）');
   eq(u.series.map(s => [s.group, s.calls]), [['a', 2]], 'F4b 按组的调用数（只算 2xx 开始应答的）');
-  eq([u.failed, u.byProviderModel], [1, [{ provider: 'new-api', model: GLM, calls: 2 }]], 'F4c 没成功的调用记在 failed；归属是"实际应答的 provider × 模型"');
+  eq([u.failed, u.byProviderModel], [1, [{ provider: 'new-api', model: GLM, calls: 2, cost: 0.02, unpriced: 0 }]], 'F4c 没成功的调用记在 failed；归属是"实际应答的 provider × 模型"');
   eq(u.models.map(m => [m.model, m.calls, m.tokens.output]), [[GLM, 2, big]], 'F4d 模型合计与 token 一致');
   tel.noteAttempt({ attempts: 2, failures: { concurrent: 1, 'model-quota': 1 }, switched: true, outcome: 'complete', afterSwitch: true, cacheHit: true });
   tel.noteAttempt({ attempts: 1, failures: {}, outcome: 'incomplete' });
@@ -972,7 +994,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19d', '2026-12-19d'], 'J2b buildOf 从入口读出当前版本号（2026-12-19d）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19e', '2026-12-19e'], 'J2b buildOf 从入口读出当前版本号（2026-12-19e）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1178,6 +1200,21 @@ try {
     eq([...pC1b.knownFreeIds], [GO_A19], '19b-C-01i 混合目录只把真正免费证据 ID 写入已知保护索引，付费/零价无证据不污染历史');
     eq([GF.normalizeModel(item('plain-zero'), { now: t19 }).freeEvidence, GF.normalizeModel(item(GLM, { price: 1 }), { now: t19 }).freeEvidence], [false, false], '19b-C-01j 零价无证据与付费项不进入免费索引');
 
+    {
+      const cfgRef = { cfg: cfg19() }, k = { id: 'k1', key: 'k1', group: 'a' };
+      const pool = makePool19({ keys: [k], cfgRef, nowRef: { now: t19 } });
+      pool._scheduleRefresh = () => {};
+      const load = () => pool._processKeyCatalog(k, [item(GO_A19), item(GO_B19)], { now: t19, cfg: cfgRef.cfg, denySet: new Set(), genAt: 0 });
+      const initial = load();
+      pool.keyState.set(k.id, initial);
+      for (const [id, rec] of initial.records) pool.probeCache.set(k.id + '|' + id, { ok: true, metaSig: rec.metaSig });
+      const a = initial.records.get(GO_A19).metaSig, b = initial.records.get(GO_B19).metaSig;
+      cfgRef.cfg = { ...cfgRef.cfg, proxy_models: [GO_A19] };
+      pool.onConfigChange(cfgRef.cfg);
+      eq([[...initial.records.keys()], [...pool.probeCache.keys()]], [[GO_B19], ['k1|' + GO_B19]], '19e 代理线路切换立即撤销该 ID，刷新前不放行');
+      const after = load();
+      eq([after.records.get(GO_A19).metaSig === a, after.records.get(GO_B19).metaSig === b], [false, true], '19e 只重新分类代理发生变化的模型');
+    }
     // ---- C-02 能力证据 / 探针 / 兼容校验 ----
     const rawNoTool = item(GO_A19); rawNoTool.capabilities.tools = { supported: true }; rawNoTool.capabilities.tool_call = false;
     eq(GF.normalizeModel(rawNoTool, { now: t19 }).reason, 'no-tools', '19b-C-02 显式 tool_call=false 压过 tools.supported=true，拒绝探测与发送');

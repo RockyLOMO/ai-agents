@@ -214,7 +214,7 @@ function Step-Rehearsal {
     $rOutText = [IO.File]::ReadAllText($rOutLocal, [Text.Encoding]::UTF8)
     $rErrText = [IO.File]::ReadAllText($rErrLocal, [Text.Encoding]::UTF8)
     Write-Host "--- rehearsal.out (summary lines) ---"
-    $rOutText -split "`r?`n" | Where-Object { $_ -match '^(SYNC|NODECHECK_EXIT|CFG|NOTES|HEALTH|LOCAL_|REMOTE_|NIGHT_SKIP|CALLS|GZ_|M4REAL|KEYINFO|TOKENS|TAB_|FORCE|PERSIST|SETTINGS|NIGHT |NOTE |REHEARSAL_DIR_LEFT|DONE|FILE NOT)' } | ForEach-Object { Write-Host ('  ' + $_) }
+    $rOutText -split "`r?`n" | Where-Object { $_ -match '^(SYNC|NODECHECK_EXIT|CFG|NOTES|HEALTH|LOCAL_|REMOTE_|NIGHT_SKIP|CALLS|GZ_|KEYINFO|TOKENS|TAB_|FORCE|PERSIST|SETTINGS|NIGHT |NOTE |REHEARSAL_DIR_LEFT|DONE|FILE NOT)' } | ForEach-Object { Write-Host ('  ' + $_) }
     if ($rErrText.Trim()) { Write-Warning "rehearsal.err:`n$rErrText" }
 
     $wantCoreN = @($mf.Doc.files | Where-Object { ([string]$_.file) -like 'core/*' }).Count

@@ -10,7 +10,7 @@
 //   4) 其余状态（含真鉴权 403）原样透传；SSE 流式逐块透传，不整包缓冲；
 //   5) 经正向代理到达的"绝对 URL"请求行（http://127.0.0.1:6015/path）先归一成 /path 再比对/转发，
 //      否则原样转给中转会被入口以 421 拒绝（2026-12-05 用 curl -x 实测）；
-//   6) 跨模型兜底链：fallbacks 表里源模型对应的值是一个有序链，如 "minimax-m4": ["glm-5.4", "kimi-k3"]。
+//   6) 跨模型兜底链：fallbacks 表里源模型对应的值是一个有序链，如 "glm-5.4": ["kimi-k3"]。
 //      某一级返回"兜底错误"（HTTP 429 且 body 命中 fallback_error_pattern，默认含 MiniMax 的 2056 Token Plan
 //      和 glm 的 1308/1310 使用上限等）时，同一请求体只改 model 字段改用链上下一个重发，直到成功或走完整条链
 //      （2026-12-05 实测：这类错误在流开始之前以 429 返回，重发没有副作用）。熔断按"key × 模型"记：命中后冷却
@@ -36,7 +36,7 @@
 //      同一分组的 key 一起熔断 30 分钟；短时间内有 2 个不同的分组都回 503（自带凭证的请求 1 次）就按整个模型不可用处理——链上还有下一级时
 //      直接走下一级，这一级每 fallback_probe_ms 放一个请求回去探，一成功就切回。没有下一级可退时照旧换 key。
 // 配置：同目录 relay-proxy.config.json；命令行可覆盖 --port= --upstream= --max-concurrent= --retry-waits=500,1000
-//       --fallback-cooldown-ms=300000 --fallback-force=minimax-m4（仅联调：强制走兜底模型）--key-pool-file=<路径>
+//       --fallback-cooldown-ms=300000 --fallback-force=glm-5.4（仅联调：强制走兜底模型）--key-pool-file=<路径>
 //       fallbacks / fallback_error_pattern / fallback_cooldown_ms / retry_waits_ms / key_* / persist_* 改完保存 2 秒内热加载，
 //       不用重启；upstream / port / max_concurrent 仍需重启。
 //       2026-12-16h：recent_refresh_s（页面刷新间隔）、night_opencode_*（夜间规则）、claude_session_routing（会话分流开关）也热加载，
@@ -52,7 +52,7 @@
 //      （sha256("用户名:口令") 的十六进制）并通过 Basic Auth；没配口令 = 不对外提供，请求照常转给中转。
 //      页面上组、key、模型各用写死的固定颜色（PALETTE / GROUP_COLORS / MODEL_COLORS；改了颜色就跑 tools/palette-check.mjs 复核），
 //      同一种里面互不相近，扫一眼就能按颜色归堆。页面分四个 tab（网址里 ?tab=usage|recent|groups，默认 usage）：
-//      ① "近 24 小时用量"（JSON 里是 usage）：走势图，每 10 分钟一个点、每个组一条线；每次调用按 $0.01 估；内存里只有
+//      ① "近 24 小时用量"（JSON 里是 usage）：走势图，每 10 分钟一个点、每个组一条线；按实际应答上游和免费身份计费；内存里只有
 //      144 个 10 分钟桶，重启清零（配了 persist_file 的不丢，见 12）。上游用 2xx 开始应答才算一次，记在应答的那个组、请求开始的那个 10 分钟；没成功的只计个数，
 //      不算任何组。2026-12-11 起下面再按模型画一张（JSON 里是 usage.models，每格带 m / fb）：记在实际应答的那个模型上（被兜底的算在兜底模型上，
 //      fb = 其中是别的模型兜底过来的次数）；常用模型用 MODEL_COLORS 的固定颜色，别的模型按名字哈希取主盘里没人用、且色盲模拟下分得开的一个；
@@ -235,11 +235,11 @@ import { Transport, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, E
 import { MODEL_HEAD, bodyModel, swapModel, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
-import { GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
+import { usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-19d';
+const BUILD = '2026-12-19e';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -362,10 +362,11 @@ function compile(c, reg = registryFor(c)) {
   const fb = Object.create(null);
   for (const [k, v] of Object.entries(n.fallbacks)) fb[canon(k)] = v;
   // 有效兜底链（2026-12-16f，"强制模型"用）：配置里给这个模型写了链的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分
-  // （glm-5.4 自己没写链，它在 minimax-m4 的链 [glm-5.4, kimi-k3] 里 → 它的链是 [kimi-k3]）。只有强制的会话用它；其余请求的链还是只认配置里写的那几条。
+  // （glm-5.4 自己没写链，它在其他源模型的链 [glm-5.4, kimi-k3] 里 → 它的链是 [kimi-k3]）。只有强制的会话用它；其余请求的链还是只认配置里写的那几条。
   const chains = Object.create(null);
   for (const chain of Object.values(fb)) chain.forEach((m, i) => { const k = canon(m); if (k === GO_FREE_ALIAS) return; if (!(k in chains)) chains[k] = chain.slice(i + 1); });
   Object.assign(chains, fb);
+  if (n.go_free.proxy_models.length && typeof http.setGlobalProxyFromEnv !== 'function') throw Error('go_free.proxy_models 需要支持 proxyEnv 的 Node.js（安智使用 Node 24.22）');
   if (n.go_free.enabled) {
     if (!reg.hasProvider(GO_PROVIDER)) throw Error('go_free.enabled：启动时未配置 model_upstreams.' + GO_PROVIDER);
     const goBase = reg.providers.get(GO_PROVIDER)?.spec?.base_url;
@@ -425,6 +426,15 @@ function checkConfig(c) {
 
 // ---- 模块组装 ----
 const transport = new Transport({ log, idleMs: IDLE_MS });
+// 独立连接池。只代理 OpenCode 的指定模型，目录、额度及其他上游始终使用原连接池。
+let goProxyAgent;
+function agentFor(dest, model, wireModel) {
+  if (dest.name !== GO_PROVIDER || !SNAP.goFree.proxy_models.length ||
+      (!usesGoProxy(SNAP.goFree, model) && !usesGoProxy(SNAP.goFree, canon(wireModel)))) return undefined;
+  if (!isTrustedGoBaseUrl(dest.url.href)) throw Error('代理模型需要可信的 OpenCode Go 端点');
+  return goProxyAgent ||= new dest.transport.Agent({ keepAlive: true, maxSockets: dest.sockets,
+    proxyEnv: { HTTPS_PROXY: 'http://127.0.0.1:1080' } });
+}
 const store = new SessionStore({ primaryId: PRIMARY });
 const sessions = store.map;                               // 页面和健康检查直接读这一份（键 = 会话 ID 的 sha256；顺序 = 最久没活动 → 最近）
 const notes = store.notes;                                // 会话备注：12 位会话摘要 → { text, at }
@@ -546,6 +556,7 @@ for (const d of upstreams) refreshPool(d);
   const goStateBase = PERSIST.file ? path.dirname(PERSIST.file) : path.dirname(cfgPath);
   const goStateDir = path.join(goStateBase, `go-free-${PORT}`);
   goFreePool = new GoFreePool({
+    agentFor,
     transport,
     getGoEndpoint: () => transport.endpoint(GO_PROVIDER),
     getPool: () => pools.get(GO_PROVIDER) || null,
@@ -647,7 +658,7 @@ function concurrency() {
   return { models, keys, upstreams: ups };
 }
 const FORCE_LIST_MAX = 60;                                // 下拉框里最多列几项
-const forceNameOk = m => typeof m === 'string' && m.length > 0 && m.length <= 120 && !/[\s"\\\x00-\x1f\x7f]/.test(m);   // 像个模型名：非空、没有空白 / 控制字符 / 引号 / 反斜杠（要原样写进 JSON 的字符串值里）、不超过 120 个字符
+const forceNameOk = m => typeof m === 'string' && canon(m) !== 'minimax-m4' && m.length > 0 && m.length <= 120 && !/[\s"\\\x00-\x1f\x7f]/.test(m);   // 像个模型名：非空、没有空白 / 控制字符 / 引号 / 反斜杠（要原样写进 JSON 的字符串值里）、不超过 120 个字符
 const fbOpenNow = () => Object.assign({}, ...upstreams.map(d => poolOf(d.name).fbOpenNow()));   // 各源模型此刻的走法（健康检查的 fallbackOpen、页面模型状态）
 const modelExhausted = (m, now) => poolOf(PRIMARY).modelExhausted(canon(m), now);             // 主站全池对这个模型都有仍然有效的限额证据
 function chainOrder() {                                   // 模型的固定顺序：兜底链上的按"源模型、它的兜底模型"排（链长的主力链在前）
@@ -659,14 +670,14 @@ function forceModelList() {                               // 能强制成哪些�
   // 同一个归一名字有几种写法的各算一项（glm-5.4、glm-5.4[1m]），归一名字相同的挨着、不带后缀的在前。via = 这个模型走哪个 provider（配了几个的取第一个）
   const via = new Map(), names = new Map();               // names：原文 → 归一后的名字
   for (const [m, ids] of registry.byModel) via.set(m, ids[0]);
-  const add = raw => { const m = canon(raw); if (!m || m === OTHER || isFreeAlias(m) || goFreePool?.knownFreeIds?.has(m)) return; if (!via.has(m)) via.set(m, PRIMARY); if (!names.has(raw)) names.set(raw, m); };
+  const add = raw => { const m = canon(raw); if (!m || !forceNameOk(raw) || m === OTHER || isFreeAlias(m) || goFreePool?.knownFreeIds?.has(m)) return; if (!via.has(m)) via.set(m, PRIMARY); if (!names.has(raw)) names.set(raw, m); };
   for (const d of upstreams) for (const k of d.pool.keysOpenNow()) for (const raw of k.models || []) add(raw);   // ① key 清单里读到的真实写法（没探测过的上游 = 配置里写的）
   for (const chain of Object.values(SNAP.fallbacks)) chain.forEach(add);                                      // ② 兜底链里写的
   seenNames.forEach(add);                                                                                // ③ 请求体里见过的
   for (const e of sessions.values()) if (e.force && e.force.as !== e.force.model) add(e.force.as);       // ④ 强制记录里的写法：和归一名字不同的，一定是当初从清单里选的真实写法（不然 forceAs 会把 glm-5.4[1m] 换成 glm-5.4）
   const known = new Set(names.values());
   for (const s of [...Object.keys(SNAP.fallbacks), ...primary.pool.knownSources, ...tele.useByModel.keys()]) if (!known.has(s)) { add(s); known.add(s); }   // ⑤ 只知道归一名字的：已经有真实写法的不重复列
-  const pref = ['deepseek-v4.1-flash', 'glm-5.4', 'kimi-k3', 'minimax-m4', 'minimax-m3.1-flash'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
+  const pref = ['deepseek-v4.1-flash', 'glm-5.4', 'kimi-k3', 'minimax-m3.1-flash'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
   return [...names].map(([as, model]) => ({ model, as, via: via.get(model), chain: (Object.hasOwn(SNAP.chains, model) ? SNAP.chains[model] : []).slice() }))
     .sort((x, y) => rank(x.model) - rank(y.model) || x.model.localeCompare(y.model) || x.as.localeCompare(y.as));
 }
@@ -766,16 +777,34 @@ function passThrough(clientReq, clientRes, x) {
   if (!ok) { dropUpload(clientRes); lingerClose(clientRes); }   // 上游的错误原样交回（2026-12-17f，同 passError）：请求体还没收完 → 剩下的只排空、不保留、不记账（不去挤 Buffer 预算）；这条连接是回完即关的 → 改成 keep-alive，应答不被连接复位弄丢
   clientRes.writeHead(status, outHeaders);                 // 非流式：收到响应头时不确认绑定，等 body 完整结束（见下面 res 的 end）
   res.pipe(clientRes);
-  let usage = null, outcome = null, push = null;
+  let usage = null, outcome = null, push = null, priceBody = null, priceBytes = 0;
+  // Go 订阅返回累计标价，不能把多个 SSE 事件相加。套餐内的顶层 cost 通常为 0。
+  const goPrice = x.providerId === GO_PROVIDER && tr.billing !== 'free';
+  const readPrice = u => {
+    const price = u?.opencode?.list_cost;
+    if (Number.isFinite(price) && price >= 0) tr.listCost = price;
+  };
   if (x.isMsg && status >= 200 && status < 300) {          // /v1/messages 2xx：顺手从响应流里读 token 用量、看是正常结束还是 error / 断流（都只看不动，转发的是原字节）
     usage = new UsageTracker();
-    if (tr.isSse) { outcome = streamOutcome(); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (events && validStart(ev, d)) confirm(); }); }   // 完整（空行结束）的有效 message_start：立刻确认（回探成功 / 清限额证据 / 绑定），不用等 message_stop
+    if (goPrice && !tr.isSse) priceBody = [];
+    if (tr.isSse) { outcome = streamOutcome(goPrice ? readPrice : undefined); push = sseDecoder((ev, d) => { outcome.event(ev, d); if (events && validStart(ev, d)) confirm(); }); }   // 完整（空行结束）的有效 message_start：立刻确认（回探成功 / 清限额证据 / 绑定），不用等 message_stop
   } else if (x.isMsg && status >= 400) { tr.errBufs = []; tr.errLen = 0; res.on('data', c => { if (tr.errLen < 4096) { tr.errBufs.push(c); tr.errLen += c.length; } }); }   // 4xx / 5xx：顺手收前 4KB 报错原文供日志和页面点击查看
-  res.on('data', c => { if (usage) { usage.push(c); if (push) push(c); } });
+  res.on('data', c => {
+    if (usage) { usage.push(c); if (push) push(c); }
+    // 只接受完整非流式 JSON 根节点的 usage，工具参数中的同名字段不参与计费。
+    if (priceBody) {
+      if ((priceBytes += c.length) > 1024 * 1024) priceBody = null;
+      else priceBody.push(c);
+    }
+  });
   res.on('aborted', dropBind);                             // 上游的应答没发完就断了：这次不算有效应答
   res.on('end', () => {
     tr.endAt = Date.now();
     if (usage) { tr.tok = usage.tok; tr.firstTokAt = usage.firstTokAt || 0; }
+    if (priceBody && res.complete) {
+      try { readPrice(JSON.parse(Buffer.concat(priceBody, priceBytes).toString('utf8'))?.usage); } catch { /* 未报价 */ }
+      priceBody = null;
+    }
     if (push) { events = false; push.end(); }               // 先停止"事件可以确认绑定"再补 flush（统计照旧）：没有空行结束的半截事件不算有效的 message_start
     else if (ok && res.complete && !clientRes.destroyed) confirm();   // 非流式（含 count_tokens、非 Anthropic 请求）：HTTP 完整结束才算有效应答（在释放槽 / 收尾之前）；中断的不算（pending 留给 dropBind 清）
     else pending = false;
@@ -1120,9 +1149,12 @@ async function handle(clientReq, clientRes, rawBody) {
       sends++; tr.attempts = sends; tr.billing = 'subscription'; tr.viaNode = GO_FREE_ALIAS; tr.routePath = `${GO_FREE_ALIAS} -> ${subModel}@${GO_PROVIDER}`;
       goFreeSubUsed = true;
       const { req, res } = await transport.send(goEp, {
+        agentFor, logicalModel: subModel, wireModel: target.wireModel,
         method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body: reqBuf, signal: clientReq.relaySignal,
         admitted: () => (!clientRes.destroyed && !clientReq.uploadFailed && providerRouter.checkAdmission({ providerId: GO_PROVIDER, logicalModel: subModel }, null, Date.now()).ok) ? '' : 'night',
       }, tr);
+      tr.via = subModel; tr.key = kObj.tag; tr.group = kObj.group; tr.keyRaw = kObj.key; tr.caps = target.caps;
+      tr.relayGroup = poolOf(GO_PROVIDER).relayGroupOf(kObj, poolOf(GO_PROVIDER).indexOf(kObj.id)) || '';
       const finSub = () => { if (slot) { slot = false; transport.release(goEp); } };
       clientRes.setHeader('x-relay-proxy-upstream', GO_PROVIDER);
       clientRes.setHeader('x-relay-proxy-model', subModel);
@@ -1670,7 +1702,7 @@ async function handle(clientReq, clientRes, rawBody) {
         if (round > 0 && Date.now() - t0 > snap.retry.budgetMs) return 'budget';
         return '';
       };
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted, onCreated }, tr).catch(e => { if (sendCounted && e instanceof TransportError && e.code === 'budget') { sends--; sendCounted = false; } throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, agentFor, logicalModel: model, wireModel: u.t.wireModel, signal: clientReq.relaySignal, admitted, onCreated }, tr).catch(e => { if (sendCounted && e instanceof TransportError && e.code === 'budget') { sends--; sendCounted = false; } throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
       attemptToken = admittedToken; attemptWsToken = admittedWsToken; attemptCoolGen = admittedCoolGen; attemptWsGen = admittedWsGen;
       keyIdx = resync();                                    // 发送期间（异步 gzip）key 池可能又热加载过：结果要记到当前池里的同一把 key 上
       attempted = true; tr.attempts = sends;
@@ -2115,7 +2147,7 @@ function onRequestError(clientReq, clientRes, e) {        // 读请求体 / 排�
 // 亮度特意在 0.64–0.94 之间拉开档次：既是深色页面上的文字色，也靠亮度差把色相相近的颜色分开。
 const PALETTE = ['#e94287', '#eebe00', '#00e799', '#a2a8ff', '#00b6af', '#ffbff8', '#a264f6', '#dafe35', '#77ebff', '#008ff4', '#ff8b79', '#f877ef'];
 const GROUP_COLORS = { a: '#e94287', b: '#eebe00', c: '#00e799', d: '#a2a8ff', e: '#00b6af', f: '#ffbff8', g: '#a264f6', h: '#dafe35', i: '#77ebff', j: '#008ff4', k: '#ff8b79', l: '#f877ef' };   // 组名 → 颜色；表里没有的组名按哈希取主盘
-const MODEL_COLORS = { 'minimax-m4': '#a264f6', 'minimax-m3.1-flash': '#77ebff', 'glm-5.4': '#dafe35', 'glm-5.3-flash': '#00b6af', 'kimi-k3': '#f877ef' };   // 常用模型手工定（都取自主盘靠后的位置，不跟 a–d 撞色）；其它模型按哈希取主盘
+const MODEL_COLORS = { 'minimax-m3.1-flash': '#77ebff', 'glm-5.4': '#dafe35', 'glm-5.3-flash': '#00b6af', 'kimi-k3': '#f877ef' };   // 常用模型手工定（都取自主盘靠后的位置，不跟 a–d 撞色）；其它模型按哈希取主盘
 const hashOf = s => { let h = 2166136261; for (const c of String(s ?? '')) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; return h; };
 const groupColor = g => GROUP_COLORS[g] || PALETTE[hashOf(g) % PALETTE.length];
 const modelColor = m => MODEL_COLORS[String(m ?? '').toLowerCase()] || PALETTE[hashOf(m) % PALETTE.length];
@@ -2134,7 +2166,7 @@ function keyColorMap(KEYS) {
 }
 // 模型走势图的颜色：常用模型用写死的 MODEL_COLORS；别的模型按名字哈希从 12 色主盘里挑一个没人用的，并且避开"色盲模拟下分不开"的那几对
 // （CVD_CLOSE：拿 dataviz 技能的 validate_palette.js 对 12 色主盘两两算出来的，值是色盲模拟下的最小色差不到 8 的组合，下标是主盘里的位置）。
-// 常用的 5 个模型两两都分得开（最差 8.8），a–d 四个组也是；这里是为了别的模型偶尔出现在图上时不撞色。挑不出来的由调用方用灰色。
+// 常用模型两两都分得开，a–d 四个组也是；这里是为了别的模型偶尔出现在图上时不撞色。挑不出来的由调用方用灰色。
 const CVD_CLOSE = [[0, 4], [2, 10], [3, 11], [4, 10], [5, 8], [6, 9], [9, 11]];
 function modelColorMap(names) {
   const used = new Set(), out = new Map(), close = c => [...used].some(u => CVD_CLOSE.some(([a, b]) => (a === c && b === u) || (b === c && a === u)));
@@ -2188,15 +2220,16 @@ function noteRecent(tr, clientRes) {
     const ok = status >= 200 && status < 300;
     if (tr.session && ok) observeSession(tr, tokens, endAt);
     // kb / gz = 请求体大小、gzip 后大小；read = 收完请求体用了多久；ttfb = 上游多久开始应答（都从请求到达代理算起）；tokens = 本次调用的四项 token；tps = 输出速率（tok/s）；gen = 流式生成耗时（ms，0 = 按总耗时估）；err = 非 2xx 报错原文（脱敏）
-      const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0, tokens, tps, gen,
+      const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok || (tr.served >= 200 && tr.served < 300) ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0, tokens, tps, gen,
       outcome: tr.outcome || (ok ? 'incomplete' : ''), attempts: tr.attempts || 0 };   // outcome = complete / incomplete / error / ''（2026-12-17 起）；attempts = 一共发了几次上游
     if (tr.routePath) rec.routePath = cut(tr.routePath, 160);
     if (tr.viaNode) rec.viaNode = cut(tr.viaNode, 40);
     if (tr.billing) rec.billing = tr.billing;
+    if (tr.upstream === FLASH_PROVIDER && canon(tr.via || tr.model) === FLASH_MODEL) rec.billing = 'free';
     Object.defineProperties(rec, { served: { value: tr.served || 0, enumerable: false }, t0: { value: tr.t0, enumerable: false } });   // 只有统计内部用的两个字段不进页面 / 文件
     const ent = tr.session ? store.peek(tr.session) : null, afterSwitch = !!(ok && ent?.switchPending && !tr.cross);
     if (afterSwitch) delete ent.switchPending;            // 跨模型切换后的第一条成功请求：记一次"缓存有没有命中"
-    tele.noteRequest(rec);
+    tele.noteRequest(rec, tr.listCost);
     tele.noteAttempt({ attempts: tr.attempts, failures: tr.failures, switched: (tr.switches || 0) > 0, outcome: tr.outcome, protocolError: !!tr.rejectCode, afterSwitch, cacheHit: !!(tokens && tokens.read > 0), goFreeEntered: !!tr.goFreeEntered, goFreeSucceeded: tr.goFreeSucceeded === true, goFreeExhausted: tr.goFreeExhausted === true, goFreeSubscription: tr.billing === 'subscription' });
   } catch { /* ignore */ }
 }
@@ -2421,7 +2454,8 @@ function quotaStrip(q, label) {
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtClock = ms => { const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':'); };
 const fmtInt = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-const fmtMoney = c => '$' + (Math.round(c * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 9 });
+const fmtMoney = row => row.unpriced && row.unpriced === (row.calls ?? row.total) ? '未报价' : usd.format(row.cost) + (row.unpriced ? '*' : '');
 const fmtHour = ms => String(new Date(ms).getHours()).padStart(2, '0');
 const fmtMin = ms => String(new Date(ms).getMinutes()).padStart(2, '0');
 const fmtDay = ms => `${new Date(ms).getMonth() + 1}/${new Date(ms).getDate()}`;
@@ -2515,7 +2549,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
       const stLbl = stLabels[gf.state] || gf.state;
       const refStr = gf.lastRefreshAt ? fmtClock(Date.parse(gf.lastRefreshAt)) : '未刷新';
       const cands = Array.isArray(gf.candidates) ? gf.candidates : [];
-      const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
+      const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
       return `<details class="gfp" data-gf-state="${esc(gf.state)}" data-gf-leader="${esc(gf.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gf.state)}">${esc(stLbl)}</span><span>首选 <b>${esc(gf.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gf.eligibleCount}/${gf.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gf.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gf.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gf.probeUsed}/${gf.probeLimit}</span>${gf.workspaceRestrictions?.count ? `<span class="err">受限 ${gf.workspaceRestrictions.count} · 拒绝 ${gf.workspaceRestrictions.blocked403} · 限流 ${gf.workspaceRestrictions.cooling429}（${gf.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gf.refreshing || !gf.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gf.lastErrorCode || stLbl)}）</div>`}</div></details>`;
     })() : '';
     return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${gfHtml}</section>`;
@@ -2558,12 +2592,12 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const gLive = new Map(u.series.map(s => [s.group, '']));   // "按组"图例的每一行：这个组里正在用的 key 和各自的并发（HTML；没有在途请求的是空的）
   for (const g of d.groups) { const row = scoped(g.upstream, g.group), html = g.keys.filter(k => k.inFlight).map(k => `<span class="lk">${keyChip(k.label, false, '', g.upstream)}<span class="kn" title="当前并发">×${k.inFlight}</span></span>`).join(''); if (html && gLive.has(row)) gLive.set(row, html); }
   for (const [k, n] of Object.entries(counts.keys)) if (/自带凭证$/.test(k)) { const row = k.replace(/自带凭证$/, OWN); gLive.set(row, (gLive.get(row) || '') + `<span class="lk"><span class="dim">自带凭证</span><span class="kn" title="当前并发">×${n}</span></span>`); }
-  const uRows = u.series.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfSeries(s.group)}"></i></td><td>${s.group === OWN ? '自带凭证' : esc(s.group) + noteHtml(s.group)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s.calls * u.price)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="lv">${gLive.get(s.group) || ''}</td><td class="n">${s.peak || ''}</td></tr>`).join('');
+  const uRows = u.series.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfSeries(s.group)}"></i></td><td>${s.group === OWN ? '自带凭证' : esc(s.group) + noteHtml(s.group)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="lv">${gLive.get(s.group) || ''}</td><td class="n">${s.peak || ''}</td></tr>`).join('');
   const mColors = modelColorMap([...u.models.map(s => s.model).filter(m => m !== OTHER), ...u.quota.rows.map(r => r.model)]), colorOfModel = m => mColors.get(m) || '#8a93a6';   // 用量里有的模型在前（和 JSON 的 colors.models 一致），只有额度限制里才出现的模型在后，不会挤掉前者的颜色
   const avgTpsCell = (tps, out, ms) => (tps ? `<td class="n" title="${esc(`流式输出 ${fmtInt(out)} token ÷ ${(ms / 1000).toFixed(1)}s = ${tps} tok/s`)}">${fmtTps(tps)}<span class="dim"> tok/s</span></td>` : '<td class="n"></td>');
-  const mRows = u.models.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfModel(s.model)}"></i></td><td>${s.model === OTHER ? '其他模型' : esc(s.model)}${s.state ? `<span class="ms ${s.state.startsWith('503') ? 'er' : 'fb'}">${esc(s.state)}</span>` : ''}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s.calls * u.price)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="n">${liveM.get(s.model) || ''}</td><td class="n">${s.fallbacks ? fmtInt(s.fallbacks) : ''}</td>${billCell(s.tokens, '近 24 小时')}${avgTpsCell(s.tps, s.tpsOut, s.tpsMs)}<td class="n">${s.peak || ''}</td></tr>`).join('');
+  const mRows = u.models.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfModel(s.model)}"></i></td><td>${s.model === OTHER ? '其他模型' : esc(s.model)}${s.state ? `<span class="ms ${s.state.startsWith('503') ? 'er' : 'fb'}">${esc(s.state)}</span>` : ''}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="n">${liveM.get(s.model) || ''}</td><td class="n">${s.fallbacks ? fmtInt(s.fallbacks) : ''}</td>${billCell(s.tokens, '近 24 小时')}${avgTpsCell(s.tps, s.tpsOut, s.tpsMs)}<td class="n">${s.peak || ''}</td></tr>`).join('');
   // extra = 多出来的表头（可以有好几列），sum = 合计行里对应这几列的内容（不给就是空格子）
-  const legend = (what, rows, extra = '', sum = '') => { const n = (extra.match(/<th/g) || []).length; return `<table class="ut"><tr><th></th><th>${what}</th><th class="n">调用次数</th><th class="n">≈费用</th><th class="n">占比</th>${extra}<th class="n">峰值 / 10 分钟</th></tr>${rows || `<tr><td class="swc"></td><td colspan="${5 + n}" class="dim">还没有记录</td></tr>`}<tr class="sum"><td class="swc"></td><td>合计</td><td class="n">${fmtInt(u.total)}</td><td class="n">${fmtMoney(u.total * u.price)}</td><td class="n">${u.total ? '100%' : ''}</td>${sum || '<td class="n"></td>'.repeat(n)}<td class="n"></td></tr></table>`; };
+  const legend = (what, rows, extra = '', sum = '') => { const n = (extra.match(/<th/g) || []).length; return `<table class="ut"><tr><th></th><th>${what}</th><th class="n">调用次数</th><th class="n">≈费用</th><th class="n">占比</th>${extra}<th class="n">峰值 / 10 分钟</th></tr>${rows || `<tr><td class="swc"></td><td colspan="${5 + n}" class="dim">还没有记录</td></tr>`}<tr class="sum"><td class="swc"></td><td>合计</td><td class="n">${fmtInt(u.total)}</td><td class="n">${fmtMoney(u)}</td><td class="n">${u.total ? '100%' : ''}</td>${sum || '<td class="n"></td>'.repeat(n)}<td class="n"></td></tr></table>`; };
   // 额度限制（两张图的下面）：一项 = 一个 key × 模型（u.quota.rows 已经按组 → key → 模型排好，顺序不随次数变，刷新时不会跳来跳去），排满一行换下一列。
   // 每项：组徽章 + 备注 · key · 模型（模型的固定颜色）· 错误码 × 次数 · 最近一次的时刻 · 24 根小条 = 这一天里每个小时各几次（最右是当前小时）。
   // 小条的高度按"所有项里最多的那一小时"算，各项之间才比得出多少；鼠标停在一项上能看到完整的说明。
@@ -2588,7 +2622,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const fLines = fModels.filter(m => !fSeen.has(m.model) && fSeen.add(m.model));   // 「强制后各走哪里」按归一名字一种写一行（glm-5.4 和 glm-5.4[1m] 走法一样，写排在前面那种）
   const forceCell = s => {
     const missing = s.force && !fModels.some(m => m.as === s.force.as);   // 强制的写法已经不在清单里（JSON 里的 as 按清单换算过，见 forceAs）
-    return `<td class="fc"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${esc(m.as)}</option>`).join('')}</select></td>`;
+    return `<td class="fc"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(registry.providersOf(s.force.model)[0] || PRIMARY)} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select></td>`;
   };
   const sessionRows = cur === 'sessions' && d.sessions.map(s => {
     // 数值和"调用"tab 一样带 K / M（2026-12-16e），鼠标停上去是精确数；"时间"只写时刻，日期在鼠标提示里（最近压缩那一格隔着几天，日期照写）
@@ -2604,7 +2638,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤摘要 / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
   const panes = {
     sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话摘要一栏也跟着显示">会话摘要</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消">强制模型</th></tr>${sessionRows || '<tr><td colspan="13">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
-    usage: `<h2>用量<span>每 10 分钟一个点 · 统一按 $${u.price.toFixed(2)}/次估算（含免费请求，仅供比较） · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
+    usage: `<h2>用量<span>每 10 分钟一个点 · New API $0.01/次 · OpenCode 按订阅标价 · 免费 $0${u.unpriced ? ' · * ' + fmtInt(u.unpriced) + ' 次未报价，未计入金额' : ''} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>
 <section class="u"><h3>按模型<span>每个模型一条线 · 记在实际应答的模型上 · "其中兜底" = 替别的模型接住的次数</span></h3>${usageChart(u, { series: u.models.map(s => ({ name: s.model, calls: s.calls })), of: (b, name) => b.m[name], colorOf: colorOfModel, nameOf: m => (m === OTHER ? '其他' : m), noteOf: (b, name) => { const ps = []; if (b.fb[name]) ps.push(`兜底 ${b.fb[name]}`); if (b.tps && b.tps[name]) ps.push(`${fmtTps(b.tps[name])} tok/s`); return ps.length ? `（${ps.join('，')}）` : ''; }, what: '每 10 分钟的成功调用次数，每个模型一条线' })}${legend('模型', mRows, `${liveTh('此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计')}<th class="n">其中兜底</th><th class="n" title="近 24 小时计费的 token 总数 = 输入（非缓存读 + 缓存读）+ 输出；悬停看明细。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="流式输出平均速率（tokens/s）：总流式输出 token ÷ 总生成耗时">速率</th>`, `${liveSum}<td class="n"></td>${u.tokens && billOf(u.tokens) ? billCell(u.tokens, '近 24 小时') : '<td class="n"></td>'}${avgTpsCell(u.tps, u.tpsOut, u.tpsMs)}`)}</section>
@@ -2675,7 +2709,14 @@ const PAGE_JS = String.raw`<script>
         if (st.m === 'forced') ok = !!r.querySelector('.fm.on');
         else if (st.m === 'noted') ok = !!r.querySelector('.snt');
       }
-      if (ok && q) ok = r.textContent.toLowerCase().indexOf(q) >= 0;
+      if (ok && q) {
+        var text = r.textContent;
+        if (kind === 'sessions') {
+          var fm = r.querySelector('select.fm');
+          if (fm) text = text.slice(0, -fm.textContent.length) + (fm.value ? fm.selectedOptions[0].textContent : '');
+        }
+        ok = text.toLowerCase().indexOf(q) >= 0;
+      }
       r.hidden = !ok;
       if (ok) shown++;
     }
@@ -2953,6 +2994,7 @@ const PAGE_JS = String.raw`<script>
   }
   function fillFree(g) {
     el('s_free').checked = !!(g && g.enabled);
+    el('s_proxy_models').value = Array.isArray(g && g.proxy_models) ? g.proxy_models.join(', ') : '';
     el('s_delta').checked = !!(g && g.probe_on_change);
     el('s_interval').value = g && g.refresh_minutes != null ? g.refresh_minutes : 60;
   }
@@ -2968,6 +3010,7 @@ const PAGE_JS = String.raw`<script>
           (draft.go_free != null && (typeof draft.go_free !== 'object' || Array.isArray(draft.go_free)))) throw Error();
       draft.go_free = draft.go_free || {};
       if (this.id === 's_free') draft.go_free.enabled = this.checked;
+      if (this.id === 's_proxy_models') draft.go_free.proxy_models = this.value.split(/[,，\s]+/).filter(Boolean);
       if (this.id === 's_delta') draft.go_free.probe_on_change = this.checked;
       if (this.id === 's_interval') draft.go_free.refresh_minutes = Number(this.value);
       editor.value = JSON.stringify(draft, null, 2);
@@ -2978,7 +3021,7 @@ const PAGE_JS = String.raw`<script>
       editor.focus();
     }
   }
-  ['s_free', 's_delta', 's_interval'].forEach(function (id) { el(id).addEventListener('change', editFree); });
+  ['s_free', 's_delta', 's_interval', 's_proxy_models'].forEach(function (id) { el(id).addEventListener('change', editFree); });
   el('s_json').addEventListener('input', function () {
     try {
       var draft = JSON.parse(this.value);
@@ -3118,7 +3161,7 @@ tr.gr.offg td{opacity:.72}.gp{color:var(--fb);font-weight:600}
 tr.r td:first-child,tr.sr td:first-child{box-shadow:inset 3px 0 0 var(--gc);border-radius:6px 0 0 6px;padding-left:10px}tr.r td:last-child,tr.sr td:last-child{border-radius:0 6px 6px 0}
 tr.sr.p1 td:first-child{--gc:var(--up)}tr.sr.p2 td:first-child{--gc:var(--up2)}
 code.sid{font:12px ui-monospace,Consolas,"Courier New",monospace;color:var(--fg);cursor:pointer;border-bottom:1px dashed rgba(143,163,190,.3)}.sid:hover{color:var(--accent)}
-.fm{max-width:150px;width:100%;min-width:96px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
+.fm{max-width:100%;width:255px;min-width:200px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
 .fm:hover{border-color:var(--dim)}
 .fm.on{color:var(--accent);border-color:var(--accent);font-weight:600}
 .fm:disabled{opacity:.6;cursor:default}
@@ -3214,6 +3257,27 @@ td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;mi
 .dlg input:focus-visible,.dlg select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .grp .gr .dim{overflow:hidden;text-overflow:ellipsis;min-width:0}.grp .gr{grid-template-columns:auto minmax(0,1fr) auto auto}
 @media (max-width:1040px){.uu{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1040px){
+  table:has(tr.sr),table:has(tr.sr)>tbody{display:block;width:100%;min-width:0}
+  table:has(tr.sr) tr:has(th){display:none}
+  tr.sr:not([hidden]){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));align-items:center;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:6px 0;padding:6px;row-gap:4px}
+  tr.sr td{min-width:0;max-width:none;padding:2px 4px;background:none;white-space:normal;overflow-wrap:anywhere}
+  tr.sr td:first-child{grid-column:1;grid-row:1}
+  tr.sr td.nc{grid-column:2/-1;grid-row:1;text-align:right}
+  tr.sr td:nth-child(4){grid-column:2/-1}
+  tr.sr td:nth-child(n+5):nth-child(-n+12){font-size:11px;text-align:left}
+  tr.sr td:nth-child(n+5):nth-child(-n+12)::before{display:block;color:var(--dim)}
+  tr.sr td:nth-child(5)::before{content:"成功"}
+  tr.sr td:nth-child(6)::before{content:"最近输入"}
+  tr.sr td:nth-child(7)::before{content:"峰值"}
+  tr.sr td:nth-child(8)::before{content:"疑似压缩"}
+  tr.sr td:nth-child(9)::before{content:"平均间隔"}
+  tr.sr td:nth-child(10)::before{content:"间隔数"}
+  tr.sr td:nth-child(11)::before{content:"最近压缩"}
+  tr.sr td:nth-child(12)::before{content:"压缩前→后"}
+  tr.sr td.fc{grid-column:1/-1;grid-row:3}
+  tr.sr select.fm{width:100%;min-width:0;min-height:36px;font-size:13px}
+}
 @media(max-width:720px){
   body{padding:6px 8px 14px}
   h1{font-size:14px;min-height:40px}
@@ -3306,6 +3370,8 @@ td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;mi
 <section class="ds free-opt"><label for="s_free"><span>OpenCode Go 免费池</span><input type="checkbox" role="switch" id="s_free" aria-describedby="free_desc"></label>
 <p id="free_desc" class="dim"><code>go-free</code> 用于编码和工具调用。<code>go-free-chat</code> 包含编码池，智谱 Flash 仅作聊天末选。</p></section>
 <section class="ds"><h4>免费目录同步</h4><label class="fld">每 <input type="number" min="15" max="720" id="s_interval"> 分钟</label><label class="chk"><input id="s_delta" type="checkbox">仅探测新增或能力变化的模型</label><p class="dim">每次同步都检查价格与下架状态。手动同步可重试失败项。</p></section>
+<section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="box-sizing:border-box;width:100%" autocomplete="off" spellcheck="false">
+<p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
 <section class="ds"><h4>夜间规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4>
 <p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于会话分流和强制模型。</p>
 <label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></section>

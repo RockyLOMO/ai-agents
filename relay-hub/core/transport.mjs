@@ -232,6 +232,7 @@ export class Transport {
     const options = { hostname: ep.url.hostname, port: ep.url.port || undefined, agent: ep.agent, method: o.method, path: ep.prefix + o.path, headers, signal };
     const check = () => {                                  // 同步：之后直到 request() 不能再有 await
       if (signal?.aborted) throw CLIENT_ABORTED;           // 等待（排队之后的请求体、异步 gzip）的这段时间里客户端断开了：不发了，也不给压缩副本记账
+      if (o.agentFor) options.agent = o.agentFor(ep, o.logicalModel, o.wireModel) || ep.agent;
       const r = admitted ? admitted() : '', why = typeof r === 'string' ? r : r ? '' : 'admission';
       if (why) throw new TransportError('admission-denied', 'upstream admission denied before send', { status: 503, reason: why });
     };

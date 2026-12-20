@@ -10,6 +10,7 @@ import { sseDecoder, classifyGoFailure } from './provider-adapter.mjs';
 
 export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
 export const GO_PROVIDER = 'opencode';
+export const usesGoProxy = (cfg, model) => cfg?.proxy_models?.some(id => id.toLowerCase() === model) || false;
 export const TRUSTED_GO_ORIGIN = 'https://opencode.ai';
 export const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 export const CATALOG_MAX_BYTES = 2 * 1024 * 1024;
@@ -545,6 +546,7 @@ export function createProbeStreamParser(startAt, now = () => Date.now(), chatOnl
 export class GoFreePool {
   constructor({
     transport,
+    agentFor = () => undefined,
     getGoEndpoint = () => null,
     getPool = () => null,
     getConfig = () => GO_FREE_DEFAULTS,
@@ -559,6 +561,7 @@ export class GoFreePool {
     probeSpacingMs = PROBE_SPACING_MS,
   } = {}) {
     this.transport = transport;
+    this.agentFor = agentFor;
     this.getGoEndpoint = getGoEndpoint;
     this.getPool = getPool;
     this.getConfig = getConfig;
@@ -1052,6 +1055,16 @@ export class GoFreePool {
       return;
     }
     if (this.started) {
+      // 切换线路时同步撤销旧探测，目录获取失败也不能用直连结果给代理线路放行（反之亦然）。
+      for (const [keyId, ks] of this.keyState) {
+        for (const [id, rec] of ks.records) {
+          if (!!rec.metaSig?.endsWith('|proxy') === usesGoProxy(nextCfg, id)) continue;
+          ks.records.delete(id);
+          this.probeCache.delete(keyId + '|' + id);
+          this.lastProbeTime.delete(keyId + '|' + id);
+          this.manualProbeQueue = this.manualProbeQueue.filter(x => x.id !== id);
+        }
+      }
       // 热加载新增 deny：立即撤候选、清探针缓存、移出待探任务（移除 deny 后须重新拉目录并重新探测）
       const denySet = this._denyIdsSet(nextCfg);
       if (denySet.size) {
@@ -1389,6 +1402,8 @@ export class GoFreePool {
     const conflictedInKey = new Set();
     for (const item of data) {
       const nm = normalizeModel(item, { now, allowTraining: cfg.allow_training, allowChatOnly: true, denySet, staticCollision: this.staticKnown, keyId: k.id });
+      // 线路变化只使该模型原有的探测结果失效。
+      if (nm.ok && usesGoProxy(cfg, nm.id)) nm.metaSig += '|proxy';
       if (!nm.id) continue;
       // 先记下所有身份和否定证据，包括同 key 内相互矛盾的重复项。
       if (nm.freeEvidence) freeIds.add(nm.id);
@@ -1781,6 +1796,7 @@ export class GoFreePool {
     try {
       if (!persisted || !valid()) return false;
       const { res } = await this.transport.send(go, {
+        agentFor: this.agentFor, logicalModel: rec.id, wireModel: rec.wireId,
         method: 'POST',
         path: '/v1/messages',
         headers: {
@@ -2421,6 +2437,7 @@ export class GoFreePool {
       eligibleCount: live.length,
       chatEligibleCount: chatEligible.length,
       pools: { 'go-free': live.map(m => m.id), 'go-free-chat': chatEligible.map(m => m.id) },
+      proxyModels: [...(cfg.proxy_models || [])],
       refreshMinutes: cfg.refresh_minutes, probeOnChange: !!cfg.probe_on_change,
       discoveredCount: chatEligible.length + snap.unavailable.length,
       probeUsed: this.probeUsed,

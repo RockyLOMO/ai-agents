@@ -33,6 +33,7 @@ export const GO_FREE_DEFAULTS = Object.freeze({
   probe_daily_limit: 24,
   tiers: Object.freeze({}),
   deny: Object.freeze([]),
+  proxy_models: Object.freeze([]),
   pinned_ids: Object.freeze(['beam-contributor']),
   subscription_fallback: null,
 });
@@ -48,6 +49,7 @@ export function validateGoFreeConfig(raw) {
     probe_daily_limit: 24,
     tiers: {},
     deny: [],
+    proxy_models: [],
     pinned_ids: [...GO_FREE_DEFAULTS.pinned_ids],
     subscription_fallback: null,
   });
@@ -97,6 +99,7 @@ export function validateGoFreeConfig(raw) {
     out[k] = arr;
   };
   idArray('deny', []);
+  idArray('proxy_models', []);
   idArray('pinned_ids', GO_FREE_DEFAULTS.pinned_ids);
   if (raw.subscription_fallback === undefined || raw.subscription_fallback === null) out.subscription_fallback = null;
   else if (typeof raw.subscription_fallback !== 'string' || !GO_SUBSCRIPTION_FALLBACKS.includes(raw.subscription_fallback)) {

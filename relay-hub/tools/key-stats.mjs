@@ -5,7 +5,7 @@
 //
 // 用法：
 //   node key-stats.mjs [选项] [日志路径]
-//     --model <模型>     看哪个模型，默认 minimax-m4
+//     --model <模型>     看哪个模型，默认 glm-5.4
 //     --since <起点>     默认 6h；可写 90m / 6h / 2d，或北京时间 2026-12-09T11:00:00
 //     --bucket <分钟>    时间线每格多少分钟，默认 5
 //     --rows             另外打印逐格的"每个 key 成败"表
@@ -22,7 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
-const opt = { model: 'minimax-m4', since: '6h', bucket: 5, rows: false, pairs: false };
+const opt = { model: 'glm-5.4', since: '6h', bucket: 5, rows: false, pairs: false };
 let file = null;
 for (let i = 0; i < args.length; i++) {
   const a = args[i];

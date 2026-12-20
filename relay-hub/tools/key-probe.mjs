@@ -8,7 +8,7 @@
 //   node key-probe.mjs [选项]
 //     --keys <文件>      key 文件，默认 D:/home/.envKeys/relay-retry/keys.json；
 //                        也可以给一个数组文件 [{key, group, label}]，用来临时带上别的 key
-//     --model <模型>     默认 minimax-m4
+//     --model <模型>     默认 glm-5.4
 //     --base <地址>      中转本体，默认 https://new-api.gaojihealth.cn
 //     --rounds <轮数>    默认 5
 //     --interval <秒>    每轮间隔，默认 20
@@ -24,7 +24,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 
 const args = process.argv.slice(2);
-const opt = { keys: 'D:/home/.envKeys/relay-retry/keys.json', model: 'minimax-m4', base: 'https://new-api.gaojihealth.cn', rounds: 5, interval: 20, sequential: false, out: '' };
+const opt = { keys: 'D:/home/.envKeys/relay-retry/keys.json', model: 'glm-5.4', base: 'https://new-api.gaojihealth.cn', rounds: 5, interval: 20, sequential: false, out: '' };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--help' || a === '-h') { console.log(fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').filter(l => l.startsWith('//')).map(l => l.slice(3)).join('\n')); process.exit(0); }

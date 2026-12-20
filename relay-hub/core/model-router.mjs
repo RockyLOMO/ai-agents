@@ -93,7 +93,6 @@ export const CAPABILITIES = {
   // 16h 及以前对的所有模型按"相等"猜，2026-12-17 起只对有这个依据的条目这样归一，别的按 Anthropic 的口径。别的模型也见到了就在 model_capabilities 里标上）
   'kimi-k3': { 'new-api': A(DOC('https://platform.moonshot.ai/docs/api/models-overview', { context_window: 1048576, max_output_tokens: 1048576, thinking: 'forced', vision: true, tool_use: true, usage: 'input-includes-cache' })) },
   'minimax-m3.1-flash': { 'new-api': A(DOC('https://platform.minimax.io/docs/guides/text-generation', { context_window: 1000000, max_output_tokens: 524288, thinking: 'forced', vision: true, tool_use: true })) },
-  'minimax-m4': { 'new-api': A(DOC('https://platform.minimax.io/docs/guides/text-generation', { context_window: 1000000, max_output_tokens: 262144, vision: true, tool_use: true })) },
 };
 export const CAP_FIELDS = ['wire_model', 'context_window', 'max_output_tokens', 'thinking', 'vision', 'tool_use', 'parallel_tool_use', 'tool_reference', 'count_tokens', 'history_compat_group', 'midloop_verified', 'mcp_tool_use_history', 'usage', 'source', 'at'];
 // 配置里的 model_capabilities：{ "模型@provider": { 字段: 值 }, … }（也接受 { "模型": { "provider": { … } } }）→ 归一成前一种

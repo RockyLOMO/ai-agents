@@ -11,7 +11,7 @@
 //   D 硬校验（R08）：上下文 / 输出超限、图片（vision）、mcp_tool_use / tool_reference → 明确 400 + x-relay-proxy-reject，不打上游、不熔断 key；
 //     以及 R07：空闲不是安全点、同一会话不同逻辑模型各绑各的、旧请求晚到不覆盖新绑定（generation / CAS）；
 //   E 第三个 provider 只靠配置（R21）：注册模型 / wire ID / 独立 key 池 / Authorization: Bearer / 独立冷却与统计；
-//     先同模型（opencode → commandcode）再跨模型（→ 自定义规则指定的 minimax-m4@new-api）（R03）；没配置的 provider 收不到请求；
+//     先同模型（opencode → commandcode）再跨模型（→ 自定义规则指定的 minimax-m3.1-flash@new-api）（R03）；没配置的 provider 收不到请求；
 //     夜间没显式允许时 commandcode 调用数 = 0，加进 night_providers 之后才能同模型兜底。
 // 用法：在 scripts 下执行 node test_model_switch.mjs（约 1 分钟，端口随机，临时目录在 %TEMP%\ai\<当天>\relay-model-switch 下；全过才自己清掉）。
 import { createHash } from 'node:crypto';
@@ -24,7 +24,7 @@ const sb = sandbox('relay-model-switch');
 const clock = fakeClock(sb.write);
 clock.set('22:55:00', 17);   // 启动前先写一份假时钟（22:55 = 还没进夜间）：第一次 boot 时如果 now 文件还不存在，代理会读真实时间，在 23:00–08:59 真跑就会把启动当成夜间、不发后台探测（A0 会随机挂）
 const T = tally(); const { ok, eq } = T;
-const FLASH = 'deepseek-v4.1-flash', GLM = 'glm-5.4', M4 = 'minimax-m4', CC_WIRE = 'flash-cc-wire';
+const FLASH = 'deepseek-v4.1-flash', GLM = 'glm-5.4', M31 = 'minimax-m3.1-flash', CC_WIRE = 'flash-cc-wire';
 const sha12 = id => createHash('sha256').update(String(id).toLowerCase()).digest('hex').slice(0, 12);
 const ADMIN = { authorization: ADMIN_AUTH };
 
@@ -350,7 +350,7 @@ try {
   // ================= D 第三个 provider 只靠配置（R21 R03） =================
   console.log('=== D ===');
   await setT('12:30:00');   // 午休（不是高峰）：新会话要 flash 就留在 flash，不会被时段分流到 glm
-  await boot({ routing_rules: [{ id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: [M4] } }] });
+  await boot({ routing_rules: [{ id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: [M31] } }] });
   { const h = await H(); eq(h.upstreams.map(u => u.name).sort(), ['commandcode', 'new-api', 'opencode'], 'D1 只靠配置就多出第三个 provider（commandcode）：健康检查里三个上游都在');
     ok(h.routing.capabilities.some(c => c.model === FLASH && c.provider === 'commandcode'), 'D1b 能力注册表里注册了 flash@commandcode');
     ok(h.routing.rules.some(r => r.id === 'flash-chain' && r.phase === 'fallback'), 'D1c 自定义兜底规则 flash-chain（只写在配置的 routing_rules 里）编译进了规则表'); }
@@ -364,17 +364,17 @@ try {
   { const h = await H(), up = Object.fromEntries(h.upstreams.map(u => [u.name, u]));
     ok(up.opencode.keys.every(k => /^cooling/.test(k.state)) && up.commandcode.keys.every(k => k.state === 'active'), 'D4 冷却独立：opencode 的 key 在熔断里，commandcode 的 key 照常可用');
     ok((up.commandcode.calls || 0) >= 1 && (up.opencode.calls || 0) >= 1, `D4b 独立统计：commandcode 记到了自己的调用数（${up.commandcode.calls}）`); }
-  // 两条同模型的路都堵上 → 跨模型到自定义规则指定的 minimax-m4（主站）
+  // 两条同模型的路都堵上 → 跨模型到自定义规则指定的 minimax-m3.1-flash（主站）
   acts['commandcode|' + CC_WIRE] = '429';
   const d3 = await call(relay, req(FLASH), { session: sid() });
-  eq([d3.status, d3.headers.get('x-relay-proxy-upstream'), d3.headers.get('x-relay-proxy-model'), hits['new-api'].at(-1)?.model], [200, 'new-api', M4, M4], 'D5 opencode、commandcode 都报额度用尽：再跨模型 → 自定义规则里的 minimax-m4（只配了主站）');
-  ok(hits['new-api'].every(h => h.model === M4), 'D5b 没配置 flash 的 provider（主站）从来没收到过 flash / flash-cc-wire 的请求');
+  eq([d3.status, d3.headers.get('x-relay-proxy-upstream'), d3.headers.get('x-relay-proxy-model'), hits['new-api'].at(-1)?.model], [200, 'new-api', M31, M31], 'D5 opencode、commandcode 都报额度用尽：再跨模型 → 自定义规则里的 minimax-m3.1-flash（只配了主站）');
+  ok(hits['new-api'].every(h => h.model === M31), 'D5b 没配置 flash 的 provider（主站）从来没收到过 flash / flash-cc-wire 的请求');
   // 夜间：没显式允许 commandcode 时，夜间调用数 = 0；加进 night_providers 之后能同模型兜底
   await setT('23:10:00');
-  await boot({ night_opencode_enabled: true, routing_rules: [{ id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: [M4] } }] });
+  await boot({ night_opencode_enabled: true, routing_rules: [{ id: 'flash-chain', phase: 'fallback', priority: 600, match: { logicalModels: [FLASH] }, action: { type: 'appendFallback', models: [M31] } }] });
   acts['opencode|' + FLASH] = '429';
   const d4 = await call(relay, req(FLASH), { session: sid() });
-  eq([d4.status, total('commandcode'), total('new-api')], [429, 0, 0], 'D6 夜间（night_providers 默认只有 opencode）：opencode 报额度用尽 → commandcode 没被显式允许、夜间调用数 = 0；跨模型的 minimax-m4 也不在夜间白名单里 → 把 opencode 的 429 交回');
+  eq([d4.status, total('commandcode'), total('new-api')], [429, 0, 0], 'D6 夜间（night_providers 默认只有 opencode）：opencode 报额度用尽 → commandcode 没被显式允许、夜间调用数 = 0；跨模型的 minimax-m3.1-flash 也不在夜间白名单里 → 把 opencode 的 429 交回');
   await reconfig({ night_providers: ['opencode', 'commandcode'] });
   const d5 = await call(relay, req(FLASH), { session: sid() });
   eq([d5.status, d5.headers.get('x-relay-proxy-upstream'), hits.opencode.length, total('commandcode'), total('new-api')], [200, 'commandcode', 2, 1, 0], 'D7 把 commandcode 加进 night_providers（热加载）之后：先按回探放一次 opencode（仍 429）→ 夜间同模型兜底到 commandcode；仍不打主站');

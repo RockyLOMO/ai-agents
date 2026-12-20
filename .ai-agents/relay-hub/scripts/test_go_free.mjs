@@ -755,6 +755,7 @@ try {
     const r14 = await run19(G19);
     t.eq(r14, [200, ['main/' + G19, 'go/' + B19, 'main/' + K19]], '19b-A-14 GLM 配额耗尽 → B 模型级 429 → 外层 Kimi 成功');
     const log14 = await manage19('json=1'), rec14 = log14.recent[0];
+    t.eq(rec14.cost, 0.01, '19e 外层 Kimi 命中 New API 仅计一次');
     t.eq([rec14.billing === 'free', rec14.routePath?.includes(K19), rec14.via, log14.tele.goFree.entered - bEnt, log14.tele.goFree.succeeded - bSucc, log14.tele.goFree.exhausted - bExh], [false, true, K19, 1, 0, 1], '19b-A-15 Kimi 成功不记免费：billing 非 free、路径含 Kimi、实际 via=Kimi、池计数增量 entered=1 succeeded=0 exhausted=1');
 
     const ns19 = 'synthetic-nonsuffix';

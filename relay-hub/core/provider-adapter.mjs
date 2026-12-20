@@ -313,14 +313,14 @@ export function sseDecoder(onEvent) {
   return push;
 }
 // 一次响应的结果（流式和非流式是同一份契约）：complete = 正常走到 message_stop（非流式 = 应答完整结束）；error = 上游在流里回了 error 事件；都没有 = 不完整 / 断流
-export function streamOutcome() {
+export function streamOutcome(onUsage) {
   const o = { complete: false, error: '', stopReason: '', events: 0, usageSeen: false };
   o.event = (type, data) => {
     o.events++;
     if (type === 'message_stop') o.complete = true;
     else if (type === 'error') { try { const j = JSON.parse(data); o.error = String((j && j.error && j.error.message) || (j && j.message) || data).slice(0, 200); } catch { o.error = data.slice(0, 200); } }
-    else if (type === 'message_delta') { try { const j = JSON.parse(data); if (j?.delta?.stop_reason) o.stopReason = String(j.delta.stop_reason); if (j?.usage) o.usageSeen = true; } catch { /* ignore */ } }
-    else if (type === 'message_start') { try { if (JSON.parse(data)?.message?.usage) o.usageSeen = true; } catch { /* ignore */ } }
+    else if (type === 'message_delta') { try { const j = JSON.parse(data); if (j?.delta?.stop_reason) o.stopReason = String(j.delta.stop_reason); if (j?.usage) { o.usageSeen = true; onUsage?.(j.usage); } } catch { /* ignore */ } }
+    else if (type === 'message_start') { try { const u = JSON.parse(data)?.message?.usage; if (u) { o.usageSeen = true; onUsage?.(u); } } catch { /* ignore */ } }
   };
   return o;
 }

@@ -19,7 +19,7 @@ let ids = [];
 try { ids = JSON.parse(m.text).data.map(x => x.id); } catch { /* below */ }
 console.log(`MODELS status=${m.status} n=${ids.length} ms=${m.ms}: ${ids.join(', ')}`);
 if (m.status !== 200) console.log('  body: ' + short(m.text));
-const NEED = ['minimax-m4', 'glm-5.4', 'glm-5.3-flash', 'MiniMax-M3.1-Flash', 'kimi-k3'];
+const NEED = ['glm-5.4', 'glm-5.3-flash', 'MiniMax-M3.1-Flash', 'kimi-k3'];
 console.log('  清单里有没有: ' + NEED.map(x => `${x}=${ids.some(i => i.toLowerCase() === x.toLowerCase()) ? '有' : '没有'}`).join('  '));
 for (const model of NEED) {
   const r = await call('POST', '/v1/messages', JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'Reply with exactly: ok' }] }));

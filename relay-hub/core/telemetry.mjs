@@ -2,7 +2,7 @@
 // attempt / 请求两个层面的计数，以及这些的快照和读回。
 // 边界：只订阅入口显式告诉它的结果（noteRequest / noteAttempt / recordQuota），不参与路由，不依赖 HTML；统计出任何问题都不能影响转发。
 // 归属一律是"实际应答的 provider × 模型"（记录里的 upstream + model / via），不从页面反推。不保存 key 明文、请求体、原始会话 ID。
-const USE_STEP = 600e3, USE_N = 144, USE_PRICE = 0.01, OWN = '(own)';   // 10 分钟一个点 × 144 = 24 小时；每次调用按 0.01 美元估；OWN = 不经池子、用客户端自带凭证成功的那一类（JSON 里不能拿空字符串当名字）
+const USE_STEP = 600e3, USE_N = 144, USE_PRICE = 0.01, OWN = '(own)';   // 10 分钟一个点 × 144 = 24 小时；New API 每次 0.01 美元；OWN = 不经池子、用客户端自带凭证成功的那一类（JSON 里不能拿空字符串当名字）
 export const OTHER = '(other)';                           // 一天里用到的模型太多时，剩下的并成"其他"
 export const TOK_KEYS = ['read', 'create', 'input', 'output'];
 export const QUOTA_MAX = 400, QUOTA_KINDS = 8, QUOTA_MSGS = 1;   // 最多记多少个 key × 模型、每个组合最多多少种错误、每个组合留最新 1 条报错原文
@@ -39,6 +39,8 @@ export class Telemetry {
     this.useByModel = new Map(); this.useFbModel = new Map(); // 实际应答的模型名 → 次数；其中是别的模型兜底过来的次数
     this.useByPM = new Map();                              // "provider|模型" → Int32Array(USE_N)：实际应答的 provider × 模型
     this.useTok = new Map();                              // 模型名 → [read, create, input, output, tpsOut, tpsMs]，Float64Array(USE_N)（整数在安全范围内准确；后两项只累测到流式生成耗时 ≥ 50ms 的调用）
+    // New API 由已有次数换算。其他上游按组和 provider × 模型保存纳美元、已报价次数（含免费）。
+    this.prices = new Map();
     this.useQuota = new Map();                            // "组␀key 标签␀模型" → { group, key, relayGroup, model, last, codes: Map(错误 → 每个槽位的次数), msgs }
     this.metrics = emptyMetrics();                        // 累计的几个数（跟着落盘）
   }
@@ -52,6 +54,7 @@ export class Telemetry {
       for (const a of this.useByModel.values()) a[s] = 0;
       for (const a of this.useFbModel.values()) a[s] = 0;
       for (const a of this.useByPM.values()) a[s] = 0;
+      for (const [cost, known] of this.prices.values()) cost[s] = known[s] = 0;
       for (const a of this.useTok.values()) for (let j = 0; j < TOK_RING_N; j++) a[j][s] = 0;
       for (const r of this.useQuota.values()) for (const a of r.codes.values()) a[s] = 0;
     }
@@ -59,7 +62,7 @@ export class Telemetry {
   }
   bump(m, name, s) { (m.get(name) || m.set(name, new Int32Array(USE_N)).get(name))[s]++; }
   // ---- 一次请求结束：入口把拼好的记录交过来（rec 的字段就是页面"最近 N 条"的那些）----
-  noteRequest(rec) {
+  noteRequest(rec, listCost) {
     try {
       this.RECENT.push(rec);
       if (this.RECENT.length > this.recentMax) this.RECENT.splice(0, this.RECENT.length - this.recentMax);
@@ -70,7 +73,19 @@ export class Telemetry {
       const model = canon(rec.via || rec.model), name = rec.upstream === this.primaryName ? (rec.group || OWN) : rec.upstream + '/' + (rec.group || OWN);
       this.bump(this.useByUpstream, rec.upstream, s); this.bump(this.useBy, name, s);
       this.bump(this.useByModel, model, s); if (rec.via) this.bump(this.useFbModel, model, s);
-      this.bump(this.useByPM, rec.upstream + '|' + model, s);
+      const pm = rec.upstream + '|' + model;
+      this.bump(this.useByPM, pm, s);
+      const primary = rec.upstream === this.primaryName;
+      const dollars = primary ? USE_PRICE : rec.billing === 'free' ? 0 : rec.upstream === 'opencode' ? listCost : null;
+      const nano = isNum(dollars) && dollars >= 0 ? Math.round(dollars * 1e9) : NaN;
+      rec.cost = Number.isSafeInteger(nano) ? nano / 1e9 : null;
+      if (!primary && rec.cost !== null) {
+        for (const key of ['g:' + name, 'p:' + pm]) {
+          let price = this.prices.get(key);
+          if (!price) this.prices.set(key, price = [new Float64Array(USE_N), new Int32Array(USE_N)]);
+          price[0][s] += nano; price[1][s]++;
+        }
+      }
       if (rec.tokens) this.noteTokens(model, rec.tokens, s, rec.gen);
     } catch { /* ignore */ }
   }
@@ -171,6 +186,34 @@ export class Telemetry {
     for (const b of buckets) for (const [name, v] of Object.entries(b.m)) { mTot.set(name, (mTot.get(name) || 0) + v); mPeak.set(name, Math.max(mPeak.get(name) || 0, v)); mFb.set(name, (mFb.get(name) || 0) + (b.fb[name] || 0)); }
     // provider × 实际应答的模型（归属是实际应答的那个，不从页面反推）
     const byProviderModel = [...this.useByPM].map(([k, a]) => { let n = 0; for (let i = 0; i < USE_N; i++) { const s = slot(i); if (s >= 0) n += a[s] || 0; } const at = k.indexOf('|'); return { provider: k.slice(0, at), model: k.slice(at + 1), calls: n }; }).filter(x => x.calls).sort((a, b) => b.calls - a.calls || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+    // 旧快照只补算能确定来源的 New API 次数，未报价与免费分别处理。
+    const charged = new Map();
+    const amount = (key, n, primary) => {
+      if (primary) return [n * (USE_PRICE * 1e9), n];
+      const pair = this.prices.get(key);
+      let nano = 0, known = 0;
+      if (pair) for (let i = 0; i < USE_N; i++) {
+        const s = slot(i);
+        if (s >= 0) { nano += pair[0][s]; known += pair[1][s]; }
+      }
+      return [nano, known];
+    };
+    const add = (key, [nano, known]) => {
+      const a = charged.get(key) || [0, 0];
+      a[0] += nano; a[1] += known; charged.set(key, a);
+    };
+    const money = (calls, [nano, known] = [0, 0]) => ({ cost: nano / 1e9, unpriced: Math.max(0, calls - known) });
+    for (const row of series) {
+      const a = amount('g:' + row.group, row.calls, !row.group.includes('/'));
+      Object.assign(row, money(row.calls, a));
+      add('total', a);
+    }
+    for (const row of byProviderModel) {
+      const a = amount('p:' + row.provider + '|' + row.model, row.calls, row.provider === this.primaryName);
+      Object.assign(row, money(row.calls, a));
+      add('m:' + fold(row.model), a);
+      add('u:' + row.provider, a);
+    }
     const st503 = new Set(), stSkip = new Set();          // 模型当前的状态：因 503 整级不请求 / 因熔断被跳过（来自 fallbackOpen）
     for (const o of Object.values(ctx.fbOpen())) { for (const m of o.down503 || []) st503.add(canon(m)); for (const m of o.skip) stSkip.add(canon(m)); }
     const seen = new Set(), models = [];                  // 线的顺序：和 all 一致（兜底链上的在前），"其他"一定排最后
@@ -197,7 +240,7 @@ export class Telemetry {
       else if (m === OTHER) { for (const [name, p] of tpsBy) if (fold(name) === OTHER) { o += p.out; ms += p.ms; } }
       return { tps: ms > 0 ? Math.round(o * 10000 / ms) / 10 : null, tpsOut: o, tpsMs: ms };
     };
-    const mSeries = models.map(m => ({ model: m, calls: mTot.get(m), peak: mPeak.get(m), fallbacks: mFb.get(m) || 0, tokens: tokOf(m), ...tpsOf(m), state: m !== OTHER && st503.has(m) ? '503 暂不请求' : m !== OTHER && stSkip.has(m) ? '熔断中' : '' }));
+    const mSeries = models.map(m => ({ model: m, calls: mTot.get(m), ...money(mTot.get(m), charged.get('m:' + m)), peak: mPeak.get(m), fallbacks: mFb.get(m) || 0, tokens: tokOf(m), ...tpsOf(m), state: m !== OTHER && st503.has(m) ? '503 暂不请求' : m !== OTHER && stSkip.has(m) ? '熔断中' : '' }));
     const tps = tpsMs > 0 ? Math.round(tpsOut * 10000 / tpsMs) / 10 : null;
     // 额度限制：一个"组 × key × 模型"一项（它的几种错误合在一起），窗口里一次都没有的组合不列；顺序 = 组（配置里的顺序，客户端自带凭证排最后）→ key 序号 → 模型（同上面）
     const gNames = Object.keys(GROUP_WEIGHTS), winStart = useStartOf(cur - USE_N + 1);
@@ -221,17 +264,18 @@ export class Telemetry {
       let calls = 0;
       const values = this.useByUpstream.get(d.name);
       if (values) for (let i = 0; i < USE_N; i++) calls += values[slot(i)] || 0;
-      return { name: d.name, calls, inFlight: d.inFlight, queued: d.queued, maxConcurrent: Number.isFinite(d.maxConcurrent) ? d.maxConcurrent : null,
+      return { name: d.name, calls, ...money(calls, charged.get('u:' + d.name)), inFlight: d.inFlight, queued: d.queued, maxConcurrent: Number.isFinite(d.maxConcurrent) ? d.maxConcurrent : null,
         quotaErrors: qRows.reduce((n, row) => n + (row.upstream === d.name ? row.calls : 0), 0),
         quota: d.pool.KEYS.some(k => k.quota) ? d.pool.KEYS.map(k => k.quota || null) : null };
     });
-    return { upstreams: providers, hours: 24, step_min: USE_STEP / 60e3, price: USE_PRICE, total, cost: Math.round(total * USE_PRICE * 100) / 100, failed: buckets.reduce((a, b) => a + b.failed, 0), series, models: mSeries, buckets, quota, tokens, tps, tpsOut, tpsMs, byProviderModel };
+    return { upstreams: providers, hours: 24, step_min: USE_STEP / 60e3, price: USE_PRICE, total, ...money(total, charged.get('total')), failed: buckets.reduce((a, b) => a + b.failed, 0), series, models: mSeries, buckets, quota, tokens, tps, tpsOut, tpsMs, byProviderModel };
   }
   // ---- 快照 / 读回 ----
   // 文件里只有查询页面上看得到的东西：最近记录（key 只有"序号(末 4 位)"，报错原文记的时候已经脱敏）、144 个 10 分钟格的各项计数、额度限制、几个累计的数。
   // 会话 / 备注 / 见过的模型名由入口拼进来（它们在 SessionStore 里）。读回来的时候每一项单独检查，不合法的只丢那一项。
   snapshot(now = this.now()) {
     return { use: { tick: Array.from(this.useTick), fail: sparse(this.useFail), upstream: sparseMap(this.useByUpstream), group: sparseMap(this.useBy), model: sparseMap(this.useByModel), fb: sparseMap(this.useFbModel), pm: sparseMap(this.useByPM),
+      prices: Object.fromEntries([...this.prices].map(([k, a]) => [k, a.map(sparse)])),
       tok: Object.fromEntries([...this.useTok].map(([k, a]) => [k, a.map(sparse)])),
       quota: [...this.useQuota.values()].map(r => ({ ...r, codes: Object.fromEntries([...r.codes].map(([w, a]) => [w, sparse(a)])) })) },
       metrics: { ...this.metrics, failures: { ...this.metrics.failures } } };
@@ -245,6 +289,7 @@ export class Telemetry {
       outcome: ['complete', 'incomplete', 'error'].includes(r.outcome) ? r.outcome : '', attempts: num(r.attempts) };
     if (typeof r.routePath === 'string' && r.routePath) rec.routePath = de(r.routePath).slice(0, 160);
     if (typeof r.viaNode === 'string' && r.viaNode) rec.viaNode = txt(r.viaNode, 40);
+    if (r.cost === null || (isNum(r.cost) && r.cost >= 0)) rec.cost = r.cost;
     if (['free', 'subscription', 'unknown'].includes(r.billing)) rec.billing = r.billing;
     Object.defineProperties(rec, { served: { value: isNum(r.served) ? r.served : (r.status >= 200 && r.status < 300 ? r.status : 0), enumerable: false }, t0: { value: isNum(r.t0) ? r.t0 : r.at, enumerable: false } });   // 和内存里的记录一样：这两个只有统计内部用，不进页面 / 文件
     return rec;
@@ -261,6 +306,11 @@ export class Telemetry {
       for (let i = 0; i < USE_N; i++) this.useTick[i] = u.tick[i];
       this.useFail.set(dense(u.fail) || new Int32Array(USE_N));
       put(this.useByUpstream, u.upstream); put(this.useBy, u.group); put(this.useByModel, u.model); put(this.useFbModel, u.fb); put(this.useByPM, u.pm);
+      for (const [k, pair] of Object.entries(u.prices || {})) {
+        if (!/^[gp]:/.test(k) || k.length > 256 || !Array.isArray(pair) || pair.length !== 2) continue;
+        const cost = dense(pair[0], true), known = dense(pair[1]);
+        if (cost && known) this.prices.set(k, [cost, known]);
+      }
       for (const [k, arr] of Object.entries(u.tok && typeof u.tok === 'object' ? u.tok : {})) { if (!stateName(k) || this.useTok.has(k) || !Array.isArray(arr) || arr.length !== TOK_RING_N) continue; const a = arr.map(v => dense(v, true)); if (a.every(Boolean)) this.useTok.set(k, a); }
       for (const h of this.useTick) if (h) info.slots++;
     }

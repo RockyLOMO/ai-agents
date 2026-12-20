@@ -26,8 +26,8 @@ export async function classifyGoFree({ port = 6016, credentials, refresh = false
     } while (gf.refreshing);
     if (gf.lastErrorCode) throw new Error('Catalog refresh failed: ' + gf.lastErrorCode);
   }
-  const { enabled, state, lastRefreshAt, nextRefreshAt, refreshMinutes, probeOnChange, probeUsed, probeLimit, pools, lastErrorCode } = gf;
-  return { enabled, state, lastRefreshAt, nextRefreshAt, refreshMinutes, probeOnChange, probeUsed, probeLimit, pools, lastErrorCode };
+  const { enabled, state, lastRefreshAt, nextRefreshAt, refreshMinutes, probeOnChange, probeUsed, probeLimit, pools, proxyModels, lastErrorCode } = gf;
+  return { enabled, state, lastRefreshAt, nextRefreshAt, refreshMinutes, probeOnChange, probeUsed, probeLimit, pools, proxyModels, lastErrorCode };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
