@@ -994,7 +994,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19e', '2026-12-19e'], 'J2b buildOf 从入口读出当前版本号（2026-12-19e）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19f', '2026-12-19f'], 'J2b buildOf 从入口读出当前版本号（2026-12-19f）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1196,7 +1196,8 @@ try {
     eq(GF.classifyGoRequest(GO_B19, { protectedIds: pC1.protectedEvidenceIds, collisionIds: pC1.collisionIds, staticKnown: staticKnown19 }).kind, 'pinned', '19b-C-01g 未冲突的免费证据 ID 受保护');
     eq(GF.classifyGoRequest(GO_A19, { protectedIds: pC1.protectedEvidenceIds, collisionIds: pC1.collisionIds, staticKnown: staticKnown19 }).kind, 'collision', '19b-C-01h 冲突 ID 进入分类即拒绝');
     const pC1b = makePool19({ keys: [{ key: 'k1', id: 'k1', group: 'a', account: 'ws1' }], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } });
-    pC1b._processKeyCatalog({ key: 'k1', id: 'k1' }, [item(GLM, { price: 1 }), item(KIMI19, { price: 1 }), item(FLASH, { price: 1 }), item('minimax-m4', { price: 1 }), item('plain-zero', { price: 0 }), item(GO_A19)], { now: t19, cfg: pC1b.getConfig(), denySet: new Set(), genAt: 0 });
+    const mixed = pC1b._processKeyCatalog({ key: 'k1', id: 'k1' }, [item(GLM, { price: 1 }), item(KIMI19, { price: 1 }), item(FLASH, { price: 1 }), item('minimax-m4', { price: 1 }), item('plain-zero', { price: 0 }), item(GO_A19)], { now: t19, cfg: pC1b.getConfig(), denySet: new Set(), genAt: 0 });
+    ok(!mixed.unavailable.some(u=>u.id==='minimax-m4') && !mixed.records.has('minimax-m4'), '19f 移除已下架模型，包括付费目录诊断');
     eq([...pC1b.knownFreeIds], [GO_A19], '19b-C-01i 混合目录只把真正免费证据 ID 写入已知保护索引，付费/零价无证据不污染历史');
     eq([GF.normalizeModel(item('plain-zero'), { now: t19 }).freeEvidence, GF.normalizeModel(item(GLM, { price: 1 }), { now: t19 }).freeEvidence], [false, false], '19b-C-01j 零价无证据与付费项不进入免费索引');
 

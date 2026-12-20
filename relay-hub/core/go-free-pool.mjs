@@ -10,6 +10,7 @@ import { sseDecoder, classifyGoFailure } from './provider-adapter.mjs';
 
 export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
 export const GO_PROVIDER = 'opencode';
+export const isRetiredModel = id => canon(id) === 'minimax-m4';
 export const usesGoProxy = (cfg, model) => cfg?.proxy_models?.some(id => id.toLowerCase() === model) || false;
 export const TRUSTED_GO_ORIGIN = 'https://opencode.ai';
 export const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
@@ -1417,6 +1418,8 @@ export class GoFreePool {
           this.overflowStaticIds.add(nm.id);
         }
       }
+      // 保留上游的身份与计费冲突证据，已下架模型不再进入候选、探测或页面诊断。
+      if (isRetiredModel(nm.id)) continue;
       const prev = seenInKey.get(nm.id);
       if (prev) {
         if (prev.wireId !== nm.wireId || prev.metaSig !== nm.metaSig || prev.priceState !== nm.priceState || !!prev.freeEvidence !== !!nm.freeEvidence) {

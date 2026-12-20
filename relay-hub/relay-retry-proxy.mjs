@@ -235,11 +235,11 @@ import { Transport, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, E
 import { MODEL_HEAD, bodyModel, swapModel, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
-import { usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
+import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-19e';
+const BUILD = '2026-12-19f';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -428,6 +428,12 @@ function checkConfig(c) {
 const transport = new Transport({ log, idleMs: IDLE_MS });
 // 独立连接池。只代理 OpenCode 的指定模型，目录、额度及其他上游始终使用原连接池。
 let goProxyAgent;
+// Go 对没有会话标识的普通订阅请求也会返回 MissingSessionID。只在发往 Go 时补，并在重试时复用。
+function ensureGoSession(headers, tr) {
+  if (!headers['x-claude-code-session-id'] && !headers['x-opencode-session']) {
+    headers['x-opencode-session'] = tr.goSession ||= crypto.randomUUID();
+  }
+}
 function agentFor(dest, model, wireModel) {
   if (dest.name !== GO_PROVIDER || !SNAP.goFree.proxy_models.length ||
       (!usesGoProxy(SNAP.goFree, model) && !usesGoProxy(SNAP.goFree, canon(wireModel)))) return undefined;
@@ -658,7 +664,7 @@ function concurrency() {
   return { models, keys, upstreams: ups };
 }
 const FORCE_LIST_MAX = 60;                                // 下拉框里最多列几项
-const forceNameOk = m => typeof m === 'string' && canon(m) !== 'minimax-m4' && m.length > 0 && m.length <= 120 && !/[\s"\\\x00-\x1f\x7f]/.test(m);   // 像个模型名：非空、没有空白 / 控制字符 / 引号 / 反斜杠（要原样写进 JSON 的字符串值里）、不超过 120 个字符
+const forceNameOk = m => typeof m === 'string' && !isRetiredModel(m) && m.length > 0 && m.length <= 120 && !/[\s"\\\x00-\x1f\x7f]/.test(m);   // 像个模型名：非空、没有空白 / 控制字符 / 引号 / 反斜杠（要原样写进 JSON 的字符串值里）、不超过 120 个字符
 const fbOpenNow = () => Object.assign({}, ...upstreams.map(d => poolOf(d.name).fbOpenNow()));   // 各源模型此刻的走法（健康检查的 fallbackOpen、页面模型状态）
 const modelExhausted = (m, now) => poolOf(PRIMARY).modelExhausted(canon(m), now);             // 主站全池对这个模型都有仍然有效的限额证据
 function chainOrder() {                                   // 模型的固定顺序：兜底链上的按"源模型、它的兜底模型"排（链长的主力链在前）
@@ -1142,6 +1148,7 @@ async function handle(clientReq, clientRes, rawBody) {
     const reqBuf = swapModel(await whole(), target.wireModel);
     const headers = transport.filterRequestHeaders(clientReq.headers);
     getAdapter(target.adapterId).authHeaders(target.adapterId, false, headers, kObj.key);
+    ensureGoSession(headers, tr);
     let slot = false;
     try {
       await transport.acquire(goEp, clientReq.relaySignal);
@@ -1641,9 +1648,7 @@ async function handle(clientReq, clientRes, rawBody) {
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter(u.t.adapterId).authHeaders(u.t.adapterId, dest === primary, headers, key ? key.key : null);
       if (isGoUnit) headers['anthropic-version'] ||= '2023-06-01';
-      if (isGoUnit && !isFlash && !headers['x-claude-code-session-id'] && !headers['x-opencode-session']) {
-        headers['x-opencode-session'] = tr.goSession ||= crypto.randomUUID();
-      }
+      if (providerId === GO_PROVIDER) ensureGoSession(headers, tr);
       if (u.t.wireModel !== clientModelRaw) clientRes.setHeader('x-relay-proxy-model', model);
       clientRes.setHeader('x-relay-proxy-upstream', providerId);
       // 免费分支的 sends / 实际 ID 在 onCreated 里登记（最终准入通过、创建真实请求、写正文之前）；普通分支保持原语义

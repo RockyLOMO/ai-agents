@@ -128,6 +128,16 @@ try {
     assert.deepEqual([row.cost,row.unpriced],[0.0040153,2]);
   }
   assert.ok((await (await fetch(base+page)).text()).includes('$0.0040153*'));
+  for (const session of ['', 'caller-session']) {
+    const response = await fetch(base + '/v1/messages', {method:'POST', headers:{
+      authorization:'Bearer client', 'content-type':'application/json', ...(session && {'x-opencode-session':session})
+    },body: JSON.stringify({model:flash})});
+    assert.equal(response.status,200); await response.text();
+    const id = requests.at(-1).headers['x-opencode-session'];
+    if (session) assert.equal(id,session);
+    else assert.match(id,/^[0-9a-f-]{36}$/);
+  }
+  assert.ok(requests.filter(r=>r.name==='main').every(r=>!r.headers['x-opencode-session']));
   console.log("PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI; cooling key = remembered error + Retry-After with zero upstream hits (no forced probe)");
 } finally {
   child.kill(); main.close();go.close();main.closeAllConnections();go.closeAllConnections();

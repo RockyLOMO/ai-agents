@@ -944,7 +944,7 @@ try {
 
   // ===== 19c C-01～C-08 端到端回归 =====
   console.log('=== 19c C-01～C-08 端到端回归 ===');
-  const { createGoFreeFixture, catalogItem: ci19c, publicFree: pf19c, GF_A: A19c, GF_B: B19c, GF_V: V19c, GF_GLM: G19c, GF_KIMI: K19c, GF_FLASH: F19c, GF_M4: M19c, GF_Q: Q19c } = await import('./lib/go-free-19b-kit.mjs');
+  const { createGoFreeFixture, catalogItem: ci19c, publicFree: pf19c, GF_A: A19c, GF_B: B19c, GF_V: V19c, GF_GLM: G19c, GF_KIMI: K19c, GF_FLASH: F19c, GF_Q: Q19c } = await import('./lib/go-free-19b-kit.mjs');
   const quota19c = { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
   const rate19c = (sec = 60) => ({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': String(sec) }, body: { error: { message: 'model rate limit' } } });
   const ws429 = (sec = 90) => ({ status: 429, headers: { 'x-ratelimit-scope': 'workspace', 'retry-after': String(sec) }, body: { error: { code: 'model_rate_limit', message: 'workspace quota exceeded' } } });
@@ -983,6 +983,7 @@ try {
     } finally { await fx.close(); }
   }
 
+  const M19c = 'minimax-m3.1-flash';  // 使用仍在内置能力表中的 MiniMax 模型
   // C-02: 无后缀免费 ID 首次发现即 deny + 冷启动/热加载/取消 deny/普通模型不受误伤
   {
     const fx = await createGoFreeFixture('19c-c02');
