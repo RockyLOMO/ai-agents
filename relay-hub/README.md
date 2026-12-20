@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-18 23:12 已上线，当前线上仍 = `2026-12-17g`**；`2026-12-19a` 未发布，已被 `2026-12-19b` 复查修复候选替代，19b 同样尚未发布）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-18 23:12 已上线，当前线上仍 = `2026-12-17g`**；`2026-12-19a`、`2026-12-19b` 均未发布，现已被 **`2026-12-19c`** 修复候选替代，19c 同样尚未提交 / 未发布）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,20 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-19c：OpenCode Go 免费路由 19b 复查阻断修复（候选，本地验证完成，未提交 / 未发布；线上仍为 `17g`）
+
+> 按 `docs/2026-12-20-relay-hub-go-free-19c-fix-plan.md` 完成 R-01～R-08 / T-01～T-08 修复与 C-01～C-08 回归。保留 `go_free.enabled` 默认 `false`、`subscription_fallback = null` 与 B-02 余额门禁。**未执行 A-32 真实账号核验与 AnZhi-PC 发布**；线上仍为 `2026-12-17g`。
+
+1. **严格定价与用量准入（T-01）**（`core/go-free-pool.mjs`）：`inspectPricing` 递归检查所有价格分支，未知嵌套对象 / `null` 金额叶子 / 深度超限保守拒绝（`paid` / `unverified-price`），仅白名单元数据键（`threshold`/`min_tokens`/`max_tokens` 等）跳过；`inspectMonthlyUsage` 要求 `go.monthly_usage` 显式存在且 `=== null` 才允许自动免费准入（正数 → `subscription-usage`，其他不明形状 → `unverified-usage`，`∞` → `infinity-unverified`）。新目录使候选失效时立即清探针缓存、待探队列并重新发布，`_liveProbeRec` / `_probeOne` / `admitAttempt` 复核实时 `keyState`、`metaSig`、`eligGen`。
+2. **先识别受保护身份，再执行 `deny`（T-02）**（`core/go-free-pool.mjs`）：`normalizeModel` 先提取价格 / 用量 / 免费证据再查 `denySet`；缓存 `_denyIdsSet(cfg)`，冷启动对明确 `deny` 且未注册为普通模型的 ID 本地拦截 `403 go-free-forbidden`（不误伤 `glm-5.4` / `kimi-k3` / `deepseek-v4.1-flash` / `minimax-m4`）；热加载新增 `deny` 立即撤候选与待探任务。
+3. **送达不明禁止重放 & 范围冲突从严（T-03 / T-04）**（`core/provider-adapter.mjs`、`relay-retry-proxy.mjs`）：`500`、`502`、`504`、模糊 `503` 与错误体截断（`>64KiB`）统一归为 `delivery-unknown`（`stopChain: true`、`healthSample: false`，0 追加发送）；明确完整 `model busy` / `overloaded` / `model_busy` / `model_overloaded` / `model_capacity` 的 `503` 仍可切换。独立解析 `x-ratelimit-scope` 与 `x-error-scope`，宽范围（`workspace`/`account`/`organization`/`global` 等）或双头冲突一律覆盖 `model_rate_limit`。
+4. **工作区级限制跨请求持久化与单飞恢复（T-05）**（`core/go-free-pool.mjs`、`relay-retry-proxy.mjs`）：维护 `wsLimits`（按 provider + account / `__unidentified__` / `__global__`）。`429` 冷却期本地拒绝，到期后单飞恢复试请求（`wsProbeTokens` 惰性创建并在 `finish()` 幂等释放）；`403` 失效旧资格并递增代次，拒绝前发起的旧目录 GET 不得恢复，需新目录认证 + 新探针通过才恢复；独立工作区可继续服务新请求。
+5. **`count_tokens` 逐 key 校验与生成健康隔离（T-06）**（`core/go-free-pool.mjs`、`relay-retry-proxy.mjs`）：计数先固定目标（有效绑定 > 首个未受工作区限制且非冷却模型），禁止为计数能力跨 ID 搜索；按每把 key 的 `caps.count_tokens === true` 与工作区状态求交集，无能力回 `501 count-tokens`；计数成功 / `429` / `504` 不写生成健康、绑定与池统计（仍执行独立 `401` 撤权与工作区 `429`/`403`）。
+6. **消除复用 socket 监听器累积与热路径优化（T-07）**（`core/transport.mjs`、`relay-retry-proxy.mjs`、`core/go-free-pool.mjs`）：`attachSendState` 对已连接 socket 直接走 `NOOP_CLEANUP` 零监听快路径，新连接只挂一次性 `connect`（不再挂 `secureConnect`），所有结束路径幂等清理；`halfOpenTokens`/`wsProbeTokens`/`freeKeyRetried` 改为惰性集合，`NORMAL_FAST` 冻结返回，纯辅助函数上提模块作用域。
+7. **跨平台统计增量断言（T-08）**（`.ai-agents/relay-hub/scripts/test_go_free.mjs`）：`19b-A-15` 改为比较单次请求前后 `entered`/`succeeded`/`exhausted` 增量（`1/0/1`）并核验 `rec14.via === 'kimi-k3'`。
+
+**版本 / 验证 / 快照**：`BUILD = '2026-12-19c'`；`19c` 附录复现 **5/17 → 17/17 PASS**（`socket=1 connect=0 secureConnect=0`），`19b` 附录复现 **19/19 PASS**，均 0 警告；全量 16 套最终轮（`full-16-final.log`）14/16 一次通过、`test_ajax` `J2c`（跨 `10:30:00` 十分钟桶边界）与 `test_model_switch`（偶发 502）串行重跑通过（`test_model_switch` **131**、`test_ajax` **49**），此前一轮 `full-16.log` 16/16 一次全过；各套件最新通过数：`test_go_free` **143**、`test_routing_core` **582**（含 J9）、`test_release_routing` **389**、`test_resources` **159**、`test_model_switch` **131**、`test_persist` **144**、`test_sessions` **177**、`test_settings` **133**、`test_ajax` **49**、其余 7 套全过，**0 `MaxListenersExceededWarning`**；`tplcheck.mjs` **26/26**（`SYNC script=5E32C1DEBE5ED165 ok=True build=2026-12-19c core=9`）；`guardtest.mjs` **40/40**；`mirror_local.mjs` 四变体（`off`/`default`/`pending`/`active`）各 `exit=0`；A-31 六场交错压测（三轮中位数）全部通过门禁（`2-19c-off` P95 `+0.69ms` / CPU `+0.95%` / 堆 `+0.70MiB`；`3-19c-on-unused` P95 `-0.17ms` / CPU `+0.92%` / 堆 `+0.87MiB`；`sync=0/0`、`sockMax=(c=0,s=0)`、场景 4/5/6 **9/9 PASS**、0 警告）。快照 `.ai-agents/relay-hub/builds/relay-retry-proxy.2026-12-19c/`（10 个源码文件 + `manifest.json`，入口 `363,388` 字节，SHA-256 前 16 位 `5E32C1DEBE5ED165`；`17g`/`19a`/`19b` 快照未改）。**未做**：`git commit`/`push`、A-32 真实账号核验、AnZhi-PC 发布。
 
 ## 2026-12-19b：OpenCode Go 免费路由 19a 复查修复（候选，本地验证完成，未发布；线上仍为 `17g`）
 

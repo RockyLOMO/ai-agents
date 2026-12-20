@@ -15,18 +15,54 @@ export const NET_RETRYABLE = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
 export const ERR_MAX = 65536;                              // 上游错误响应最多收这么多（统计日志只用其中的有限长摘要）
 const HOP = ['transfer-encoding', 'connection', 'keep-alive', 'content-length', 'proxy-connection', 'te', 'trailer', 'upgrade'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-// 发送尝试的客观状态（用于判断是否"确证未接通"）：只认 socket 是否真正连通，不靠错误码或 bytesWritten 猜。
-function newSendState() { return { created: false, connected: false, wrote: false, responseReceived: false }; }
+// 发送尝试的客观状态（用于判断是否"确证未接通"）：只认 socket 是否真正连通（TCP connect），不靠错误码或 bytesWritten 猜；
+// 复用已连接 socket 时不挂监听器，新建连接只挂一次性 connect，且任意结束路径幂等清理，杜绝监听器累积。
+const NOOP_CLEANUP = () => {};
+function newSendState() { return { created: false, connected: false, wrote: false, responseReceived: false, cleanup: null }; }
 function attachSendState(req, state) {
   req._relaySendState = state;
-  const mark = sock => {
-    if (!sock) return;
-    if (sock.connecting === false) state.connected = true;
-    const onConnect = () => { state.connected = true; };
-    try { sock.once('connect', onConnect); sock.once('secureConnect', onConnect); } catch { /* ignore */ }
+  if (req.socket && req.socket.connecting === false) {
+    state.connected = true;
+    state.cleanup = NOOP_CLEANUP;
+    return NOOP_CLEANUP;
+  }
+  let cleaned = false, boundSock = null, boundReqEnd = false;
+  const onConnect = () => { state.connected = true; cleanup(); };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    req.removeListener('socket', onSock);
+    if (boundReqEnd) {
+      boundReqEnd = false;
+      req.removeListener('response', cleanup);
+      req.removeListener('error', cleanup);
+      req.removeListener('close', cleanup);
+      req.removeListener('abort', cleanup);
+    }
+    if (boundSock) {
+      boundSock.removeListener('connect', onConnect);
+      boundSock = null;
+    }
   };
-  if (req.socket) mark(req.socket);
-  req.on('socket', mark);
+  const onSock = sock => {
+    if (cleaned || !sock) return;
+    if (sock.connecting === false) { state.connected = true; cleaned = true; return; }
+    if (boundSock === sock) return;
+    if (boundSock) boundSock.removeListener('connect', onConnect);
+    boundSock = sock;
+    sock.once('connect', onConnect);
+    if (!boundReqEnd) {
+      boundReqEnd = true;
+      req.once('response', cleanup);
+      req.once('error', cleanup);
+      req.once('close', cleanup);
+      req.once('abort', cleanup);
+    }
+  };
+  state.cleanup = cleanup;
+  if (req.socket) onSock(req.socket);
+  else req.once('socket', onSock);
+  return cleanup;
 }
 function failWithState(e, state) {
   if (e && typeof e === 'object' && !e.sendState) e.sendState = state;
@@ -213,15 +249,15 @@ export class Transport {
     if (tr) { tr.bytes = body.length; tr.gzBytes = z.gz ? z.body.length : 0; }
     return new Promise((resolve, reject) => {
       const state = newSendState();
-      let req;
-      try { req = ep.transport.request(options, res => { state.responseReceived = true; resolve({ req, res }); }); }
+      let req, cleanup = NOOP_CLEANUP;
+      try { req = ep.transport.request(options, res => { state.responseReceived = true; cleanup(); resolve({ req, res }); }); }
       catch (e) { reject(failWithState(e, state)); return; }
-      state.created = true; attachSendState(req, state);
+      state.created = true; cleanup = attachSendState(req, state);
       try { if (typeof o.onCreated === 'function') o.onCreated(req, state); }
-      catch (e) { try { req.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
+      catch (e) { cleanup(); try { req.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
       req.gzipped = z.gz;
-      req.setTimeout(this.idleMs, () => req.destroy(new Error('upstream idle timeout')));   // 上游 socket 空闲超时：防挂死请求永久占用并发槽（长 SSE 只要一直有数据就不受影响）
-      req.on('error', e => reject(failWithState(e, state)));
+      req.setTimeout(this.idleMs, () => { cleanup(); req.destroy(new Error('upstream idle timeout')); });   // 上游 socket 空闲超时：防挂死请求永久占用并发槽（长 SSE 只要一直有数据就不受影响）
+      req.on('error', e => { cleanup(); reject(failWithState(e, state)); });
       if (z.body.length) { state.wrote = true; req.write(z.body); }
       req.end();
     });
@@ -344,11 +380,12 @@ export class StreamBody {
       const state = newSendState();
       const ended = new Promise(r => { endOk = r; });     // 请求体已经全部交给上游（req.end 已调用）
       const gz = zlib.createGzip({ level, writableHighWaterMark: 1 << 20 });   // 输入侧攒到 1 MB 没压完才算"上游收得慢"（默认 16 KB 比一块请求体还小，会一块一停）
-      let req;
+      let req, cleanup = NOOP_CLEANUP;
       try {
         req = ep.transport.request(options, async res => {
           if (settled) return;
           state.responseReceived = true;
+          cleanup();
           if (!fed) {
             if (res.statusCode >= 300 && !t.over) {
               // 上游在客户端发完之前就回了错：不再往上发；这条上游连接带着半截请求体不能复用，应答被读完之后就掐掉。
@@ -366,8 +403,8 @@ export class StreamBody {
           resolve({ req, res });
         });
       } catch (e) { settled = true; try { gz.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
-      state.created = true; attachSendState(req, state);
-      const fail = e => { if (settled) return; settled = true; t.untap(); gz.destroy(); req.destroy(); reject(failWithState(e, state)); };
+      state.created = true; cleanup = attachSendState(req, state);
+      const fail = e => { if (settled) return; settled = true; cleanup(); t.untap(); gz.destroy(); req.destroy(); reject(failWithState(e, state)); };
       try { if (typeof hooks.onCreated === 'function') hooks.onCreated(req, state); }
       catch (e) { fail(e); return; }
       gz.on('data', c => { out += c.length; state.wrote = true; if (!req.destroyed && !req.write(c)) { gz.pause(); req.once('drain', () => gz.resume()); } });
@@ -375,7 +412,7 @@ export class StreamBody {
       gz.on('drain', () => t.flow());
       gz.on('error', fail);                               // 压缩流出错：这次发送作废，调用方按网络错误重发
       req.on('error', fail);                              // 连不上 / 对端复位 / 空闲超时（应答开始之后的错由调用方的 res 'error' 处理）
-      req.setTimeout(t.t.idleMs, () => req.destroy(new Error('upstream idle timeout')));
+      req.setTimeout(t.t.idleMs, () => { cleanup(); req.destroy(new Error('upstream idle timeout')); });
       if (t.over && t.error) return fail(t.error);
       for (const c of t.cs) gz.write(c);                  // 已经到手的块先压了发出去（它们本来就在内存里，不看背压）
       if (t.over) gz.end(); else t.tap = { put: c => gz.write(c), fin: () => gz.end(), abort: () => fail(CLIENT_ABORTED) };

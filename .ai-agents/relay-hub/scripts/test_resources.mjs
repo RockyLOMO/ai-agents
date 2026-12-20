@@ -860,6 +860,72 @@ try {
       eq([c5Ok, c5Settled, c5After.status, fx.seq()], [true, true, 200, ['go/' + GF_B]], '19b-C-05 半开成功 / 429 / 取消三种释放：放行前命中峰值 1、每次资源回基线、无令牌泄漏、之后可正常发送');
     } finally { await fx.close(); }
   }
+
+  // ---- 19c-C-07：复用 socket 监听器清理（HTTP + 本地自签 TLS，Buffer + StreamBody，1000 次复用零增量） ----
+  {
+    const httpsMod = await import('node:https');
+    const cryptoMod = await import('node:crypto');
+    const { Readable } = await import('node:stream');
+    const { Transport, StreamBody } = await import('../../../relay-hub/core/transport.mjs');
+    const makeLocalCert = () => {
+      const { privateKey, publicKey } = cryptoMod.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const derLen = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+      const tlv = (tag, ...parts) => { const b = Buffer.concat(parts); return Buffer.concat([Buffer.from([tag]), derLen(b.length), b]); };
+      const oid = s => { const a = s.split('.').map(Number), out = [a[0] * 40 + a[1]]; for (let i = 2; i < a.length; i++) { let v = a[i], tmp = [v & 0x7f]; while ((v >>= 7) > 0) tmp.push((v & 0x7f) | 0x80); out.push(...tmp.reverse()); } return tlv(0x06, Buffer.from(out)); };
+      const intBuf = b => tlv(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+      const utctime = d => tlv(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
+      const cn = tlv(0x30, tlv(0x31, tlv(0x30, oid('2.5.4.3'), tlv(0x0c, Buffer.from('127.0.0.1')))));
+      const alg = tlv(0x30, oid('1.2.840.10045.4.3.2'));
+      const spki = publicKey.export({ type: 'spki', format: 'der' });
+      const sanExt = tlv(0x30, oid('2.5.29.17'), tlv(0x04, tlv(0x30, Buffer.from([0x87, 4, 127, 0, 0, 1]))));
+      const bcExt = tlv(0x30, oid('2.5.29.19'), Buffer.from([0x01, 0x01, 0xff]), tlv(0x04, tlv(0x30, Buffer.from([0x01, 0x01, 0xff]))));
+      const nowD = new Date(), laterD = new Date(nowD.getTime() + 86400e3 * 7);
+      const tbs = tlv(0x30, tlv(0xa0, intBuf(Buffer.from([2]))), intBuf(cryptoMod.randomBytes(8)), alg, cn, tlv(0x30, utctime(nowD), utctime(laterD)), cn, spki, tlv(0xa3, tlv(0x30, bcExt, sanExt)));
+      const sig = cryptoMod.sign('sha256', tbs, privateKey);
+      const der = tlv(0x30, tbs, alg, tlv(0x03, Buffer.concat([Buffer.from([0]), sig])));
+      return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert: '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n' };
+    };
+    const warnings = [];
+    const onWarn = w => { if (String(w?.name || w).includes('MaxListeners')) warnings.push(String(w)); };
+    process.on('warning', onWarn);
+    try {
+      for (const proto of ['http', 'https']) {
+        const srv = proto === 'https'
+          ? (() => { const c = makeLocalCert(); const s = httpsMod.createServer({ key: c.key, cert: c.cert }, (req, res) => { req.resume(); res.end('ok'); }); s._cert = c.cert; return s; })()
+          : http.createServer((req, res) => { req.resume(); res.end('ok'); });
+        await new Promise(r => srv.listen(0, '127.0.0.1', r));
+        const tr = new Transport({ gzip: { level: 0 }, limits: { maxRequestBytes: 1024 * 1024, maxBufferedBytes: 8 * 1024 * 1024, maxQueued: 16, queueTimeoutMs: 5000, uploadIdleTimeoutMs: 5000 } });
+        const ep = tr.addEndpoint('local-' + proto, `${proto}://127.0.0.1:${srv.address().port}`, 1);
+        if (proto === 'https') { ep.agent.destroy(); ep.agent = new httpsMod.Agent({ keepAlive: true, maxSockets: 1, ca: srv._cert }); }
+        try {
+          // Buffer 1000 次复用
+          const socks = new Set(); let sock = null, baseC = 0, baseS = 0, maxDc = 0, maxDs = 0;
+          for (let i = 0; i < 1000; i++) {
+            const { req, res } = await tr.send(ep, { method: 'POST', path: '/buf', headers: {}, body: Buffer.from('{}') });
+            sock = req.socket; socks.add(sock);
+            for await (const _c of res) { /* drain */ }
+            if (i === 0) { baseC = sock.listenerCount('connect'); baseS = sock.listenerCount('secureConnect'); }
+            if ((i + 1) % 100 === 0) {
+              maxDc = Math.max(maxDc, sock.listenerCount('connect') - baseC);
+              maxDs = Math.max(maxDs, sock.listenerCount('secureConnect') - baseS);
+            }
+          }
+          eq([socks.size, maxDc, maxDs], [1, 0, 0], `19c-C-07 ${proto} Buffer 复用 1000 次：connect/secureConnect 增量均为 0`);
+          // StreamBody 20 次复用
+          tr.update({ gzip: { level: 1, minBytes: 1 } });
+          for (let i = 0; i < 20; i++) {
+            const rStream = Readable.from([Buffer.from('{"a":1}')]);
+            const sb = new StreamBody(rStream, tr);
+            const { req, res } = await tr.send(ep, { method: 'POST', path: '/stream', headers: { 'content-type': 'application/json' }, clientHeaders: { 'content-type': 'application/json' }, body: sb });
+            socks.add(req.socket);
+            for await (const _c of res) { /* drain */ }
+          }
+          eq([sock.listenerCount('connect') - baseC, sock.listenerCount('secureConnect') - baseS], [0, 0], `19c-C-07 ${proto} StreamBody 复用后监听器增量仍为 0`);
+        } finally { ep.agent.destroy(); await new Promise(r => srv.close(r)); }
+      }
+      eq(warnings.length, 0, '19c-C-07 整个 HTTP/TLS 复用测试无 MaxListenersExceededWarning');
+    } finally { process.removeListener('warning', onWarn); }
+  }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {

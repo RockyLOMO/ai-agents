@@ -972,7 +972,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19b', '2026-12-19b'], 'J2b buildOf 从入口读出当前版本号（2026-12-19b）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19c', '2026-12-19c'], 'J2b buildOf 从入口读出当前版本号（2026-12-19c）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1235,13 +1235,16 @@ try {
       const pinExp = p6.buildFreeSegment({ mode: 'pinned', pinnedId: GO_A19, now: t19 + 6 * 60000 });
       eq([pinExp.units.length, pinExp.reject?.status, pinExp.reject?.code], [0, 503, 'go-free-expired'], '19b-C-06f 12:06 点名已过期 A 本地拒绝 go-free-expired');
       const recCat = { id: 'cat-bound-free', wireId: 'cat-bound-free', keyId: 'k1', eligGen: p6._keyGen('k1'), metaSig: 'm-cat', caps: nmMod.caps, fetchedAt: t19, expiresAt: 0 };
+      p6.keyState.get('k1').records.set(recCat.id, recCat);
       p6.probeCache.set('k1|cat-bound-free', { ok: true, probeAt: t19, expiresAt: t19 + 24 * 3600e3, metaSig: 'm-cat', eligGen: p6._keyGen('k1') });
       eq(p6._usableUntil(recCat, p6.probeCache.get('k1|cat-bound-free'), { ...cfgRef6.cfg, refresh_minutes: 15 }), t19 + 30 * 60000, '19b-C-06g catalogUntil = fetchedAt + (refresh_minutes+15)min');
       eq([!!p6._liveProbeRec(recCat, t19 + 30 * 60000 - 1, { ...cfgRef6.cfg, refresh_minutes: 15 }), p6._liveProbeRec(recCat, t19 + 30 * 60000, { ...cfgRef6.cfg, refresh_minutes: 15 }), p6._liveProbeRec(recCat, t19 + 30 * 60000 + 1, { ...cfgRef6.cfg, refresh_minutes: 15 })], [true, null, null], '19b-C-06h 目录时间到点即失效（前 1ms 有效、等于/后 1ms 无效）');
       const recExp = { ...recCat, id: 'exp-bound-free', metaSig: 'm-exp', expiresAt: t19 + 5 * 60000 };
+      p6.keyState.get('k1').records.set(recExp.id, recExp);
       p6.probeCache.set('k1|exp-bound-free', { ok: true, probeAt: t19, expiresAt: t19 + 24 * 3600e3, metaSig: 'm-exp', eligGen: p6._keyGen('k1') });
       eq(p6._usableUntil(recExp, p6.probeCache.get('k1|exp-bound-free'), { ...cfgRef6.cfg, refresh_minutes: 720 }), t19 + 5 * 60000, '19b-C-06i expiresAt 约束优先于目录时间');
       const recProbe = { ...recCat, id: 'probe-bound-free', metaSig: 'm-pr' };
+      p6.keyState.get('k1').records.set(recProbe.id, recProbe);
       const probeOldAt = t19 - (24 * 3600e3 - 10 * 60000);
       p6.probeCache.set('k1|probe-bound-free', { ok: true, probeAt: probeOldAt, expiresAt: probeOldAt + 24 * 3600e3, metaSig: 'm-pr', eligGen: p6._keyGen('k1') });
       const cfgPr = { ...cfgRef6.cfg, refresh_minutes: 720 };
@@ -1292,6 +1295,63 @@ try {
     eq([acc9.kind, acc9.stopChain, acc9.healthSample], ['account-rate-limit', true, false], '19b-C-09e 账号级 429 立即停链，不进入模型级冷却聚合');
     const mix9 = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '5' }, body: JSON.stringify({ error: { message: 'model rate limit' } }), now: t19 });
     eq([mix9.kind, mix9.healthSample, mix9.coolMs], ['model-rate-limit', true, 5000], '19b-C-09f 模型级 429 作为全池最早恢复候选');
+
+    // ---- 19c-C-01: 严格定价与 monthly_usage 类型校验 ----
+    const baseItem19c = (id, over = {}) => ({
+      id, type: 'chat', limit: { context: 100000, output: 8192 },
+      cost: { text: { input: { price: 0 }, output: { price: 0 } } },
+      go: { monthly_usage: null, training: false, zdr: true },
+      capabilities: { tool_call: true, reasoning: { supported: true }, structured_output: true },
+      ...over,
+    });
+    eq(GF.normalizeModel(baseItem19c('ok-zero-null-free'), { now: t19 }).ok, true, '19c-C-01a 零价 + monthly_usage:null 正例通过');
+    const nestedPaid = baseItem19c('alpha-free', { cost: { text: { input: { price: 0, cache: { read: { short: { price: 0.05 } } } }, output: { price: 0 } } } });
+    eq([GF.normalizeModel(nestedPaid, { now: t19 }).ok, GF.normalizeModel(nestedPaid, { now: t19 }).reason], [false, 'paid'], '19c-C-01b 嵌套缓存正价拒绝（paid）');
+    const tierPaid = baseItem19c('tier-free', { cost: { text: { input: { price: 0 }, output: { price: 0 } }, tiers: [{ threshold: 128000, input: { price: 0.1 } }] } });
+    eq([GF.normalizeModel(tierPaid, { now: t19 }).ok, GF.normalizeModel(tierPaid, { now: t19 }).reason], [false, 'paid'], '19c-C-01c 阶梯正价拒绝（paid）');
+    const tierMetaOk = baseItem19c('tier-zero-free', { cost: { text: { input: { price: 0 }, output: { price: 0 } }, tiers: [{ threshold: 128000, min_tokens: 1, max_tokens: 200000, input: { price: 0 }, output: { price: 0 } }] } });
+    eq(GF.normalizeModel(tierMetaOk, { now: t19 }).ok, true, '19c-C-01d 白名单元数据正数 threshold/min_tokens/max_tokens 不误判为收费');
+    const unknownObj = baseItem19c('unk-obj-free', { cost: { text: { input: { price: 0 }, output: { price: 0 } }, custom_fee: { foo: 'bar' } } });
+    eq([GF.normalizeModel(unknownObj, { now: t19 }).ok, GF.normalizeModel(unknownObj, { now: t19 }).reason], [false, 'unverified-price'], '19c-C-01e 未知嵌套对象保守拒绝');
+    const nullLeaf = baseItem19c('null-leaf-free', { cost: { text: { input: { price: 0 }, output: { price: 0 } }, cache: { read: null } } });
+    eq([GF.normalizeModel(nullLeaf, { now: t19 }).ok, GF.normalizeModel(nullLeaf, { now: t19 }).reason], [false, 'unverified-price'], '19c-C-01f 金额叶子 null 保守拒绝');
+    for (const [tagU, mu, exp] of [['number', 10, 'subscription-usage'], ['object', { go: 10 }, 'unverified-usage'], ['string', '10', 'unverified-usage'], ['zero', 0, 'unverified-usage'], ['neg', -1, 'unverified-usage'], ['bool', false, 'unverified-usage'], ['array', [], 'unverified-usage'], ['missing', undefined, 'unverified-usage']]) {
+      const go = mu === undefined ? { training: false, zdr: true } : { monthly_usage: mu, training: false, zdr: true };
+      const rU = GF.normalizeModel(baseItem19c('subq-savant-1.4-free', { go }), { now: t19 });
+      eq([rU.ok, rU.reason], [false, exp], `19c-C-01g monthly_usage=${tagU} 拒绝（${exp}）`);
+    }
+    // T-02：免费证据在 deny 之前提取，普通模型不因 deny 误伤
+    const deniedFree = GF.normalizeModel(baseItem19c('demo-nosuffix', { go: { monthly_usage: null, training: false, free: true } }), { now: t19, denySet: new Set(['demo-nosuffix']) });
+    eq([deniedFree.ok, deniedFree.freeEvidence, deniedFree.reason], [false, true, 'denied'], '19c-C-02a 有免费证据但被 deny 的无后缀 ID 保留 freeEvidence 供保护');
+    const deniedOrdinary = GF.classifyGoRequest('glm-5.4', { denyIds: new Set(['glm-5.4']), staticKnown: id => id === 'glm-5.4' });
+    eq(deniedOrdinary.kind, 'normal', '19c-C-02b 已注册普通模型不受 go_free.deny 误伤');
+    const deniedUnknown = GF.classifyGoRequest('demo-nosuffix', { denyIds: new Set(['demo-nosuffix']), staticKnown: () => false });
+    eq([deniedUnknown.kind, deniedUnknown.deniedOnly], ['pinned', true], '19c-C-02c 未注册且在 deny 内的 ID 冷启动拦截');
+
+    // ---- 19c-C-03/04: classifyGoFailure 范围冲突与送达不明 ----
+    const c4a = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'workspace', 'retry-after': '90' }, body: JSON.stringify({ error: { code: 'model_rate_limit', message: 'workspace quota exceeded' } }), now: t19 });
+    eq([c4a.kind, c4a.stopChain, c4a.wideScope], ['account-rate-limit', true, 'workspace'], '19c-C-04a x-ratelimit-scope=workspace 覆盖 model_rate_limit');
+    const c4b = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'x-error-scope': 'workspace', 'retry-after': '90' }, body: JSON.stringify({ error: { code: 'model_rate_limit', message: 'limit' } }), now: t19 });
+    eq([c4b.kind, c4b.stopChain, c4b.evidenceSource], ['account-rate-limit', true, 'header-conflict'], '19c-C-04b 双头冲突取更严（workspace 优先于 model）');
+    const c4c = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'workspace', 'x-error-scope': 'model', 'retry-after': '90' }, body: JSON.stringify({ error: { code: 'model_rate_limit', message: 'limit' } }), now: t19 });
+    eq([c4c.kind, c4c.stopChain, c4c.evidenceSource], ['account-rate-limit', true, 'header-conflict'], '19c-C-04c 反转双头仍取更严');
+    const c4d = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'global', 'retry-after': '30' }, body: '{}', now: t19 });
+    eq([c4d.kind, c4d.wideScope], ['account-rate-limit', 'global'], '19c-C-04d global 范围映射 wideScope=global');
+    const c4e = PA.classifyGoFailure({ status: 403, headers: { 'x-error-scope': 'workspace', 'x-ratelimit-scope': 'model' }, body: JSON.stringify({ error: { message: 'model forbidden' } }), now: t19 });
+    eq([c4e.kind, c4e.stopChain], ['account-forbidden', true], '19c-C-04e 403 双头冲突取更严（account-forbidden）');
+    const c4f = PA.classifyGoFailure({ status: 429, body: JSON.stringify({ error: { code: 'model_rate_limit', message: 'per model limit' } }), now: t19 });
+    eq([c4f.kind, c4f.stopChain], ['model-rate-limit', false], '19c-C-04f 无头但明确 model_rate_limit 且无宽范围文本 → model-rate-limit');
+    const c4g = PA.classifyGoFailure({ status: 429, body: JSON.stringify({ error: { code: 'model_rate_limit', message: 'monthly quota exceeded' } }), now: t19 });
+    eq([c4g.kind, c4g.stopChain], ['account-rate-limit', true], '19c-C-04g 正文含 monthly quota 覆盖 model_rate_limit');
+    for (const st of [500, 502, 504]) {
+      const rDu = PA.classifyGoFailure({ status: st, body: '{"error":{"message":"upstream error"}}', now: t19 });
+      eq([rDu.kind, rDu.stopChain, rDu.healthSample], ['delivery-unknown', true, false], `19c-C-03a ${st} 默认 delivery-unknown 停链不计健康`);
+    }
+    eq(PA.classifyGoFailure({ status: 503, body: '<html>bad gateway</html>', now: t19 }).kind, 'delivery-unknown', '19c-C-03b HTML 503 → delivery-unknown');
+    eq(PA.classifyGoFailure({ status: 503, body: '{"error":{"message":"service temporarily unavailable"}}', now: t19 }).kind, 'delivery-unknown', '19c-C-03c 模糊 503 → delivery-unknown');
+    eq(PA.classifyGoFailure({ status: 503, body: '{"error":{"code":"model_busy","message":"busy"}}', now: t19 }).kind, 'model-transient', '19c-C-03d 精确 model_busy 503 允许逻辑池切换');
+    eq(PA.classifyGoFailure({ status: 503, body: '{"error":{"message":"model busy"}}', now: t19 }).kind, 'model-transient', '19c-C-03e 独立消息 model busy 允许逻辑池切换');
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model' }, body: '{"error":{"message":"model rate limit"}}', now: t19, truncated: true }).kind, 'delivery-unknown', '19c-C-03f 截断错误体强制 delivery-unknown');
   }
 } catch (e) {
   failed = true;

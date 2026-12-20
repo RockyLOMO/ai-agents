@@ -151,7 +151,7 @@ try {
   await setT('12:30:00');                                  // 周四午休：不是高峰、不是夜间
   await boot({ fallbacks: CHAINS });
   { const h = await H(), pk = h.routing.rules.find(r => r.id === 'weekday-peak'), ns = h.routing.rules.find(r => r.id === 'night-switch');
-    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19b', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
+    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19c', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
     eq(h.routing.rules.filter(r => r.phase === 'intent').map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'M01b 规则表（健康检查 routing.rules）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
     eq([pk.enabled, pk.switch, ns.switch, h.routing.rules.find(r => r.id === 'peak-glm-exhausted')?.enabled], [true, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, false], 'M01c 高峰规则 prefer-safe / 10 分钟 / 不强制；夜间规则 force / 300 秒；peak-glm-exhausted（GLM 限额退回 Flash）停用'); }
   await reconfig({ fallbacks: { ...CHAINS, [M31]: [G53, M4] } });
@@ -612,7 +612,7 @@ try {
     eq(o.v, 2, 'M34d 状态文件是 v2');
     await proc.stop(); proc = await startProxy(sb.script, relay, { args: clock.args });
     { const h = await H(), st = await state();
-      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19b', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19b，两个会话和它们的统计 / 实际模型都读回来了'); }
+      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19c', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19c，两个会话和它们的统计 / 实际模型都读回来了'); }
     await setT('18:20:00');
     eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
     const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
@@ -785,7 +785,7 @@ try {
   await setT('09:00:10', 19);
   await boot(E12);                                        // 重启：从状态文件读回当前版绑定与恢复目标
   { const h = await H(), b = bind12(await save12());
-    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19b', '2026-12-19b', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
+    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19c', '2026-12-19c', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
   { const stBefore = await save12(), n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: rg12, count: true });
     const stAfter = await save12();
     eq([r.status, up(r), hits['new-api'].at(-1)?.path, hits['new-api'].slice(n0).map(h => h.model), JSON.stringify(bind12(stAfter)), JSON.stringify(bind12(stBefore))],
@@ -1411,6 +1411,67 @@ try {
       const after = await fx2.ask(GF_B);
       eq([after.status, fx2.seq()], [200, ['go/' + GF_B]], '19b-C-04q 取消之后新请求可正常发送 B');
     } finally { await fx2.close(); }
+  }
+  // ================= 19c C-03：delivery-unknown（500/502/模糊503/504/截断错误体）与明确 model busy 503 =================
+  console.log('=== 19c C-03 delivery-unknown 禁止重放 ===');
+  {
+    const settled = async fx => waitUntil(async () => { const r = (await fx.health()).resources; return r && r.inFlight === 0 && r.queued === 0 && r.buffered === 0; }, { timeoutMs: 5000, stepMs: 30 });
+    const fx3 = await createGoFreeFixture('release-19c-c03');
+    try {
+      fx3.setClock('12:00:00', 19);
+      fx3.setCatalog([publicFree(GF_A), publicFree(GF_B)]);
+      await fx3.boot({ waitEligible: 2 });
+      const quotaGlm = { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+      const ambigCases = [
+        ['500', () => ({ status: 500, body: { error: { message: 'internal server error' } } }), 500],
+        ['502', () => ({ status: 502, body: { error: { message: 'bad gateway' } } }), 502],
+        ['503-ambig', () => ({ status: 503, body: { error: { message: 'service temporarily unavailable, please retry' } } }), 503],
+        ['504', () => ({ status: 504, body: { error: { message: 'upstream timed out after request was sent' } } }), 504],
+        ['503-trunc', (_, { res }) => {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'model busy', pad: 'x'.repeat(70 * 1024) } }));
+          return null;
+        }, 502],
+      ];
+      let caseIdx = 0;
+      for (const [label, mkResp, expStatus] of ambigCases) {
+        const hh = String(12 + Math.floor((caseIdx * 6) / 60)).padStart(2, '0');
+        const mm = String((caseIdx * 6) % 60).padStart(2, '0');
+        caseIdx++;
+        // 每轮推进 6 分钟，越过上一轮 GLM 触发的 5 分钟熔断冷却
+        fx3.setClock(`${hh}:${mm}:00`, 19);
+        // 直调 V
+        fx3.behavior = (hit, ctx) => (hit.model === GF_A ? mkResp(hit, ctx) : undefined);
+        fx3.resetHits();
+        const rv = await fx3.ask(GF_V);
+        eq([rv.status, fx3.seq()], [expStatus, ['go/' + GF_A]], `19c-C-03 直调 V 收到 ${label}：立即终止，仅 go/A 一次`);
+        // 点名 A
+        fx3.resetHits();
+        const rp = await fx3.ask(GF_A);
+        eq([rp.status, fx3.seq()], [expStatus, ['go/' + GF_A]], `19c-C-03 点名 A 收到 ${label}：立即终止，仅 go/A 一次`);
+        // 嵌套 GLM 耗尽 → A
+        fx3.behavior = (hit, ctx) => {
+          if (hit.model === GF_GLM) return quotaGlm;
+          if (hit.model === GF_A) return mkResp(hit, ctx);
+          return undefined;
+        };
+        fx3.resetHits();
+        const rn = await fx3.ask(GF_GLM, { session: sid() });
+        eq([rn.status, fx3.seq()], [expStatus, ['main/' + GF_GLM, 'go/' + GF_A]], `19c-C-03 嵌套 GLM→A 收到 ${label}：立即终止，不转 B/Kimi`);
+        eq(!!await settled(fx3), true, `19c-C-03 ${label} 结束后资源回基线`);
+      }
+      // 正例：明确的 model busy 503（完整错误体、无冲突头）仍可切到 B
+      fx3.setClock('12:40:00', 19);
+      fx3.behavior = (hit) => {
+        if (hit.model === GF_GLM) return quotaGlm;
+        if (hit.model === GF_A) return { status: 503, body: { error: { message: 'model busy' } } };
+        return undefined;
+      };
+      fx3.resetHits();
+      const rPos = await fx3.ask(GF_GLM, { session: sid() });
+      eq([rPos.status, fx3.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B]], '19c-C-03 正例：明确 model busy 503 仍可切换至 B 并成功');
+      eq(!!await settled(fx3), true, '19c-C-03 正例结束后资源回基线');
+    } finally { await fx3.close(); }
   }
   // ================= 19b C-10：同一真实 ID 整条请求最多一次 401 换 key =================
   console.log('=== 19b C-10 401 换 key 上限 ===');

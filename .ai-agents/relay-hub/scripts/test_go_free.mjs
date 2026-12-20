@@ -582,7 +582,8 @@ try {
     const rWs = await call(relay, { model: 'go-free', max_tokens: 64, messages: imgMsg });
     t.eq([rWs.status, mockState.bizHits.length], [429, 1], 'A-18 工作区 429 立即停链');
 
-    // A-16 直调 go-free 未结束工具循环无绑定 → 400 history
+    // A-16 直调 go-free 未结束工具循环无绑定 → 400 history（推进假时钟越过 A-18 触发的 60s 工作区限流）
+    clock.set('16:02:00', 19);
     mockState.bizHits = [];
     mockState.goBehavior = {};
     const rNoBind = await call(relay, { model: 'go-free', max_tokens: 64, messages: LOOP_OPEN }, { session: sid() });
@@ -706,12 +707,14 @@ try {
     t.eq(mockState.bizHits.map(h => (h.site === 'opencode' ? 'go/' : 'main/') + h.model), ['go/' + A19], '19b-A-13 排队期间进入冷却：两个请求合计只发一次 go/A');
 
     await boot19b([row19(B19)], 1);
+    const before14 = await manage19('json=1');
+    const bEnt = before14.tele?.goFree?.entered || 0, bSucc = before14.tele?.goFree?.succeeded || 0, bExh = before14.tele?.goFree?.exhausted || 0;
     mockState.mainBehavior = { [G19]: () => ({ status: 429, body: { error: { message: '[1308] quota exhausted' } } }) };
     mockState.goBehavior = { [B19]: limit19(90) };
     const r14 = await run19(G19);
     t.eq(r14, [200, ['main/' + G19, 'go/' + B19, 'main/' + K19]], '19b-A-14 GLM 配额耗尽 → B 模型级 429 → 外层 Kimi 成功');
     const log14 = await manage19('json=1'), rec14 = log14.recent[0];
-    t.eq([rec14.billing === 'free', rec14.routePath?.includes(K19), log14.tele.goFree.succeeded, log14.tele.goFree.exhausted], [false, true, 0, 1], '19b-A-15 Kimi 成功不记免费：billing 非 free、路径含 Kimi、池计数 0/1');
+    t.eq([rec14.billing === 'free', rec14.routePath?.includes(K19), rec14.via, log14.tele.goFree.entered - bEnt, log14.tele.goFree.succeeded - bSucc, log14.tele.goFree.exhausted - bExh], [false, true, K19, 1, 0, 1], '19b-A-15 Kimi 成功不记免费：billing 非 free、路径含 Kimi、实际 via=Kimi、池计数增量 entered=1 succeeded=0 exhausted=1');
 
     const ns19 = 'synthetic-nonsuffix';
     await boot19b([{ ...row19(ns19), go: { monthly_usage: null, training: false, free: true } }], 1);
@@ -896,6 +899,259 @@ try {
     const r10c = await call(relay, { model: A19, messages: FRESH }, { count: true });
     t.eq([r10c.status, mockState.bizHits.length], [401, 1], '19b-C-10b count_tokens 即使有多把 key 也至多发送一次');
   } finally { if (proc19) { await proc19.stop(); proc19 = null; } }
+
+  // ===== 19c C-01～C-08 端到端回归 =====
+  console.log('=== 19c C-01～C-08 端到端回归 ===');
+  const { createGoFreeFixture, catalogItem: ci19c, publicFree: pf19c, GF_A: A19c, GF_B: B19c, GF_V: V19c, GF_GLM: G19c, GF_KIMI: K19c, GF_FLASH: F19c, GF_M4: M19c, GF_Q: Q19c } = await import('./lib/go-free-19b-kit.mjs');
+  const quota19c = { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+  const rate19c = (sec = 60) => ({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': String(sec) }, body: { error: { message: 'model rate limit' } } });
+  const ws429 = (sec = 90) => ({ status: 429, headers: { 'x-ratelimit-scope': 'workspace', 'retry-after': String(sec) }, body: { error: { code: 'model_rate_limit', message: 'workspace quota exceeded' } } });
+  const ws403 = () => ({ status: 403, headers: { 'x-error-scope': 'workspace' }, body: { error: { message: 'workspace access denied' } } });
+
+  // C-01: 目录由免费变为收费时挂住旧探针/队列，放行后 0 新命中；恢复免费需新探通过
+  {
+    const fx = await createGoFreeFixture('19c-c01');
+    try {
+      fx.setClock('12:00:00', 19);
+      const paidA = pf19c(A19c); paidA.cost.text.input.cache = { read: { short: { price: 0.05 } } };
+      const k1 = 'go-k-c01-1', k2 = 'go-k-c01-2';
+      fx.setKeys({ go: [{ key: k1, group: 'a', account: 'ws1' }, { key: k2, group: 'a', account: 'ws2' }] });
+      fx.setCatalogByAuth({ ['Bearer ' + k1]: { status: 200, data: [pf19c(A19c), pf19c(B19c)] }, ['Bearer ' + k2]: { status: 200, data: [paidA, pf19c(B19c)] } });
+      await fx.boot({ waitEligible: 1 });
+      await fx.refresh();
+      fx.resetHits();
+      const rConflict = await fx.ask(V19c);
+      t.eq([rConflict.status, fx.seq(), fx.probeHits.some(h => h.model === A19c)], [200, ['go/' + B19c], false], '19c-C-01 跨 key 收费冲突隔离 A，只发 B');
+      // 恢复免费前先切回单 key；免费 -> 收费，旧资格撤除且恢复免费后重新探测
+      fx.setKeys({ go: [{ key: k1, group: 'a', account: 'ws1' }] });
+      fx.setCatalogByAuth(null);
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ waitEligible: 2 });
+      fx.probeHits.length = 0;
+      fx.setCatalog([paidA, pf19c(B19c)]);
+      fx.setClock('12:02:00', 19);
+      await fx.refresh();
+      fx.resetHits();
+      const rPaid = await fx.ask(V19c);
+      t.eq([rPaid.status, fx.seq(), fx.probeHits.some(h => h.model === A19c)], [200, ['go/' + B19c], false], '19c-C-01b A 切为嵌套正价后立即移出且不探 A');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      fx.setClock('12:04:00', 19);
+      await fx.refresh();
+      t.ok(fx.probeHits.some(h => h.model === A19c), '19c-C-01c A 恢复免费后重新发起探针');
+    } finally { await fx.close(); }
+  }
+
+  // C-02: 无后缀免费 ID 首次发现即 deny + 冷启动/热加载/取消 deny/普通模型不受误伤
+  {
+    const fx = await createGoFreeFixture('19c-c02');
+    try {
+      const id = 'demo-nosuffix';
+      fx.setClock('12:00:00', 19);
+      fx.setCatalog([ci19c(id, { go: { free: true, monthly_usage: null, training: false } }), pf19c(B19c)]);
+      await fx.boot({ over: { go_free: { deny: [id, G19c, K19c, F19c, M19c] } }, waitEligible: 1 });
+      for (const reqId of [id, 'opencode_go/' + id, 'opencode-go/' + id]) {
+        fx.resetHits();
+        const r = await fx.ask(reqId);
+        t.eq([r.status, r.headers.get('x-relay-proxy-reject'), fx.seq()], [403, 'go-free-forbidden', []], `19c-C-02 ${reqId} 本地 403 拦截 0 发送`);
+      }
+      for (const ord of [G19c, K19c, F19c, M19c]) {
+        fx.resetHits();
+        const ro = await fx.ask(ord);
+        t.eq([ro.status, fx.seq()], [200, [(ord === F19c ? 'go/' : 'main/') + ord]], `19c-C-02 普通模型 ${ord} 不因 go_free.deny 被误伤`);
+      }
+      // 移除 deny -> 必须重新拉目录并探测后才可用
+      fx.writeConfig({ go_free: { deny: [] } });
+      await delay(2500);
+      await waitUntil(async () => (await fx.health()).routing?.goFree?.eligibleCount >= 2, { timeoutMs: 10000 });
+      fx.resetHits();
+      const rAllow = await fx.ask(id);
+      t.eq([rAllow.status, fx.seq()], [200, ['go/' + id]], '19c-C-02 移除 deny 后经新目录/探针才恢复');
+      // 热加 deny -> 立即撤销
+      fx.writeConfig({ go_free: { deny: [id] } });
+      const okDeny = await waitUntil(async () => { const r = await fx.ask(id); return r.status === 403; }, { timeoutMs: 6000 });
+      t.ok(okDeny, '19c-C-02 热加载新增 deny 立即拦截');
+      // 重启后保持拦截
+      await fx.boot({ over: { go_free: { deny: [id] } }, waitEligible: 1 });
+      fx.resetHits();
+      const rRestart = await fx.ask(id);
+      t.eq([rRestart.status, fx.seq()], [403, []], '19c-C-02 重启后仍拦截');
+    } finally { await fx.close(); }
+  }
+
+  // C-04: 范围冲突、宽范围 429/403 停链且不触发 Kimi 或套餐
+  {
+    const fx = await createGoFreeFixture('19c-c04');
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ waitEligible: 2 });
+      fx.on(h => h.model === G19c ? quota19c : h.model === A19c ? ws429(90) : undefined);
+      fx.resetHits();
+      const r1 = await fx.ask(G19c);
+      t.eq([r1.status, r1.headers.get('retry-after'), fx.seq()], [429, '90', ['main/' + G19c, 'go/' + A19c]], '19c-C-04 workspace 头覆盖 model_rate_limit，不转 B/Kimi');
+    } finally { await fx.close(); }
+  }
+
+  // C-05: 工作区 429/403 跨请求生效、90s 边界、单飞恢复 20 并发、ws2 独立可用、403 后旧 GET 不得恢复
+  {
+    const fx = await createGoFreeFixture('19c-c05');
+    try {
+      const k1 = 'go-ws1-a', k2 = 'go-ws1-b', k3 = 'go-ws2-a';
+      fx.setKeys({ go: [{ key: k1, group: 'a', account: 'ws1' }, { key: k2, group: 'a', account: 'ws1' }] });
+      fx.setClock('12:00:00', 19);
+      const t0 = fx.now;
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ waitEligible: 2 });
+      fx.on(h => h.model === A19c ? ws429(90) : undefined);
+      const rFirst = await fx.ask(V19c);
+      t.eq([rFirst.status, fx.seq()], [429, ['go/' + A19c]], '19c-C-05a 工作区 429 首次停链');
+      fx.resetHits();
+      const rB0 = await fx.ask(B19c);
+      t.eq([rB0.status, fx.seq()], [429, []], '19c-C-05b 0ms 同工作区点名 B 本地 429');
+      fx.setNowMs(t0 + 89999);
+      fx.resetHits();
+      const rB89 = await fx.ask(B19c);
+      t.eq([rB89.status, fx.seq()], [429, []], '19c-C-05c 89999ms 同工作区点名 B 仍本地 429');
+      // 90000ms 到期：挂住首个恢复请求，20 个并发仅放 1 个，连续 20 轮零泄漏
+      let wsRoundsOk = true, wsLeakFree = true;
+      let curT = t0;
+      for (let round = 0; round < 20; round++) {
+        curT += 90000;
+        fx.setNowMs(curT);
+        fx.resetHits();
+        let relWs = null;
+        fx.on(() => new Promise(resolve => { relWs = resolve; }));
+        const ps = Array.from({ length: 20 }, () => fx.ask(B19c));
+        const gotOne = await waitUntil(() => fx.hits.length === 1 && !!relWs, { timeoutMs: 5000, stepMs: 10 });
+        await delay(50);
+        if (!gotOne || fx.hits.length !== 1) wsRoundsOk = false;
+        // 前 19 轮保持 429 重计时以继续验证下一轮单飞，第 20 轮返回 200 清除
+        const modeOk = round === 19;
+        relWs(modeOk ? {} : ws429(90));
+        const rs = await Promise.all(ps);
+        const c200 = rs.filter(x => x.status === 200).length;
+        const c429 = rs.filter(x => x.status === 429).length;
+        if (modeOk ? (c200 !== 1 || c429 !== 19) : (c200 !== 0 || c429 !== 20)) wsRoundsOk = false;
+        const settledWs = await waitUntil(async () => { const r = (await fx.health()).resources; return r && r.inFlight === 0 && r.queued === 0 && r.buffered === 0; }, { timeoutMs: 3000, stepMs: 20 });
+        if (!settledWs) wsLeakFree = false;
+      }
+      t.eq([wsRoundsOk, wsLeakFree], [true, true], '19c-C-05d/e 90000ms 到期 20 并发单飞恢复 × 20 轮：每轮放行前最多 1 次命中，0 泄漏');
+      // 工作区 403：在途旧目录 GET 不得恢复权限，仅 403 后发起的新目录 + 新探针才恢复
+      fx.on(h => h.model === A19c ? ws403() : undefined);
+      fx.catalogDelayMs = 400;
+      const staleRefreshP = fx.manage('go_free_refresh=1', { post: true }).catch(() => null);
+      await waitUntil(() => fx.catalogHits.length > 0, { timeoutMs: 5000, stepMs: 10 });
+      fx.resetHits();
+      const r403 = await fx.ask(V19c);
+      t.eq([r403.status, fx.seq()], [403, ['go/' + A19c]], '19c-C-05f 工作区 403 停链');
+      await staleRefreshP;
+      await delay(500);
+      fx.catalogDelayMs = 0;
+      fx.on(null);
+      fx.resetHits();
+      const r403b = await fx.ask(B19c);
+      t.eq([r403b.status, fx.seq()], [403, []], '19c-C-05g 403 前发起的旧目录完成后仍 0 发送，未重新认证前本地 403');
+      fx.setNowMs(curT + 120000);
+      await fx.refresh();
+      await waitUntil(async () => (await fx.health()).routing?.goFree?.eligibleCount >= 2, { timeoutMs: 10000 });
+      fx.resetHits();
+      const r403ok = await fx.ask(B19c);
+      t.eq([r403ok.status, fx.seq()], [200, ['go/' + B19c]], '19c-C-05h 403 后经新目录 + 新探针恢复');
+      // 独立工作区 ws2：k1(ws1) 提供 A/B、k3(ws2) 提供 B；点名 A 必命中 ws1 触发 429，随后 B 走独立 ws2 成功
+      fx.setKeys({ go: [{ key: k1, group: 'a', account: 'ws1' }, { key: k3, group: 'a', account: 'ws2' }] });
+      fx.setCatalogByAuth({
+        ['Bearer ' + k1]: { status: 200, data: [pf19c(A19c), pf19c(B19c)] },
+        ['Bearer ' + k3]: { status: 200, data: [pf19c(B19c)] },
+      });
+      await fx.boot({ waitEligible: 2 });
+      await fx.refresh();
+      fx.on(h => h.auth === 'Bearer ' + k1 ? ws429(90) : undefined);
+      fx.resetHits();
+      const rWs1Hit = await fx.ask(A19c);
+      t.eq([rWs1Hit.status, fx.hits.map(h => h.auth)], [429, ['Bearer ' + k1]], '19c-C-05i-pre ws1 命中 429');
+      fx.resetHits();
+      const rWs2 = await fx.ask(B19c);
+      t.eq([rWs2.status, fx.hits.map(h => h.auth)], [200, ['Bearer ' + k3]], '19c-C-05i 独立 ws2 在 ws1 429 时仍可服务');
+    } finally { await fx.close(); }
+  }
+
+  // C-06: 按 key 严格校验 count_tokens（含反转 key 顺序、显式 false、无能力 501 不跨 ID、生成健康隔离）
+  {
+    const fx = await createGoFreeFixture('19c-c06');
+    try {
+      const k1 = 'go-cnt-ok', k2 = 'go-cnt-no';
+      fx.setKeys({ go: [{ key: k2, group: 'a', account: 'ws2' }, { key: k1, group: 'a', account: 'ws1' }] });
+      fx.setCatalogByAuth({
+        ['Bearer ' + k2]: { status: 200, data: [pf19c(A19c, { countTokens: false })] },
+        ['Bearer ' + k1]: { status: 200, data: [pf19c(A19c, { countTokens: true })] },
+      });
+      // 显式 count_tokens: false
+      fx.catalogByAuth['Bearer ' + k2].data[0].capabilities.count_tokens = false;
+      fx.setClock('12:00:00', 19);
+      await fx.boot({ waitEligible: 1 });
+      await fx.refresh();
+      fx.resetHits();
+      for (let i = 0; i < 6; i++) {
+        const rc = await fx.ask(A19c, { count: true });
+        if (rc.status !== 200) throw Error('expected 200 count got ' + rc.status);
+      }
+      t.eq([fx.hits.length, fx.hits.filter(h => h.auth === 'Bearer ' + k2).length], [6, 0], '19c-C-06a 反转 key 顺序且 k2 显式 false：计数 6 次全走 k1');
+      // 首选 A 无 count_tokens、次选 B 有 count_tokens -> 无绑定 V 计数必须固定首选 A 并返回 501，严禁跨 ID 搜索 B
+      fx.setCatalogByAuth({
+        ['Bearer ' + k2]: { status: 200, data: [pf19c(A19c, { countTokens: false }), pf19c(B19c, { countTokens: true })] },
+        ['Bearer ' + k1]: { status: 200, data: [pf19c(A19c, { countTokens: false }), pf19c(B19c, { countTokens: true })] },
+      });
+      fx.setClock('12:02:00', 19);
+      await fx.refresh();
+      fx.resetHits();
+      const r501 = await fx.ask(V19c, { count: true });
+      t.eq([r501.status, r501.headers.get('x-relay-proxy-reject'), fx.hits.length], [501, 'count-tokens', 0], '19c-C-06b 首选 A 未声明 count_tokens 时不跨 ID 搜索 B，返回 501 且 0 发送');
+      // 计数 429/504 不影响生成健康与首选
+      fx.setCatalogByAuth(null);
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ waitEligible: 2 });
+      fx.on(h => h.url.includes('count_tokens') ? rate19c(60) : undefined);
+      fx.resetHits();
+      const rc429 = await fx.ask(V19c, { count: true });
+      t.eq([rc429.status, fx.seq()], [429, ['go/' + A19c]], '19c-C-06c 计数模型级 429 只发一次');
+      fx.resetHits();
+      const rg = await fx.ask(V19c);
+      t.eq([rg.status, fx.seq()], [200, ['go/' + A19c]], '19c-C-06d 计数 429 后生成仍首选 A');
+      fx.on(h => h.url.includes('count_tokens') ? { status: 504, body: { error: { message: 'gateway timeout' } } } : undefined);
+      fx.resetHits();
+      const rc504 = await fx.ask(V19c, { count: true });
+      t.eq([rc504.status, fx.seq()], [504, ['go/' + A19c]], '19c-C-06e 计数 504 只发一次');
+      fx.resetHits();
+      const rg2 = await fx.ask(V19c);
+      t.eq([rg2.status, fx.seq()], [200, ['go/' + A19c]], '19c-C-06f 计数 504 后生成仍首选 A');
+    } finally { await fx.close(); }
+  }
+
+  // C-08: 独立状态文件初值 0/0 与 2/0，嵌套失败增量均为 entered+1 succeeded+0 exhausted+1
+  {
+    for (const [label, seed] of [['0-0', { s: 0, e: 0 }], ['2-0', { s: 2, e: 0 }]]) {
+      const fx = await createGoFreeFixture('19c-c08-' + label);
+      try {
+        fx.setClock('12:00:00', 19);
+        fx.setCatalog([pf19c(B19c)]);
+        await fx.boot({ waitEligible: 1 });
+        for (let i = 0; i < seed.s; i++) {
+          const rs = await fx.ask(V19c);
+          if (rs.status !== 200) throw Error('seed ok failed');
+        }
+        await fx.manage('save=1', { post: true });
+        await fx.boot({ waitEligible: 1 });
+        const before = await fx.tele();
+        t.eq([before.goFree.succeeded, before.goFree.exhausted], [seed.s, seed.e], `19c-C-08 ${label} 重启后初值恢复`);
+        fx.on(h => h.model === G19c ? quota19c : h.model === B19c ? rate19c(90) : undefined);
+        fx.resetHits();
+        const r = await fx.ask(G19c);
+        const after = await fx.tele();
+        t.eq([r.status, fx.seq(), after.goFree.entered - before.goFree.entered, after.goFree.succeeded - before.goFree.succeeded, after.goFree.exhausted - before.goFree.exhausted],
+          [200, ['main/' + G19c, 'go/' + B19c, 'main/' + K19c], 1, 0, 1], `19c-C-08 ${label} 增量 entered=1 succeeded=0 exhausted=1`);
+      } finally { await fx.close(); }
+    }
+  }
 
   console.log(`PASS=${t.n} FAIL=0`);
 } finally {
