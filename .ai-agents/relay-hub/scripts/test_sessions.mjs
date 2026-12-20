@@ -4,11 +4,14 @@
 // 路由里的会话上限是 session_max（默认 10000）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
 // 2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800 > 已有绑定 700；空闲阈值是 weekday-peak 规则自己的 switch.idleMinutes（旧配置 claude_session_idle_minutes 编译进去）。
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { FRESH, ADMIN_AUTH, adminConfig, fakeClock, freePort, health, readBody, sandbox, serve, withAdminAuth } from './lib/relay-test-kit.mjs';   // 共用夹具
+import { FRESH, LOOP_OPEN, ADMIN_AUTH, adminConfig, fakeClock, freePort, health, readBody, sandbox, serve, withAdminAuth } from './lib/relay-test-kit.mjs';   // 共用夹具
+import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_V, GF_GLM, GF_KIMI } from './lib/go-free-19b-kit.mjs';
 withAdminAuth();                                            // 这一套里零散的 fetch(...)：管理路径自动带上口令（2026-12-17 起管理端点一律要口令）
 
 const sb = sandbox('relay-sessions', { entryName: 'proxy.mjs' });
@@ -217,6 +220,75 @@ try {
   assert.ok((await sessionsPage()).includes('共 3 个（上限 10000'), '上限恢复成默认 10000 以后标题跟着变');
   await call(oldest, flash, { messages: old });                                      // 被淘汰的会话再来：绑定没了，带历史的请求不算新会话（工具循环中也不会被切走）→ 走 Flash
   await call(oldest, flash, { messages: done });                                     // 到了安全点也不切：没有绑定的会话只在"新会话"时才分到 GLM
+  // ================= 19b C-03 / C-06 / C-07：每模型过期、撤权续接、会话绑定隔离 =================
+  console.log('=== 19b C-03/C-06/C-07 会话与过期 ===');
+  {
+    const fx = await createGoFreeFixture('sessions-19b');
+    const writeNow = ms => fs.writeFileSync(path.join(fx.sb.dir, 'now'), String(ms));
+    const baseT = Date.parse('2026-12-19T12:00:00+08:00');
+    const withExp = (id, iso) => ({ ...publicFree(id), expires_at: iso });
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.catalog = [withExp(GF_A, new Date(baseT + 5 * 60000).toISOString()), withExp(GF_B, new Date(baseT + 7 * 60000).toISOString())];
+      await fx.boot({ waitEligible: 2 });
+      writeNow(baseT + 6 * 60000);
+      const h6 = await fx.health();
+      assert.deepEqual([h6.routing.goFree.eligibleCount, h6.routing.goFree.leader], [1, GF_B], '19b-C-06 12:05 A 到期后 12:06 leader=B、eligibleCount=1');
+      fx.resetHits(); const rb6 = await fx.ask(GF_B);
+      assert.deepEqual([rb6.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-06a 12:06 点名 B 仍可直调');
+      fx.resetHits(); const ra6 = await fx.ask(GF_A);
+      assert.deepEqual([ra6.status >= 400, fx.hits.length], [true, 0], '19b-C-06b 12:06 点名已过期 A 本地拒绝、0 发送');
+      fx.resetHits(); const rv6 = await fx.ask(GF_V);
+      assert.deepEqual([rv6.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-06c 12:06 直调 V 只选 B');
+      // 嵌套绑定到 B 后，工具循环续接仍走 B
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 429, body: { error: { message: '[1308] quota exhausted' } } } : undefined);
+      const s6 = randomUUID();
+      fx.resetHits(); const rbnd = await fx.ask(GF_GLM, { session: s6 });
+      assert.deepEqual([rbnd.status, fx.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_B]], '19b-C-06d 嵌套 GLM 耗尽后绑定 B');
+      fx.behavior = null; fx.resetHits();
+      const rcont = await fx.ask(GF_GLM, { session: s6, messages: LOOP_OPEN });
+      assert.deepEqual([rcont.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-06e 工具循环中续接仍获准的 B（12:06 未过期）');
+      // 12:07 B 也到期：全部过期后 0 命中
+      writeNow(baseT + 7 * 60000);
+      const h7 = await fx.health();
+      assert.deepEqual([h7.routing.goFree.eligibleCount, h7.routing.goFree.leader], [0, null], '19b-C-06f 12:07 B 到期后 eligibleCount=0、无 leader');
+      fx.resetHits(); const rv7 = await fx.ask(GF_V), rp7 = await fx.ask(GF_B), rc7 = await fx.ask(GF_GLM, { session: s6, messages: LOOP_OPEN });
+      assert.deepEqual([rv7.status >= 400, rp7.status >= 400, rc7.status >= 400, fx.hits.length], [true, true, true, 0], '19b-C-06g 全部过期后直调 / 点名 / 会话续接均本地拒绝、0 命中');
+
+      // C-03：嵌套会话绑定遇到目录 403 撤权：续接本地 503 go-free-catalog，0 命中
+      fx.catalog = [publicFree(GF_B)];
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 429, body: { error: { message: '[1308] quota exhausted' } } } : undefined);
+      await fx.boot({ waitEligible: 1 });
+      const s3 = randomUUID();
+      fx.resetHits(); const bind3 = await fx.ask(GF_GLM, { session: s3 });
+      assert.deepEqual([bind3.status, fx.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_B]], '19b-C-03 前置：会话嵌套绑定 B');
+      fx.catalogStatus = 403; await fx.refresh();
+      fx.behavior = null; fx.resetHits();
+      const rev3 = await fx.ask(GF_GLM, { session: s3, messages: LOOP_OPEN });
+      assert.deepEqual([rev3.status, rev3.headers.get('x-relay-proxy-reject'), fx.hits.length], [503, 'go-free-catalog', 0], '19b-C-03a 目录 403 撤权后会话续接 503 go-free-catalog、0 发送（旧绑定不复活）');
+
+      // C-07：同会话三个 requested（GLM / Kimi / go-free 直调）状态隔离
+      fx.catalogStatus = 200; fx.catalog = [publicFree(GF_A), publicFree(GF_B)];
+      await fx.boot({ waitEligible: 2 });
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '10' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      const s7 = randomUUID();
+      fx.resetHits(); const r7g = await fx.ask(GF_GLM, { session: s7 });
+      assert.deepEqual([r7g.status, fx.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B]], '19b-C-07 前置：GLM requested 绑定到免费 B');
+      fx.behavior = null; fx.resetHits(); const r7k = await fx.ask(GF_KIMI, { session: s7 });
+      assert.deepEqual([r7k.status, fx.seq()], [200, ['main/' + GF_KIMI]], '19b-C-07a 同一会话 Kimi requested 独立绑到主站 Kimi');
+      writeNow(baseT + 7 * 60000 + 30000);                          // 越过 A 的 10 秒模型冷却，直调 V 应选回当前 leader A
+      fx.resetHits(); const r7v = await fx.ask(GF_V, { session: s7 });
+      assert.deepEqual([r7v.status, fx.seq()], [200, ['go/' + GF_A]], '19b-C-07b 同一会话 go-free 直调不受 GLM/Kimi 绑定影响');
+      fx.resetHits(); const r7k2 = await fx.ask(GF_KIMI, { session: s7, messages: LOOP_OPEN });
+      assert.deepEqual([r7k2.status, fx.seq()], [200, ['main/' + GF_KIMI]], '19b-C-07c Kimi 工具循环续接自己的主站绑定');
+      fx.resetHits(); const r7g2 = await fx.ask(GF_GLM, { session: s7, messages: LOOP_OPEN });
+      assert.deepEqual([r7g2.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-07d GLM 工具循环续接自己的免费绑定 B（三个 requested 状态互相隔离）');
+    } finally { await fx.close(); }
+  }
   console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota in peak: GLM → Kimi by the ordinary chain (no Flash retreat, 2026-12-17b; Kimi takeover recorded on the same session) + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');
 } catch (e) { failed = true; throw e; }                                    // 没过时留着目录看日志
 finally { await stop(); await mock.close(); if (failed) console.error('sandbox: ' + sb.dir); else sb.rm(); }

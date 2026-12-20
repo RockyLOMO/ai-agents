@@ -1,0 +1,1986 @@
+// core/go-free-pool.mjs — OpenCode Go 免费模型自动发现、受控探针、40/25/15/20 评分与 go-free 路由段构建。
+// 边界：只依赖 Node 内置模块和 core/{config-store,model-router,provider-adapter}.mjs（单向无环，零第三方依赖）。
+// 所有时间均为 UTC epoch 毫秒；UI 展示时由调用方转成北京时间。不保存密钥、账单、响应原文或提示词。
+import fs from 'node:fs';
+import path from 'node:path';
+import { writeFileAtomic, GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig } from './config-store.mjs';
+import { canon, validateSwitch, estimateContext, historyNeeds } from './model-router.mjs';
+import { sseDecoder } from './provider-adapter.mjs';
+
+export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
+export const GO_PROVIDER = 'opencode';
+export const TRUSTED_GO_ORIGIN = 'https://opencode.ai';
+export const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+export const CATALOG_MAX_BYTES = 2 * 1024 * 1024;
+export const CATALOG_MAX_ITEMS = 2048;
+export const FREE_IDS_MAX = 128;
+export const KNOWN_IDS_MAX = 4096;
+export const PROBE_MAX_BYTES = 128 * 1024;
+export const PROBE_TIMEOUT_MS = 20000;
+export const PROBE_TTFT_TIMEOUT_MS = 12000;
+export const PROBE_TTL_MS = 24 * 3600e3;
+export const PROBE_SPACING_MS = 2000;
+export const MANUAL_REFRESH_COOLDOWN_MS = 60000;
+export const HEALTH_WINDOW_MS = 24 * 3600e3;
+export const HEALTH_SAMPLES_MAX = 8;
+const RETRY_BACKOFF_MIN = [1, 5, 15];
+const MIN = 60e3;
+const DAY_MS = 86400e3;
+const MAX_COOL_MS = 300e3;
+const BASE_COOL_MS = 15e3;
+const PREFIX_RE = /^(opencode_go|opencode-go)\/(.+)$/i;
+const EMPTY_SET = new Set();
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const STATE_FILE_NAME = 'go-free-state.v1.json';
+
+// 版本化官方免费证据表（§2.2 初始三项；每次刷新仍校验认证账号目录，不作为永久白名单）
+export const OFFICIAL_FREE_EVIDENCE = Object.freeze({
+  'subq-savant-1.4-free': Object.freeze({ source: 'https://opencode.ai/docs/console/go/', at: '2026-12-19', note: 'limited-time free' }),
+  'iceman-contributor-free': Object.freeze({ source: 'https://opencode.ai/docs/console/go/', at: '2026-12-19', note: 'contributor free' }),
+  'beam-contributor': Object.freeze({ source: 'https://opencode.ai/docs/console/go/', at: '2026-12-19', note: 'contributor free (limited regions)' }),
+});
+const OFFICIAL_FREE_IDS = new Set(Object.keys(OFFICIAL_FREE_EVIDENCE));
+
+// 榜单优先级（§4.2）：SWE-bench Verified > LiveCodeBench > Aider，90 天内有效
+const BENCH_PRIORITY = ['SWE-bench Verified', 'LiveCodeBench', 'Aider'];
+const BENCH_MAX_AGE_MS = 90 * DAY_MS;
+
+const PROBE_BODY_TEMPLATE = {
+  max_tokens: 256,
+  stream: true,
+  messages: [{ role: 'user', content: 'Compute JS [2,3].reduce((a,b)=>a+b,0). Call report_sum once with the result. No prose.' }],
+  tools: [{
+    name: 'report_sum',
+    description: 'Report sum',
+    input_schema: {
+      type: 'object',
+      properties: { value: { type: 'integer' } },
+      required: ['value'],
+      additionalProperties: false,
+    },
+  }],
+  tool_choice: { type: 'auto' },
+};
+
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const isPosSafeInt = v => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+const utcDay = ms => new Date(ms).toISOString().slice(0, 10);
+
+export function isTrustedGoBaseUrl(baseUrl) {
+  try {
+    const u = new URL(String(baseUrl || ''));
+    return u.origin === TRUSTED_GO_ORIGIN && u.pathname.startsWith('/inference/go/') && !u.username && !u.password && !u.search && !u.hash;
+  } catch { return false; }
+}
+
+// 受保护免费身份：knownFreeIds、pinned_ids、-free 后缀、本代有独立免费证据的目录 ID、冲突隔离 ID
+export function classifyGoRequest(raw, { knownFreeIds = null, catalogIds = null, protectedIds = null, collisionIds = null, pinnedIds = null, staticKnown = () => false, isGoStatic = () => false } = {}) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { kind: 'normal', requested: '', requestedRaw: '' };
+  const pm = PREFIX_RE.exec(trimmed);
+  const hasPrefix = !!pm;
+  const inner = hasPrefix ? pm[2].trim() : trimmed;
+  const id = canon(inner);
+  if (id === GO_FREE_ALIAS) {
+    if (hasPrefix) return { kind: 'invalid', status: 400, code: 'go-free-invalid', message: 'go-free cannot use a provider prefix.' };
+    return { kind: 'pool', requested: GO_FREE_ALIAS, requestedRaw: trimmed };
+  }
+  const inSet = s => !!(s && s.has(id));
+  const isProtected = inSet(knownFreeIds) || inSet(pinnedIds) || inSet(catalogIds) || inSet(protectedIds) || inSet(collisionIds) || /-free$/i.test(id) || OFFICIAL_FREE_IDS.has(id);
+  if (inSet(collisionIds) || (isProtected && staticKnown(id))) {
+    return { kind: 'collision', status: 403, code: 'go-free-collision', pinnedId: id, requested: id, requestedRaw: inner, message: `Model ${id} conflicts between static routing and Go free pool.` };
+  }
+  if (isProtected) return { kind: 'pinned', pinnedId: id, requested: id, requestedRaw: inner, hasPrefix };
+  if (hasPrefix) {
+    if (isGoStatic(id)) return { kind: 'normal', requested: id, requestedRaw: inner, strippedPrefix: true };
+    return { kind: 'unknown-prefixed', status: 404, code: 'go-free-unknown', requested: id, requestedRaw: inner, message: `Unknown OpenCode Go model: ${id}` };
+  }
+  return { kind: 'normal', requested: id, requestedRaw: trimmed };
+}
+
+// 检查 cost 下所有适用分支：text.input/output 必须为有限数字 0；其他已提供价格字段不能为正或不明类型
+function inspectPricing(cost) {
+  if (!isObj(cost) || !isObj(cost.text)) return { ok: false, state: 'missing-price', reason: 'price-missing' };
+  const inp = cost.text.input, out = cost.text.output;
+  if (!isObj(inp) || !isObj(out) || typeof inp.price !== 'number' || typeof out.price !== 'number' || !Number.isFinite(inp.price) || !Number.isFinite(out.price)) {
+    return { ok: false, state: 'missing-price', reason: 'price-missing' };
+  }
+  if (inp.price < 0 || out.price < 0) return { ok: false, state: 'invalid-price', reason: 'price-invalid' };
+  if (inp.price > 0 || out.price > 0) return { ok: false, state: 'paid', reason: 'paid' };
+  const checkNode = (val, depth = 0) => {
+    if (val === undefined || val === null) return { ok: true };
+    if (depth > 4) return { ok: false, reason: 'price-branch-unknown' };
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val) || val < 0) return { ok: false, reason: 'price-invalid' };
+      return val === 0 ? { ok: true } : { ok: false, reason: 'paid' };
+    }
+    if (Array.isArray(val)) {
+      for (const it of val) { const r = checkNode(it, depth + 1); if (!r.ok) return r; }
+      return { ok: true };
+    }
+    if (isObj(val)) {
+      for (const [k, v] of Object.entries(val)) {
+        if (k === 'currency' || k === 'unit' || k === 'note' || k === 'description' || k === 'threshold' || k === 'max_tokens' || k === 'min_tokens') continue;
+        if (k === 'price' || k === 'read' || k === 'write' || k === 'creation' || k === 'cache_read' || k === 'cache_write' || k === 'input' || k === 'output' || k === 'tiers' || k === 'cache' || k === 'reasoning' || k === 'text') {
+          const r = checkNode(v, depth + 1); if (!r.ok) return r;
+        } else if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          return { ok: false, reason: 'paid' };
+        }
+      }
+      return { ok: true };
+    }
+    return { ok: false, reason: 'price-branch-unknown' };
+  };
+  for (const [k, v] of Object.entries(cost)) {
+    if (k === 'currency' || k === 'unit') continue;
+    if (k === 'text') {
+      for (const [tk, tv] of Object.entries(v)) {
+        if (tk === 'input' || tk === 'output') {
+          for (const [pk, pv] of Object.entries(tv)) {
+            if (pk === 'price' || pk === 'currency' || pk === 'unit' || pk === 'note') continue;
+            const r = checkNode(pv, 1); if (!r.ok) return { ok: false, state: r.reason === 'paid' ? 'paid' : 'unverified-price', reason: r.reason };
+          }
+        } else {
+          const r = checkNode(tv, 1); if (!r.ok) return { ok: false, state: r.reason === 'paid' ? 'paid' : 'unverified-price', reason: r.reason };
+        }
+      }
+    } else if (k === 'cache' || k === 'tiers' || k === 'reasoning' || k === 'image' || k === 'audio' || k === 'video') {
+      const r = checkNode(v, 1); if (!r.ok) return { ok: false, state: r.reason === 'paid' ? 'paid' : 'unverified-price', reason: r.reason };
+    }
+  }
+  return { ok: true, state: 'zero', reason: '' };
+}
+
+function parseExpiry(raw) {
+  const candidates = [raw.expires_at, raw.expiresAt, raw.free_until, raw.go?.expires_at, raw.go?.free_until].filter(Boolean);
+  let earliest = Infinity;
+  for (const c of candidates) {
+    const t = typeof c === 'number' ? c : Date.parse(String(c));
+    if (Number.isFinite(t) && t > 0 && t < earliest) earliest = t;
+  }
+  return Number.isFinite(earliest) ? earliest : 0;
+}
+
+// 工具能力三态合并：任一显式 false 拒绝；全部未知 = unknown
+function parseToolCapability(raw) {
+  let seen = false, anyFalse = false, anyTrue = false;
+  for (const v of [raw.capabilities?.tool_call, raw.capabilities?.tool_use, raw.capabilities?.tools, raw.tool_call, raw.tool_use]) {
+    let b;
+    if (typeof v === 'boolean') b = v;
+    else if (isObj(v) && typeof v.supported === 'boolean') b = v.supported;
+    else continue;
+    seen = true; if (b === false) anyFalse = true; else anyTrue = true;
+  }
+  if (!seen) return 'unknown';
+  return anyFalse ? false : anyTrue ? true : 'unknown';
+}
+
+// 视觉能力：显式声明优先（显式禁用优先），否则看 modalities.input 的已知图片格式
+function parseVision(raw) {
+  let explicit = null;
+  for (const v of [raw.capabilities?.vision, raw.capabilities?.image]) {
+    let b;
+    if (typeof v === 'boolean') b = v;
+    else if (isObj(v) && typeof v.supported === 'boolean') b = v.supported;
+    else continue;
+    if (b === false) explicit = false; else if (explicit !== false) explicit = true;
+  }
+  const rawIn = raw.modalities?.input;
+  const inputs = Array.isArray(rawIn) ? rawIn.map(x => String(x).trim().toLowerCase()).filter(Boolean) : null;
+  const knownMimes = ['image/png', 'image/jpeg', 'image/webp'];
+  const specific = inputs ? [...new Set(inputs.filter(m => knownMimes.includes(m)))] : [];
+  const hasGeneric = !!inputs && inputs.includes('image');
+  if (explicit === false) return { vision: false, mimes: [] };
+  if (explicit === true) return { vision: true, mimes: (inputs && !hasGeneric && specific.length) ? specific : null };
+  if (hasGeneric) return { vision: true, mimes: null };
+  if (specific.length) return { vision: true, mimes: specific };
+  if (inputs) return { vision: false, mimes: [] };
+  return { vision: 'unknown', mimes: null };
+}
+
+// 工具选择模式：保留端点来源；Responses 端点的 choice 只按已验证映射收窄到 auto/none
+function parseToolChoices(raw) {
+  const norm = v => (Array.isArray(v) ? v : typeof v === 'string' ? [v] : []).map(x => String(x).trim().toLowerCase()).filter(Boolean);
+  const cap = raw.capabilities?.tool_choice;
+  if (cap !== undefined && cap !== null) return { choices: [...new Set(norm(cap))], source: 'capabilities.tool_choice' };
+  if (raw.tool_choice !== undefined && raw.tool_choice !== null) return { choices: [...new Set(norm(raw.tool_choice))], source: 'tool_choice' };
+  const resp = raw.api?.responses?.capabilities?.tools?.choice;
+  if (resp !== undefined && resp !== null) {
+    const mapped = norm(resp).filter(m => m === 'auto' || m === 'none');
+    return { choices: [...new Set(mapped)], source: 'api.responses.capabilities.tools.choice' };
+  }
+  return { choices: null, source: '' };
+}
+
+export function normalizeModel(raw, { now = Date.now(), allowTraining = true, denySet = null, staticCollision = () => false, keyId = '' } = {}) {
+  if (!isObj(raw)) return { ok: false, id: '', wireId: '', reason: 'invalid-entry' };
+  const wireId = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!ID_RE.test(wireId)) return { ok: false, id: wireId.toLowerCase(), wireId, reason: 'invalid-id' };
+  const id = wireId.toLowerCase();
+  if (id === GO_FREE_ALIAS) return { ok: false, id, wireId, reason: 'reserved-alias' };
+  const base = {
+    id,
+    wireId,
+    keyId,
+    fetchedAt: now,
+    expiresAt: parseExpiry(raw),
+    priceState: 'unknown',
+    training: 'unknown',
+    zdr: null,
+    limitedRegions: false,
+    evidence: null,
+    freeEvidence: false,
+    caps: null,
+    metaSig: '',
+  };
+  if (denySet && denySet.has(id)) return { ...base, ok: false, reason: 'denied' };
+  const monthlyUsage = raw.go && Object.prototype.hasOwnProperty.call(raw.go, 'monthly_usage') ? raw.go.monthly_usage : undefined;
+  const price = inspectPricing(raw.cost);
+  base.priceState = price.state;
+  const goTraining = raw.go?.training;
+  base.training = goTraining === true ? true : goTraining === false ? false : 'unknown';
+  base.zdr = raw.go?.zdr === true ? true : raw.go?.zdr === false ? false : null;
+  base.limitedRegions = raw.go?.limited_regions === true || raw.limited_regions === true;
+  const infiniteUsage = monthlyUsage === '∞' || monthlyUsage === 'infinity' || monthlyUsage === Infinity;
+  const subscriptionUsage = typeof monthlyUsage === 'number' && Number.isFinite(monthlyUsage) && monthlyUsage > 0;
+  const official = OFFICIAL_FREE_EVIDENCE[id] || null;
+  const freeSuffix = /-free$/i.test(id);
+  const priceZero = price.ok && price.state === 'zero';
+  const catalogFree = priceZero && monthlyUsage === null && freeSuffix;
+  const flagFree = priceZero && monthlyUsage === null && raw.go?.free === true;
+  if (official && priceZero) base.evidence = { kind: 'official', source: official.source, at: official.at };
+  else if (catalogFree) base.evidence = { kind: 'catalog-zero-free', source: 'go-catalog', at: new Date(now).toISOString().slice(0, 10) };
+  else if (flagFree) base.evidence = { kind: 'catalog-flag-free', source: 'go-catalog', at: new Date(now).toISOString().slice(0, 10) };
+  base.freeEvidence = !!base.evidence;
+  if (base.freeEvidence && staticCollision(id)) return { ...base, ok: false, reason: 'static-collision' };
+
+  if (raw.enabled === false || raw.disabled === true || raw.deprecated === true || raw.status === 'disabled' || raw.status === 'retired') {
+    return { ...base, ok: false, reason: 'disabled' };
+  }
+  if (raw.native_only === true || raw.opencode_only === true || raw.go?.native_only === true || raw.go?.opencode_only === true || raw.go?.client === 'opencode-only') {
+    return { ...base, ok: false, reason: 'native-only' };
+  }
+  const type = typeof raw.type === 'string' ? raw.type.toLowerCase() : '';
+  if (!type) return { ...base, ok: false, priceState: 'unverified', reason: 'unverified-type' };
+  if (type !== 'chat' && type !== 'text') return { ...base, ok: false, reason: 'non-chat' };
+  const modalitiesOut = Array.isArray(raw.modalities?.output) ? raw.modalities.output.map(x => String(x).toLowerCase()) : null;
+  if (modalitiesOut && modalitiesOut.length && !modalitiesOut.includes('text')) return { ...base, ok: false, reason: 'non-text-output' };
+  const toolCap = parseToolCapability(raw);
+  if (toolCap === false) return { ...base, ok: false, reason: 'no-tools' };
+  if (base.expiresAt && base.expiresAt <= now) return { ...base, ok: false, reason: 'expired' };
+  if (raw.go?.region_available === false || raw.region_available === false) return { ...base, ok: false, reason: 'region-blocked' };
+  if (infiniteUsage) return { ...base, ok: false, priceState: 'infinity-unverified', reason: 'infinity-unverified' };
+  if (!price.ok) return { ...base, ok: false, reason: price.reason };
+  if (subscriptionUsage) return { ...base, ok: false, priceState: 'subscription', reason: 'subscription-usage' };
+  if (!base.evidence) return { ...base, ok: false, priceState: 'unverified-free', reason: 'no-free-evidence' };
+  if (!isObj(raw.limit) || !isPosSafeInt(raw.limit.context) || !isPosSafeInt(raw.limit.output)) {
+    return { ...base, ok: false, priceState: 'unverified', reason: 'unverified-limits' };
+  }
+  const inputLimit = isPosSafeInt(raw.limit.input) ? raw.limit.input : null;
+  const visionInfo = parseVision(raw);
+  const structuredOutput = raw.capabilities?.structured_output === true;
+  const reasoning = raw.capabilities?.reasoning === true || raw.capabilities?.reasoning?.supported === true;
+  const choiceInfo = parseToolChoices(raw);
+  const countTokens = raw.capabilities?.count_tokens === true ? true : raw.capabilities?.count_tokens === false ? false : 'unknown';
+  const caps = {
+    context_window: raw.limit.context,
+    max_output_tokens: raw.limit.output,
+    input_limit: inputLimit,
+    thinking: reasoning ? 'enabled' : 'unknown',
+    vision: visionInfo.vision,
+    image_input_mimes: visionInfo.mimes,
+    tool_use: toolCap === true ? true : 'unknown',
+    parallel_tool_use: raw.capabilities?.parallel_tool_use === true ? true : raw.capabilities?.parallel_tool_use === false ? false : 'unknown',
+    tool_reference: raw.capabilities?.tool_reference === true ? true : raw.capabilities?.tool_reference === false ? false : 'unknown',
+    count_tokens: countTokens,
+    history_compat_group: null,
+    midloop_verified: false,
+    mcp_tool_use_history: raw.capabilities?.mcp_tool_use_history === true ? true : raw.capabilities?.mcp_tool_use_history === false ? false : 'unknown',
+    usage: 'anthropic',
+    structured_output: structuredOutput,
+    reasoning_supported: reasoning,
+    tool_choices: choiceInfo.choices,
+    tool_choices_source: choiceInfo.source,
+    source: 'catalog',
+    at: new Date(now).toISOString().slice(0, 10),
+  };
+  base.caps = caps;
+  base.metaSig = JSON.stringify([
+    wireId, type,
+    caps.context_window, caps.max_output_tokens, caps.input_limit, caps.thinking, caps.vision, caps.image_input_mimes,
+    caps.tool_use, caps.parallel_tool_use, caps.tool_reference, caps.count_tokens, caps.mcp_tool_use_history,
+    caps.structured_output, caps.reasoning_supported, caps.tool_choices, caps.tool_choices_source,
+    base.priceState, base.training, base.limitedRegions, base.expiresAt, base.evidence?.kind || '', 'go-catalog',
+  ]);
+  if (!allowTraining && base.training !== false) {
+    return { ...base, ok: false, reason: base.training === true ? 'training-disallowed' : 'training-unknown' };
+  }
+  return { ...base, ok: true, reason: '' };
+}
+
+export function parseCatalog(text) {
+  let obj;
+  try { obj = JSON.parse(text); } catch { return { ok: false, error: 'bad-json', data: [] }; }
+  if (!isObj(obj) || obj.object !== 'list' || !Array.isArray(obj.data)) return { ok: false, error: 'bad-schema', data: [] };
+  if (obj.data.length > CATALOG_MAX_ITEMS) return { ok: false, error: 'too-many-items', data: [] };
+  return { ok: true, error: '', data: obj.data };
+}
+
+export function pickBenchmarkTier(id, benchmarks, now = Date.now()) {
+  if (!benchmarks || !Array.isArray(benchmarks)) return null;
+  for (const benchName of BENCH_PRIORITY) {
+    let best = null;
+    for (const row of benchmarks) {
+      if (!row || String(row.id || '').toLowerCase() !== id) continue;
+      if (row.benchmark !== benchName) continue;
+      const t = typeof row.date === 'number' ? row.date : Date.parse(String(row.date || ''));
+      if (!Number.isFinite(t) || now - t > BENCH_MAX_AGE_MS || t > now + DAY_MS) continue;
+      if (typeof row.score !== 'number' || !Number.isFinite(row.score) || row.score < 0 || row.score > 100) continue;
+      if (!best || t > best.at) best = { score: row.score, source: `${benchName} (${row.url || 'local'})`, at: t };
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+export function scoreCandidate(rec, health, config = GO_FREE_DEFAULTS, benchmarks = null, now = Date.now(), { assumeToolVerified = false, initialHealthPlaceholder = false } = {}) {
+  const id = rec.id;
+  let tier = 50, tierSource = 'unrated';
+  if (config?.tiers) {
+    const exact = Object.prototype.hasOwnProperty.call(config.tiers, rec.wireId) ? config.tiers[rec.wireId]
+      : Object.prototype.hasOwnProperty.call(config.tiers, id) ? config.tiers[id]
+        : Object.entries(config.tiers).find(([k]) => k.toLowerCase() === id)?.[1];
+    if (typeof exact === 'number' && Number.isInteger(exact)) { tier = exact; tierSource = 'config'; }
+  }
+  if (tierSource === 'unrated') {
+    const b = pickBenchmarkTier(id, benchmarks, now);
+    if (b) { tier = b.score; tierSource = b.source; }
+  }
+  const B = 0.4 * tier;
+  const toolVerified = assumeToolVerified || !!(rec.probeOk && (!rec.probeExpiresAt || rec.probeExpiresAt > now));
+  const F = (toolVerified ? 15 : 0) + (rec.caps?.structured_output ? 5 : 0) + (rec.caps?.reasoning_supported ? 5 : 0);
+  const ctx = rec.caps?.context_window || 0;
+  const C = ctx > 0 ? 15 * clamp(Math.log2(ctx / 32768) / 7, 0, 1) : 0;
+  let H = 10, sampleCount = 0, successCount = 0, medianTtftMs = 6500;
+  if (!initialHealthPlaceholder) {
+    const cutoff = now - HEALTH_WINDOW_MS;
+    const samples = (health?.samples || []).filter(s => s && s.at >= cutoff && s.at <= now + 5000).slice(-HEALTH_SAMPLES_MAX);
+    sampleCount = samples.length;
+    successCount = samples.filter(s => s.ok).length;
+    const ttfts = samples.filter(s => s.ok && Number.isFinite(s.ttftMs) && s.ttftMs >= 0).map(s => s.ttftMs).sort((a, b) => a - b);
+    if (ttfts.length) {
+      const mid = Math.floor(ttfts.length / 2);
+      medianTtftMs = ttfts.length % 2 === 1 ? ttfts[mid] : (ttfts[mid - 1] + ttfts[mid]) / 2;
+    }
+    H = 12 * (successCount + 1) / (sampleCount + 2) + 8 * clamp((12000 - medianTtftMs) / 11000, 0, 1);
+  }
+  const total = B + F + C + H;
+  return {
+    total,
+    display: total.toFixed(2),
+    B,
+    F,
+    C,
+    H,
+    tier,
+    tierSource,
+    sampleCount,
+    successCount,
+    medianTtftMs,
+  };
+}
+
+export function compareRanked(a, b) {
+  if (b.score.total !== a.score.total) return b.score.total - a.score.total;
+  if (b.score.B !== a.score.B) return b.score.B - a.score.B;
+  if (b.score.F !== a.score.F) return b.score.F - a.score.F;
+  const ctxA = a.caps?.context_window || 0, ctxB = b.caps?.context_window || 0;
+  if (ctxB !== ctxA) return ctxB - ctxA;
+  return a.id.localeCompare(b.id);
+}
+
+// 严格解析探针 SSE 响应：必须 HTTP 200、合法 message_start、唯一 report_sum、参数恰为 {"value":5}、stop_reason=tool_use、message_stop
+export function createProbeStreamParser(startAt, now = () => Date.now()) {
+  let msgStart = false, msgStop = false, stopReason = '', streamErr = '', ttftMs = 0;
+  const toolBlocks = new Map(); // index -> { name, initInput, jsonParts, count }
+  let totalToolStarts = 0;
+  const dec = sseDecoder((ev, data) => {
+    if (ev === 'ping' || ev === '' && !data) return;
+    let j = null;
+    try { j = data ? JSON.parse(data) : null; } catch { streamErr = 'bad-json'; return; }
+    if (ev === 'error' || j?.type === 'error') { streamErr = 'sse-error'; return; }
+    if (ev === 'message_start') {
+      if (j?.type === 'message_start' && isObj(j.message)) msgStart = true;
+      return;
+    }
+    if (ev === 'content_block_start') {
+      const idx = j?.index;
+      const cb = j?.content_block;
+      if (isObj(cb) && cb.type === 'tool_use') {
+        totalToolStarts++;
+        if (cb.name && !ttftMs) ttftMs = Math.max(0, now() - startAt);
+        const init = cb.input && isObj(cb.input) && Object.keys(cb.input).length > 0 ? cb.input : null;
+        toolBlocks.set(idx, { name: String(cb.name || ''), initInput: init, jsonParts: [] });
+      }
+      return;
+    }
+    if (ev === 'content_block_delta') {
+      const d = j?.delta;
+      if (!d) return;
+      if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
+        if (!ttftMs && d.partial_json.trim()) ttftMs = Math.max(0, now() - startAt);
+        const blk = toolBlocks.get(j.index);
+        if (blk) blk.jsonParts.push(d.partial_json);
+      } else if (d.type === 'text_delta' && typeof d.text === 'string' && d.text.length > 0) {
+        if (!ttftMs) ttftMs = Math.max(0, now() - startAt);
+      } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking.length > 0) {
+        if (!ttftMs) ttftMs = Math.max(0, now() - startAt);
+      }
+      return;
+    }
+    if (ev === 'message_delta') {
+      if (j?.delta?.stop_reason) stopReason = String(j.delta.stop_reason);
+      return;
+    }
+    if (ev === 'message_stop') {
+      msgStop = true;
+    }
+  });
+  return {
+    push: chunk => dec(chunk),
+    finish: () => {
+      dec.end();
+      if (streamErr) return { ok: false, reason: streamErr, ttftMs };
+      if (!msgStart) return { ok: false, reason: 'missing-message-start', ttftMs };
+      if (!msgStop) return { ok: false, reason: 'missing-message-stop', ttftMs };
+      if (stopReason !== 'tool_use') return { ok: false, reason: 'wrong-stop-reason', ttftMs };
+      if (totalToolStarts !== 1 || toolBlocks.size !== 1) return { ok: false, reason: 'wrong-tool-count', ttftMs };
+      const blk = toolBlocks.values().next().value;
+      if (blk.name !== 'report_sum') return { ok: false, reason: 'wrong-tool-name', ttftMs };
+      let parsed = null;
+      const joined = blk.jsonParts.join('').trim();
+      if (joined) {
+        try { parsed = JSON.parse(joined); } catch { return { ok: false, reason: 'bad-tool-args', ttftMs }; }
+        if (blk.initInput && isObj(parsed)) parsed = { ...blk.initInput, ...parsed };
+      } else if (blk.initInput) {
+        parsed = blk.initInput;
+      }
+      if (!isObj(parsed)) return { ok: false, reason: 'bad-tool-args', ttftMs };
+      const keys = Object.keys(parsed);
+      if (keys.length !== 1 || keys[0] !== 'value' || parsed.value !== 5 || !Number.isInteger(parsed.value)) {
+        return { ok: false, reason: 'wrong-tool-value', ttftMs };
+      }
+      return { ok: true, reason: '', ttftMs: ttftMs || Math.max(0, now() - startAt) };
+    },
+    hasTtft: () => ttftMs > 0,
+  };
+}
+
+export class GoFreePool {
+  constructor({
+    transport,
+    getGoEndpoint = () => null,
+    getPool = () => null,
+    getConfig = () => GO_FREE_DEFAULTS,
+    isAdmitted = () => true,
+    stateDir = '',
+    now = () => Date.now(),
+    log = () => {},
+    build = 'dev',
+    staticKnown = () => false,
+    isGoStatic = () => false,
+    getBenchmarks = () => null,
+    probeSpacingMs = PROBE_SPACING_MS,
+  } = {}) {
+    this.transport = transport;
+    this.getGoEndpoint = getGoEndpoint;
+    this.getPool = getPool;
+    this.getConfig = getConfig;
+    this.isAdmitted = isAdmitted;
+    this.stateDir = stateDir;
+    this.stateFile = stateDir ? path.join(stateDir, STATE_FILE_NAME) : '';
+    this.now = now;
+    this.log = log;
+    this.build = build;
+    this.staticKnown = staticKnown;
+    this.isGoStatic = isGoStatic;
+    this.getBenchmarks = getBenchmarks;
+    this.probeSpacingMs = probeSpacingMs;
+
+    this.started = false;
+    this.stopped = false;
+    this.configEpoch = 0;
+    this.keyEpoch = 0;
+    this.generation = 0;
+    this.segmentSeq = 0;
+    this.lastKeySig = '';
+    this.lastConfigSig = '';
+
+    this.stateLoaded = false;
+    this.stateCorrupt = false;
+    this.knownFreeIds = new Set();
+    this.persistedFreeIds = new Set();
+    this.probeDayUtc = utcDay(this.now());
+    this.probeUsed = 0;
+    this.persistQueue = Promise.resolve();
+
+    this.refreshTimer = null;
+    this.refreshBusy = false;
+    this.refreshPending = false;
+    this.refreshAbort = null;
+    this.failCount = 0;
+    this.nextRefreshAt = 0;
+    this.lastManualAt = 0;
+    this.catalogCooldownUntil = 0;
+    this.lastProbeAt = 0;
+    this.probeInFlight = false;
+    this.manualProbeQueue = []; // [{ keyId, id }]
+    this.keyBlocked = new Map(); // keyId -> reason
+    this.keyGenMap = new Map(); // keyId -> eligibility generation
+    this.keyState = new Map(); // keyId -> { records: Map<id, rec>, unavailable: [], freeIds: Set, paidIds: Set, staticCollisionIds: Set, catalogAt, gen }
+    this.collisionIds = new Set(); // static collisions + cross-key free/paid conflicts
+    this.protectedEvidenceIds = new Set(); // current generation ids with independent free evidence
+    this.lastCatalogOkAt = 0;
+    this.health = new Map(); // scopeKey -> { coolUntil, consecFails, halfOpen, halfOpenOwner, coolGen, coolKind, samples: [{ at, ok, ttftMs }] }
+    this.probeCache = new Map(); // `${keyId}|${id}` -> { ok, probeAt, expiresAt, metaSig, eligGen, reason }
+    this.lastProbeTime = new Map(); // `${keyId}|${id}` -> ms
+    this.lastToastKey = '';
+    this.pendingAlert = null;
+    this.overLimitAlert = false;
+    this.catalogLimitHit = false;
+    this.traces = [];
+    this._pinnedCfgRef = null;
+    this._pinnedSet = EMPTY_SET;
+
+    this.snapshot = this._emptySnapshot('off');
+  }
+
+  _emptySnapshot(state = 'off', lastErrorCode = '') {
+    return Object.freeze({
+      generation: this.generation,
+      state,
+      fetchedAt: 0,
+      expiresAt: 0,
+      byKeyModel: new Map(),
+      byModel: new Map(),
+      ranked: [],
+      unavailable: [],
+      leader: null,
+      lastErrorCode,
+      protectedIds: EMPTY_SET,
+    });
+  }
+
+  _activeKeys() {
+    const pool = this.getPool();
+    if (!pool || !Array.isArray(pool.KEYS)) return [];
+    return pool.KEYS.filter(k => k && k.key && pool.groupWeight(k.group) > 0);
+  }
+
+  _keyGen(keyId) { return this.keyGenMap.get(keyId) || 0; }
+  _bumpKeyGen(keyId) { const n = this._keyGen(keyId) + 1; this.keyGenMap.set(keyId, n); return n; }
+
+  _healthKey(id, keyObj = null) {
+    const ws = keyObj?.account || 'instance';
+    return `${ws}|${id}`;
+  }
+
+  _getHealth(id, keyObj = null) {
+    const k = this._healthKey(id, keyObj);
+    let h = this.health.get(k);
+    if (!h) this.health.set(k, h = { coolUntil: 0, consecFails: 0, halfOpen: false, halfOpenOwner: null, coolGen: 0, coolKind: '', samples: [] });
+    if (h.halfOpenOwner === undefined) h.halfOpenOwner = null;
+    if (h.coolGen === undefined) h.coolGen = 0;
+    if (h.coolKind === undefined) h.coolKind = '';
+    return h;
+  }
+
+  _syncUtcDay(now = this.now()) {
+    const today = utcDay(now);
+    if (today > this.probeDayUtc) {
+      this.probeDayUtc = today;
+      this.probeUsed = 0;
+    }
+  }
+
+  _parseStateText(text) {
+    const o = JSON.parse(text);
+    if (!isObj(o) || o.version !== 1 || !Array.isArray(o.knownFreeIds) || typeof o.probeDayUtc !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.probeDayUtc) || !Number.isInteger(o.probeUsed) || o.probeUsed < 0) {
+      throw Error('invalid state schema');
+    }
+    if (o.knownFreeIds.length > KNOWN_IDS_MAX) throw Error('knownFreeIds exceeds limit');
+    const ids = [];
+    const seen = new Set();
+    for (const raw of o.knownFreeIds) {
+      if (typeof raw !== 'string' || !ID_RE.test(raw)) throw Error('invalid id in knownFreeIds');
+      const id = raw.toLowerCase();
+      if (!seen.has(id)) { seen.add(id); ids.push(id); }
+    }
+    return { knownFreeIds: ids, probeDayUtc: o.probeDayUtc, probeUsed: o.probeUsed };
+  }
+
+  _loadState() {
+    if (this.stateLoaded || !this.stateFile) return;
+    this.stateLoaded = true;
+    let text;
+    try { text = fs.readFileSync(this.stateFile, 'utf8'); }
+    catch (e) {
+      if (e.code === 'ENOENT') { this.stateCorrupt = false; this.persistedFreeIds = new Set(); this._syncUtcDay(this.now()); return; }
+      this.stateCorrupt = true;
+      this.log(`go-free: 状态文件不可读，暂停新增探测与新增放行：${e.code || e.message}`);
+      return;
+    }
+    try {
+      const s = this._parseStateText(text);
+      this.knownFreeIds = new Set(s.knownFreeIds);
+      this.persistedFreeIds = new Set(s.knownFreeIds);
+      this.probeDayUtc = s.probeDayUtc;
+      this.probeUsed = s.probeUsed;
+      this._syncUtcDay(this.now());
+      this.stateCorrupt = false;
+    } catch (e) {
+      this.stateCorrupt = true;
+      this.log(`go-free: 状态文件损坏，暂停新增探测与新增放行：${e.code || e.message}`);
+    }
+  }
+
+  // 切换状态根目录：先把原文件/内存状态迁移并验证成完整 v1，再切换；失败保持原目录
+  setStateDir(dir) {
+    if (!dir || dir === this.stateDir) return true;
+    const newFile = path.join(dir, STATE_FILE_NAME);
+    let srcText = null, destText = null;
+    if (this.stateFile) {
+      try { srcText = fs.readFileSync(this.stateFile, 'utf8'); }
+      catch (e) { if (e.code !== 'ENOENT') { this.log(`go-free: 读取原状态文件失败，拒绝切换状态目录：${e.code || e.message}`); return false; } }
+    }
+    try { destText = fs.readFileSync(newFile, 'utf8'); }
+    catch (e) { if (e.code !== 'ENOENT') { this.log(`go-free: 读取新状态目录失败，拒绝切换：${e.code || e.message}`); return false; } }
+    let src = null, dest = null;
+    try { if (srcText !== null) src = this._parseStateText(srcText); }
+    catch (e) { this.log(`go-free: 原状态文件 v1 校验失败，拒绝切换状态目录：${e.message}`); return false; }
+    try { if (destText !== null) dest = this._parseStateText(destText); }
+    catch (e) { this.log(`go-free: 新状态目录已有损坏的 v1 文件，拒绝覆盖：${e.message}`); return false; }
+    if (src || dest || this.knownFreeIds.size) {
+      const ids = new Set();
+      for (const id of src?.knownFreeIds || []) ids.add(id);
+      for (const id of dest?.knownFreeIds || []) ids.add(id);
+      for (const id of this.knownFreeIds) ids.add(id);
+      if (ids.size > KNOWN_IDS_MAX) { this.log('go-free: 迁移后 knownFreeIds 超过上限，拒绝切换状态目录'); return false; }
+      const day = [src?.probeDayUtc, dest?.probeDayUtc, this.probeDayUtc].filter(Boolean).sort().at(-1);
+      let used = 0;
+      for (const s of [src, dest]) if (s && s.probeDayUtc === day && s.probeUsed > used) used = s.probeUsed;
+      if (this.probeDayUtc === day && this.probeUsed > used) used = this.probeUsed;
+      const out = JSON.stringify({ version: 1, knownFreeIds: [...ids], probeDayUtc: day, probeUsed: used }, null, 2) + '\n';
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        const tmp = newFile + '.tmp';
+        fs.writeFileSync(tmp, out);
+        fs.renameSync(tmp, newFile);
+        this._parseStateText(fs.readFileSync(newFile, 'utf8'));
+      } catch (e) { this.log(`go-free: 状态目录迁移失败，保留原目录：${e.code || e.message}`); return false; }
+    }
+    this.stateDir = dir;
+    this.stateFile = newFile;
+    this.stateLoaded = false;
+    this._loadState();
+    return true;
+  }
+
+  async _persistState() {
+    if (!this.stateFile || !this.started || this.stateCorrupt) return false;
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled) return false;
+    const ids = [...this.knownFreeIds];
+    const payload = JSON.stringify({
+      version: 1,
+      knownFreeIds: ids,
+      probeDayUtc: this.probeDayUtc,
+      probeUsed: this.probeUsed,
+    }, null, 2) + '\n';
+    const file = this.stateFile;
+    const write = async () => {
+      const c = this.getConfig() || GO_FREE_DEFAULTS;
+      if (!c.enabled) return false;
+      try {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        await writeFileAtomic(file, payload);
+        if (this.stateFile === file) for (const id of ids) if (this.knownFreeIds.has(id)) this.persistedFreeIds.add(id);
+        return true;
+      } catch (e) {
+        this.log(`go-free: 状态文件写入失败，继续拦截并稍后重试：${e.code || e.message}`);
+        return false;
+      }
+    };
+    const p = this.persistQueue.then(write, write);
+    this.persistQueue = p.catch(() => false);
+    return p;
+  }
+
+  async _flushPendingState() {
+    if (!this.stateFile || this.stateCorrupt) return false;
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled) return false;
+    let pending = false;
+    for (const id of this.knownFreeIds) if (!this.persistedFreeIds.has(id)) { pending = true; break; }
+    if (!pending) return true;
+    return this._persistState();
+  }
+
+  _pinnedIdsSet(cfg) {
+    const arr = cfg?.pinned_ids;
+    if (this._pinnedCfgRef === arr) return this._pinnedSet;
+    const s = Array.isArray(arr) && arr.length ? new Set(arr.map(x => String(x).toLowerCase())) : EMPTY_SET;
+    this._pinnedCfgRef = arr;
+    this._pinnedSet = s;
+    return s;
+  }
+
+  classifyRequest(raw, preCanon = '') {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const pinnedIds = this._pinnedIdsSet(cfg);
+    const protectedIds = this.snapshot.protectedIds || EMPTY_SET;
+    if (preCanon) {
+      const str = String(raw ?? '');
+      if (str.indexOf('/') < 0 && preCanon !== GO_FREE_ALIAS && !this.knownFreeIds.has(preCanon) && !preCanon.endsWith('-free') && !protectedIds.has(preCanon) && !this.collisionIds.has(preCanon) && !pinnedIds.has(preCanon) && !OFFICIAL_FREE_IDS.has(preCanon)) {
+        if (this.stateCorrupt && !this.staticKnown(preCanon)) {
+          return { kind: 'blocked', status: 503, code: 'go-free-state-corrupt', requested: preCanon, requestedRaw: str.trim(), message: 'OpenCode Go free state file is corrupt; unknown models are blocked until restored.' };
+        }
+        return { kind: 'normal', requested: preCanon, requestedRaw: str.trim() };
+      }
+    }
+    return classifyGoRequest(raw, {
+      knownFreeIds: this.knownFreeIds,
+      protectedIds,
+      collisionIds: this.collisionIds,
+      pinnedIds,
+      staticKnown: this.staticKnown,
+      isGoStatic: this.isGoStatic,
+    });
+  }
+
+  start() {
+    if (this.stopped) return;
+    this.started = true;
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    this.lastConfigSig = JSON.stringify(cfg);
+    this.lastKeySig = this._keySig();
+    this._loadState(); // 即使关闭也要读回已知免费身份，用于拦截曾识别的免费 ID
+    if (cfg.enabled) {
+      this._scheduleRefresh(0);
+    } else {
+      this.snapshot = this._emptySnapshot('off');
+    }
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.refreshTimer) { clearTimeout(this.refreshTimer); this.refreshTimer = null; }
+    if (this.refreshAbort) { try { this.refreshAbort.abort(); } catch { /* ignore */ } this.refreshAbort = null; }
+  }
+
+  _keySig() {
+    return this._activeKeys().map(k => k.id).sort().join(',');
+  }
+
+  onConfigChange(nextCfg) {
+    const sig = JSON.stringify(nextCfg || GO_FREE_DEFAULTS);
+    if (sig === this.lastConfigSig) return;
+    this.lastConfigSig = sig;
+    this.configEpoch++;
+    if (this.refreshAbort) { try { this.refreshAbort.abort(); } catch { /* ignore */ } this.refreshAbort = null; }
+    if (!nextCfg?.enabled) {
+      if (this.refreshTimer) { clearTimeout(this.refreshTimer); this.refreshTimer = null; }
+      this.generation++;
+      this.snapshot = this._emptySnapshot('off');
+      this.nextRefreshAt = 0;
+      this.manualProbeQueue = [];
+      this.keyState.clear();
+      this.probeCache.clear();
+      this.collisionIds = new Set();
+      this.protectedEvidenceIds = new Set();
+      this.lastCatalogOkAt = 0;
+      return;
+    }
+    if (this.started) {
+      this._loadState();
+      this._republishFromExisting(nextCfg);
+      this._scheduleRefresh(0);
+    }
+  }
+
+  onKeysChange() {
+    const sig = this._keySig();
+    if (sig === this.lastKeySig) return;
+    this.lastKeySig = sig;
+    this.keyEpoch++;
+    if (this.refreshAbort) { try { this.refreshAbort.abort(); } catch { /* ignore */ } this.refreshAbort = null; }
+    const activeIds = new Set(this._activeKeys().map(k => k.id));
+    for (const k of [...this.keyBlocked.keys()]) if (!activeIds.has(k)) this.keyBlocked.delete(k);
+    for (const keyId of [...this.keyState.keys()]) if (!activeIds.has(keyId)) this.keyState.delete(keyId);
+    for (const keyId of [...this.keyGenMap.keys()]) if (!activeIds.has(keyId)) this._bumpKeyGen(keyId);
+    for (const pkey of [...this.probeCache.keys()]) { const keyId = pkey.slice(0, pkey.indexOf('|')); if (!activeIds.has(keyId)) this.probeCache.delete(pkey); }
+    for (const pkey of [...this.lastProbeTime.keys()]) { const keyId = pkey.slice(0, pkey.indexOf('|')); if (!activeIds.has(keyId)) this.lastProbeTime.delete(pkey); }
+    this.manualProbeQueue = this.manualProbeQueue.filter(x => activeIds.has(x.keyId));
+    this._recomputeEvidence();
+    if (this.started) this._publishCurrent({ now: this.now(), lastErrorCode: this.snapshot.lastErrorCode, fetchedAt: this.snapshot.fetchedAt });
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (this.started && cfg.enabled) this._scheduleRefresh(0);
+  }
+
+  _scheduleRefresh(delayMs) {
+    if (this.stopped || !this.started) return;
+    if (this.refreshTimer) { clearTimeout(this.refreshTimer); this.refreshTimer = null; }
+    const ms = Math.max(0, Math.round(delayMs));
+    this.nextRefreshAt = this.now() + ms;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      this.refreshCatalog({ reason: 'timer' }).catch(() => {});
+    }, ms);
+    this.refreshTimer.unref?.();
+  }
+
+  requestManualRefresh() {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const go = this.getGoEndpoint();
+    if (!cfg.enabled || !go || !this._activeKeys().length) {
+      return { ok: false, status: 409, error: 'go-free is disabled or no active OpenCode Go keys' };
+    }
+    const now = this.now();
+    if (this.refreshBusy) {
+      this.refreshPending = true;
+      return { ok: true, status: 202, accepted: true, coalesced: true, generation: this.generation };
+    }
+    if (this.catalogCooldownUntil > now) {
+      return { ok: false, status: 429, retryAfterS: Math.max(1, Math.ceil((this.catalogCooldownUntil - now) / 1000)), error: 'upstream catalog cooldown active' };
+    }
+    if (this.lastManualAt && now - this.lastManualAt < MANUAL_REFRESH_COOLDOWN_MS) {
+      return { ok: false, status: 429, retryAfterS: Math.max(1, Math.ceil((MANUAL_REFRESH_COOLDOWN_MS - (now - this.lastManualAt)) / 1000)), error: 'manual refresh cooldown (60s)' };
+    }
+    this.lastManualAt = now;
+    void this.refreshCatalog({ reason: 'manual' }).catch(() => {});
+    return { ok: true, status: 202, accepted: true, coalesced: false, generation: this.generation };
+  }
+
+  _republishFromExisting() {
+    this._recomputeEvidence();
+    this._publishCurrent({ now: this.now(), lastErrorCode: this.snapshot.lastErrorCode, fetchedAt: this.snapshot.fetchedAt || this.lastCatalogOkAt });
+  }
+
+  _computeState(ranked, byKeyModel, expiresAt, lastErrorCode, cfg, now) {
+    if (!cfg?.enabled) return 'off';
+    const go = this.getGoEndpoint();
+    const active = this._activeKeys();
+    if (!go || !active.length) return 'blocked';
+    if (active.length && active.every(k => this.keyBlocked.has(k.id))) return 'blocked';
+    if (this.stateCorrupt && !ranked.length) return 'blocked';
+    if (this.lastCatalogOkAt === 0 && this.refreshBusy && !lastErrorCode) return 'loading';
+    if (ranked.length > 0) return lastErrorCode ? 'stale' : 'ready';
+    if (byKeyModel.size > 0 && this.refreshBusy) return 'loading';
+    if (lastErrorCode && this.lastCatalogOkAt === 0) return 'blocked';
+    return 'empty';
+  }
+
+  _usableUntil(rec, p, cfg) {
+    let u = (rec.fetchedAt || 0) + (cfg.refresh_minutes + 15) * MIN;
+    if (rec.expiresAt && rec.expiresAt < u) u = rec.expiresAt;
+    if (p && p.ok) {
+      const pu = (p.probeAt || 0) + PROBE_TTL_MS;
+      if (pu < u) u = pu;
+    }
+    return u;
+  }
+
+  _effectiveCaps(rec, p) {
+    if (!rec.caps) return rec.caps;
+    if (p && p.ok && p.metaSig === rec.metaSig && rec.caps.tool_use === 'unknown') return { ...rec.caps, tool_use: true };
+    return rec.caps;
+  }
+
+  _liveProbeRec(rec, now, cfg) {
+    const keyGen = this._keyGen(rec.keyId);
+    if (rec.eligGen !== undefined && rec.eligGen !== keyGen) return null;
+    if (this.keyBlocked.has(rec.keyId)) return null;
+    if (this.collisionIds.has(rec.id)) return null;
+    const p = this.probeCache.get(`${rec.keyId}|${rec.id}`);
+    if (!p || !p.ok || p.metaSig !== rec.metaSig || (p.eligGen !== undefined && p.eligGen !== keyGen)) return null;
+    const usableUntil = this._usableUntil(rec, p, cfg);
+    if (!(usableUntil > now)) return null;
+    const caps = this._effectiveCaps(rec, p);
+    return { ...rec, caps, probeOk: true, probeAt: p.probeAt, probeExpiresAt: usableUntil, usableUntil };
+  }
+
+  _liveModelEntry(entry, now, cfg, activeMap) {
+    const live = [];
+    for (const rec of entry.keyEntries || []) {
+      if (!activeMap.has(rec.keyId)) continue;
+      const lr = this._liveProbeRec(rec, now, cfg);
+      if (!lr) continue;
+      const keyObj = activeMap.get(rec.keyId);
+      const h = this._getHealth(lr.id, keyObj);
+      lr.score = scoreCandidate(lr, h, cfg, this.getBenchmarks(), now);
+      live.push(lr);
+    }
+    if (!live.length) return null;
+    live.sort(compareRanked);
+    const best = live[0];
+    return { ...best, id: entry.id, caps: best.caps, keyEntries: live, eligibleKeyIds: live.map(e => e.keyId), score: best.score, training: best.training, zdr: best.zdr, limitedRegions: best.limitedRegions };
+  }
+
+  _liveRanked(now, cfg, activeMap = null) {
+    const map = activeMap || new Map(this._activeKeys().map(k => [k.id, k]));
+    const out = [];
+    for (const entry of this.snapshot.ranked) {
+      const live = this._liveModelEntry(entry, now, cfg, map);
+      if (live) out.push(live);
+    }
+    out.sort(compareRanked);
+    return out;
+  }
+
+  _recomputeEvidence() {
+    const activeIds = new Set(this._activeKeys().map(k => k.id));
+    const free = new Set(), paid = new Set(), collisions = new Set();
+    for (const [keyId, ks] of this.keyState) {
+      if (!activeIds.has(keyId) || this.keyBlocked.has(keyId)) continue;
+      if (ks.gen !== this._keyGen(keyId)) continue;
+      for (const id of ks.freeIds || []) free.add(id);
+      for (const id of ks.paidIds || []) paid.add(id);
+      for (const id of ks.staticCollisionIds || []) collisions.add(id);
+    }
+    for (const id of free) if (paid.has(id)) collisions.add(id);
+    this.protectedEvidenceIds = free;
+    this.collisionIds = collisions;
+  }
+
+  _collectCurrent(cfg, now) {
+    const activeMap = new Map(this._activeKeys().map(k => [k.id, k]));
+    const byKeyModel = new Map();
+    const unavailable = [];
+    const denySet = new Set((cfg.deny || []).map(x => x.toLowerCase()));
+    for (const [keyId, ks] of this.keyState) {
+      if (!activeMap.has(keyId) || this.keyBlocked.has(keyId) || ks.gen !== this._keyGen(keyId)) continue;
+      for (const rec of ks.records.values()) {
+        if (denySet.has(rec.id) || (!cfg.allow_training && rec.training !== false)) {
+          unavailable.push({ id: rec.id, wireId: rec.wireId, keyId: rec.keyId, reason: denySet.has(rec.id) ? 'denied' : (rec.training === true ? 'training-disallowed' : 'training-unknown'), training: rec.training, zdr: rec.zdr, limitedRegions: rec.limitedRegions, caps: rec.caps });
+          continue;
+        }
+        if (!this.persistedFreeIds.has(rec.id)) {
+          unavailable.push({ id: rec.id, wireId: rec.wireId, keyId: rec.keyId, reason: this.stateCorrupt ? 'state-corrupt' : 'state-write-failed', training: rec.training, zdr: rec.zdr, limitedRegions: rec.limitedRegions, caps: rec.caps });
+          continue;
+        }
+        if (this.collisionIds.has(rec.id)) continue;
+        byKeyModel.set(`${keyId}|${rec.id}`, rec);
+      }
+      for (const u of ks.unavailable || []) unavailable.push(u);
+    }
+    for (const id of this.collisionIds) unavailable.push({ id, wireId: id, keyId: '', reason: 'conflict' });
+    return { byKeyModel, unavailable };
+  }
+
+  _publishCurrent({ now = this.now(), lastErrorCode = undefined, fetchedAt = undefined } = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const err = lastErrorCode !== undefined ? lastErrorCode : (this.snapshot?.lastErrorCode || '');
+    const { byKeyModel, unavailable } = this._collectCurrent(cfg, now);
+    const ft = fetchedAt !== undefined ? fetchedAt : (this.lastCatalogOkAt || this.snapshot?.fetchedAt || 0);
+    this._publishMaps(byKeyModel, unavailable, ft, 0, err);
+  }
+
+  _publishMaps(byKeyModel, unavailable, fetchedAt, expiresAt, lastErrorCode = '') {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const now = this.now();
+    const benchmarks = this.getBenchmarks();
+    const activeMap = new Map(this._activeKeys().map(k => [k.id, k]));
+    const activeIds = new Set(activeMap.keys());
+    const byModel = new Map();
+    const ranked = [];
+    const seenUnavail = new Set();
+    const unavailList = [];
+    const pushUnavail = u => {
+      const k = `${u.keyId || ''}|${u.id}|${u.reason}`;
+      if (!seenUnavail.has(k)) { seenUnavail.add(k); unavailList.push(u); }
+    };
+    for (const u of unavailable) pushUnavail(u);
+    for (const id of this.collisionIds) pushUnavail({ id, wireId: id, keyId: '', reason: 'conflict' });
+    const modelGroups = new Map();
+    for (const rec of byKeyModel.values()) {
+      if (!activeIds.has(rec.keyId) || this.keyBlocked.has(rec.keyId)) continue;
+      if (rec.eligGen !== undefined && rec.eligGen !== this._keyGen(rec.keyId)) continue;
+      if (!this.persistedFreeIds.has(rec.id)) continue;
+      if (this.collisionIds.has(rec.id)) {
+        pushUnavail({ id: rec.id, wireId: rec.wireId, keyId: rec.keyId, reason: 'conflict', training: rec.training, zdr: rec.zdr, limitedRegions: rec.limitedRegions, caps: rec.caps });
+        continue;
+      }
+      const keyGen = this._keyGen(rec.keyId);
+      const p = this.probeCache.get(`${rec.keyId}|${rec.id}`);
+      const probeBase = !!(p && p.ok && p.metaSig === rec.metaSig && (p.eligGen === undefined || p.eligGen === keyGen));
+      const usableUntil = probeBase ? this._usableUntil(rec, p, cfg) : 0;
+      const verified = probeBase && usableUntil > now;
+      const caps = probeBase ? this._effectiveCaps(rec, p) : rec.caps;
+      const enriched = { ...rec, caps, probeOk: probeBase, probeAt: p?.probeAt || 0, probeExpiresAt: usableUntil, probeReason: p?.reason || '', usableUntil };
+      const keyObj = activeMap.get(rec.keyId);
+      const h = this._getHealth(rec.id, keyObj);
+      const score = scoreCandidate(enriched, h, cfg, benchmarks, now);
+      enriched.score = score;
+      if (verified) {
+        if (!modelGroups.has(rec.id)) modelGroups.set(rec.id, []);
+        modelGroups.get(rec.id).push(enriched);
+      } else {
+        let reason;
+        if (!p || !probeBase) reason = p && !p.ok ? `probe-failed:${p.reason}` : 'unverified';
+        else reason = 'expired';
+        pushUnavail({ id: enriched.id, wireId: enriched.wireId, keyId: enriched.keyId, reason, training: enriched.training, zdr: enriched.zdr, limitedRegions: enriched.limitedRegions, caps: enriched.caps, score });
+      }
+    }
+    for (const [id, recs] of modelGroups) {
+      recs.sort(compareRanked);
+      const best = recs[0];
+      const modelEntry = { ...best, id, keyEntries: recs, eligibleKeyIds: recs.map(r => r.keyId) };
+      byModel.set(id, modelEntry);
+      ranked.push(modelEntry);
+    }
+    ranked.sort(compareRanked);
+    unavailList.sort((a, b) => String(a.reason || '').localeCompare(String(b.reason || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    const prevLeader = this.snapshot.leader;
+    const prevState = this.snapshot.state;
+    const newLeader = ranked[0]?.id || null;
+    const computedExpires = ranked.length ? Math.min(...ranked.map(m => m.usableUntil || Infinity)) : (expiresAt || 0);
+    const protectedIds = (this.protectedEvidenceIds.size || this.collisionIds.size) ? new Set([...this.protectedEvidenceIds, ...this.collisionIds]) : EMPTY_SET;
+    this.generation++;
+    const state = this._computeState(ranked, byKeyModel, computedExpires, lastErrorCode, cfg, now);
+    this.snapshot = Object.freeze({
+      generation: this.generation,
+      state,
+      fetchedAt,
+      expiresAt: Number.isFinite(computedExpires) ? computedExpires : 0,
+      byKeyModel,
+      byModel,
+      ranked,
+      unavailable: unavailList.slice(0, FREE_IDS_MAX),
+      leader: newLeader,
+      lastErrorCode,
+      protectedIds,
+    });
+    if (prevLeader !== newLeader || (prevState !== state && (state === 'empty' || (prevState === 'empty' && state === 'ready')))) {
+      const toastKey = `${state}:${newLeader || ''}`;
+      if (toastKey !== this.lastToastKey) {
+        this.lastToastKey = toastKey;
+        this.pendingAlert = { at: now, state, prevLeader, leader: newLeader, message: state === 'empty' ? 'Go 免费模型池为空' : prevState === 'empty' ? `Go 免费模型池已恢复，首选 ${newLeader}` : `Go 免费首选变更为 ${newLeader || '无'}` };
+      }
+    }
+  }
+
+  _recomputeScores() {
+    if (!this.snapshot.byKeyModel.size) return;
+    this._publishCurrent({ now: this.now(), lastErrorCode: this.snapshot.lastErrorCode });
+  }
+
+  _revokeKey(keyId, reason, { publish = true } = {}) {
+    this.keyBlocked.set(keyId, reason);
+    this._bumpKeyGen(keyId);
+    const prefix = keyId + '|';
+    for (const pkey of [...this.probeCache.keys()]) if (pkey.startsWith(prefix)) this.probeCache.delete(pkey);
+    for (const pkey of [...this.lastProbeTime.keys()]) if (pkey.startsWith(prefix)) this.lastProbeTime.delete(pkey);
+    this.manualProbeQueue = this.manualProbeQueue.filter(x => x.keyId !== keyId);
+    this.keyState.delete(keyId);
+    this._recomputeEvidence();
+    if (publish && this.started) this._publishCurrent({ now: this.now(), lastErrorCode: reason, fetchedAt: this.snapshot.fetchedAt });
+  }
+
+  _processKeyCatalog(k, data, { now, cfg, denySet, genAt }) {
+    const records = new Map();
+    const unavailable = [];
+    const freeIds = new Set();
+    const paidIds = new Set();
+    const staticCollisionIds = new Set();
+    const seenInKey = new Map();
+    const conflictedInKey = new Set();
+    for (const item of data) {
+      const nm = normalizeModel(item, { now, allowTraining: cfg.allow_training, denySet, staticCollision: this.staticKnown, keyId: k.id });
+      if (!nm.id) continue;
+      if (nm.freeEvidence) {
+        freeIds.add(nm.id);
+        if (!this.knownFreeIds.has(nm.id) && !this.stateCorrupt) {
+          if (this.knownFreeIds.size < KNOWN_IDS_MAX) this.knownFreeIds.add(nm.id);
+        }
+      }
+      const prev = seenInKey.get(nm.id);
+      if (prev) {
+        if (prev.wireId !== nm.wireId || prev.metaSig !== nm.metaSig || prev.priceState !== nm.priceState || !!prev.freeEvidence !== !!nm.freeEvidence) {
+          conflictedInKey.add(nm.id);
+          seenInKey.delete(nm.id);
+        }
+        continue;
+      }
+      seenInKey.set(nm.id, nm);
+    }
+    for (const cid of conflictedInKey) {
+      unavailable.push({ id: cid, wireId: cid, keyId: k.id, reason: 'metadata-conflict' });
+      records.delete(cid);
+    }
+    for (const nm of seenInKey.values()) {
+      if (conflictedInKey.has(nm.id)) continue;
+      if (nm.freeEvidence) {
+        if (this.stateCorrupt) {
+          unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'state-corrupt', training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
+          continue;
+        }
+        if (!this.knownFreeIds.has(nm.id) && !paidIds.has(nm.id)) {
+          unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'known-limit' });
+          continue;
+        }
+        if (nm.reason === 'static-collision') {
+          staticCollisionIds.add(nm.id);
+          unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'static-collision', training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
+          continue;
+        }
+      }
+      if (nm.priceState === 'paid' || nm.priceState === 'subscription') {
+        paidIds.add(nm.id);
+        unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: nm.reason, training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions });
+        continue;
+      }
+      if (nm.ok) {
+        const rec = { ...nm, fetchedAt: now, eligGen: genAt };
+        const pkey = `${k.id}|${nm.id}`;
+        const oldP = this.probeCache.get(pkey);
+        if (oldP && (oldP.metaSig !== nm.metaSig || oldP.eligGen !== genAt)) this.probeCache.delete(pkey);
+        records.set(nm.id, rec);
+      } else {
+        unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: nm.reason, training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
+      }
+    }
+    return { records, unavailable, freeIds, paidIds, staticCollisionIds, catalogAt: now, gen: genAt };
+  }
+
+  async refreshCatalog({ reason = 'timer' } = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled || this.stopped) return { ok: false, reason: 'disabled' };
+    if (this.refreshBusy) { this.refreshPending = true; return { ok: true, coalesced: true }; }
+    const go = this.getGoEndpoint();
+    const keys = this._activeKeys();
+    if (!go || !keys.length) {
+      this.snapshot = this._emptySnapshot('blocked', 'no-go-endpoint');
+      return { ok: false, reason: 'no-go-endpoint' };
+    }
+    this.refreshBusy = true;
+    const myConfigEpoch = this.configEpoch;
+    const myKeyEpoch = this.keyEpoch;
+    const ac = new AbortController();
+    this.refreshAbort = ac;
+    const isStale = () => this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || ac.signal.aborted;
+    let nextDelayMs = cfg.refresh_minutes * MIN;
+    let lastErrorCode = '';
+    try {
+      const denySet = new Set((cfg.deny || []).map(x => x.toLowerCase()));
+      let anySuccess = false;
+      let minRetryAfterMs = 0;
+      for (const k of keys) {
+        if (isStale()) return { ok: false, stale: true };
+        const genAt = this._keyGen(k.id);
+        const now = this.now();
+        const url = go.url.origin + '/inference/go/v1/models';
+        const res = await this.transport.requestSmall(go, {
+          method: 'GET',
+          path: url,
+          headers: { authorization: 'Bearer ' + k.key, 'accept-encoding': 'identity', 'user-agent': `relay-hub/${this.build}` },
+          timeoutMs: 5000,
+          signal: ac.signal,
+          admitted: () => this.isAdmitted(),
+          maxBytes: CATALOG_MAX_BYTES,
+          truncate: false,
+          detailed: true,
+        });
+        if (isStale()) return { ok: false, stale: true };
+        if (this._keyGen(k.id) !== genAt) continue; // 期间被撤权 / key 变换：旧 GET 不能恢复资格
+        if (!res || res.error || res.blocked) {
+          lastErrorCode = res?.blocked ? 'admission-blocked' : (res?.error || 'network');
+          continue;
+        }
+        if (res.status === 401 || res.status === 403) {
+          lastErrorCode = `catalog-${res.status}`;
+          this._revokeKey(k.id, `catalog-${res.status}`, { publish: true });
+          continue;
+        }
+        if (res.status === 429) {
+          const ra = res.headers?.['retry-after'];
+          let raMs = 60000;
+          if (ra) {
+            if (/^\d+$/.test(String(ra).trim())) raMs = Math.max(1000, Number(ra) * 1000);
+            else { const t = Date.parse(String(ra)); if (Number.isFinite(t)) raMs = Math.max(1000, t - this.now()); }
+          }
+          minRetryAfterMs = Math.max(minRetryAfterMs, raMs);
+          this.catalogCooldownUntil = Math.max(this.catalogCooldownUntil, this.now() + raMs);
+          lastErrorCode = 'catalog-429';
+          continue;
+        }
+        if (res.status !== 200) { lastErrorCode = `catalog-${res.status}`; continue; }
+        const parsed = parseCatalog(res.text);
+        if (!parsed.ok) { lastErrorCode = parsed.error; continue; }
+        anySuccess = true;
+        this.lastCatalogOkAt = now;
+        const processed = this._processKeyCatalog(k, parsed.data, { now, cfg, denySet, genAt });
+        this.keyBlocked.delete(k.id);
+        const oldKs = this.keyState.get(k.id);
+        if (oldKs) for (const oldId of oldKs.records.keys()) if (!processed.records.has(oldId)) this.probeCache.delete(`${k.id}|${oldId}`);
+        this.keyState.set(k.id, processed);
+      }
+      if (isStale()) return { ok: false, stale: true };
+      // 新发现的免费 ID 必须串行原子落盘成功后才能发布
+      const saved = await this._flushPendingState();
+      if (isStale()) return { ok: false, stale: true };
+      this._recomputeEvidence();
+      const now2 = this.now();
+      if (anySuccess) {
+        this.failCount = 0;
+        nextDelayMs = Math.max(minRetryAfterMs, cfg.refresh_minutes * MIN);
+      } else {
+        this.failCount++;
+        const backoffMin = RETRY_BACKOFF_MIN[Math.min(this.failCount - 1, RETRY_BACKOFF_MIN.length - 1)];
+        nextDelayMs = Math.max(minRetryAfterMs, backoffMin * MIN);
+      }
+      this._publishCurrent({ now: now2, lastErrorCode: anySuccess ? '' : (lastErrorCode || 'refresh-failed'), fetchedAt: anySuccess ? now2 : (this.lastCatalogOkAt || this.snapshot.fetchedAt) });
+      if (anySuccess) {
+        await this._runProbeRound(myConfigEpoch, myKeyEpoch, ac.signal);
+        if (!isStale() && !saved) {
+          const hasPending = [...this.knownFreeIds].some(id => !this.persistedFreeIds.has(id));
+          if (hasPending) nextDelayMs = Math.min(nextDelayMs, MIN);
+        }
+      } else if (!saved) {
+        nextDelayMs = Math.min(nextDelayMs, MIN);
+      }
+      return { ok: anySuccess, generation: this.generation, reason, lastErrorCode };
+    } finally {
+      if (this.refreshAbort === ac) this.refreshAbort = null;
+      this.refreshBusy = false;
+      if (this.refreshPending && !this.stopped) {
+        this.refreshPending = false;
+        this._scheduleRefresh(0);
+      } else if (!this.stopped && (this.getConfig() || GO_FREE_DEFAULTS).enabled) {
+        this._scheduleRefresh(nextDelayMs);
+      }
+    }
+  }
+
+  enqueuePinnedProbe(id, keyId = '') {
+    const keys = keyId ? this._activeKeys().filter(k => k.id === keyId) : this._activeKeys();
+    for (const k of keys) {
+      if (this.keyBlocked.has(k.id)) continue;
+      const km = `${k.id}|${id}`;
+      if (!this.snapshot.byKeyModel.has(km)) continue;
+      if (!this.manualProbeQueue.some(x => x.keyId === k.id && x.id === id)) {
+        this.manualProbeQueue.push({ keyId: k.id, id });
+      }
+    }
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (this.started && cfg.enabled && !this.probeInFlight && !this.refreshBusy) {
+      void this._runProbeRound(this.configEpoch, this.keyEpoch, null).catch(() => {});
+    }
+  }
+
+  async _runProbeRound(myConfigEpoch, myKeyEpoch, signal) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled || this.stopped || this.stateCorrupt || cfg.probe_daily_limit <= 0) return;
+    if (this.probeInFlight) return;
+    this.probeInFlight = true;
+    const isStale = () => this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted || !(this.getConfig()?.enabled);
+    try {
+      const now = this.now();
+      const benchmarks = this.getBenchmarks();
+      const byKM = this.snapshot.byKeyModel;
+      if (!byKM.size) return;
+
+      // 组织按模型预评分（H=10 占位，假定工具通过）
+      const modelEntries = new Map();
+      for (const rec of byKM.values()) {
+        if (this.keyBlocked.has(rec.keyId)) continue;
+        if (rec.eligGen !== undefined && rec.eligGen !== this._keyGen(rec.keyId)) continue;
+        const pre = scoreCandidate(rec, this._getHealth(rec.id), cfg, benchmarks, now, { assumeToolVerified: true, initialHealthPlaceholder: true });
+        if (!modelEntries.has(rec.id)) modelEntries.set(rec.id, []);
+        modelEntries.get(rec.id).push({ rec, pre });
+      }
+      const orderedModels = [...modelEntries.entries()].map(([id, list]) => {
+        list.sort((a, b) => compareRanked({ ...a.rec, score: a.pre }, { ...b.rec, score: b.pre }));
+        return { id, list, pre: list[0].pre };
+      }).sort((a, b) => compareRanked({ id: a.id, caps: a.list[0].rec.caps, score: a.pre }, { id: b.id, caps: b.list[0].rec.caps, score: b.pre }));
+
+      const probedThisRound = new Set();
+      const maxProbes = 2 * cfg.probe_top + 1;
+      let usedThisRound = 0, okDistinct = 0;
+
+      // 优先处理显式点名排队的受控探针
+      while (this.manualProbeQueue.length && usedThisRound < maxProbes && !isStale()) {
+        const req = this.manualProbeQueue.shift();
+        const km = `${req.keyId}|${req.id}`;
+        const rec = byKM.get(km);
+        if (!rec || probedThisRound.has(km) || this.keyBlocked.has(req.keyId)) continue;
+        probedThisRound.add(km);
+        usedThisRound++;
+        await this._probeOne(rec, signal, myConfigEpoch, myKeyEpoch);
+      }
+
+      // 前 probe_top 个模型（失败时按预分补位，直至达到 probe_top 个可用或本轮上限）
+      for (const m of orderedModels) {
+        if (isStale() || okDistinct >= cfg.probe_top || usedThisRound >= maxProbes) break;
+        const primaryRec = m.list[0].rec;
+        const km = `${primaryRec.keyId}|${primaryRec.id}`;
+        const keyGen = this._keyGen(primaryRec.keyId);
+        const existing = this.probeCache.get(km);
+        if (existing && existing.ok && existing.metaSig === primaryRec.metaSig && (existing.eligGen === undefined || existing.eligGen === keyGen) && existing.expiresAt > this.now()) {
+          okDistinct++;
+          continue;
+        }
+        if (probedThisRound.has(km)) continue;
+        probedThisRound.add(km);
+        usedThisRound++;
+        const ok = await this._probeOne(primaryRec, signal, myConfigEpoch, myKeyEpoch);
+        if (ok) okDistinct++;
+      }
+
+      // 轮转位：池外余项（以及多 key 附加资格）选 1 个，先未探，后按最久未探、ID 升序
+      if (!isStale() && usedThisRound < maxProbes) {
+        const rest = [];
+        for (const rec of byKM.values()) {
+          if (this.keyBlocked.has(rec.keyId)) continue;
+          const km = `${rec.keyId}|${rec.id}`;
+          if (probedThisRound.has(km)) continue;
+          const p = this.probeCache.get(km);
+          if (p && p.ok && p.metaSig === rec.metaSig && p.expiresAt > this.now() + 2 * 3600e3) continue;
+          rest.push(rec);
+        }
+        rest.sort((a, b) => {
+          const ta = this.lastProbeTime.get(`${a.keyId}|${a.id}`) || 0;
+          const tb = this.lastProbeTime.get(`${b.keyId}|${b.id}`) || 0;
+          if (ta !== tb) return ta - tb;
+          return a.id.localeCompare(b.id) || a.keyId.localeCompare(b.keyId);
+        });
+        if (rest.length) {
+          const r = rest[0];
+          probedThisRound.add(`${r.keyId}|${r.id}`);
+          await this._probeOne(r, signal, myConfigEpoch, myKeyEpoch);
+        }
+      }
+      if (!isStale()) this._recomputeScores();
+    } finally {
+      this.probeInFlight = false;
+    }
+  }
+
+  async _probeOne(rec, signal, myConfigEpoch, myKeyEpoch) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const go = this.getGoEndpoint();
+    if (!cfg.enabled || !go || this.stateCorrupt) return false;
+    const keyObj = this._activeKeys().find(k => k.id === rec.keyId);
+    if (!keyObj || this.keyBlocked.has(rec.keyId)) return false;
+    const keyGen = this._keyGen(rec.keyId);
+    if (rec.eligGen !== undefined && rec.eligGen !== keyGen) return false;
+    const ks = this.keyState.get(rec.keyId);
+    const curRec = ks?.records.get(rec.id);
+    if (!curRec || curRec.metaSig !== rec.metaSig) return false;
+    if (!this.isAdmitted()) return false;
+    // 无空槽或有排队用户时延后，不抢占用户流量
+    if (Number.isFinite(go.limit) && (go.inFlight >= go.limit || go.queue.size > 0)) return false;
+
+    const now0 = this.now();
+    this._syncUtcDay(now0);
+    if (this.probeUsed >= cfg.probe_daily_limit) return false;
+
+    const sinceLast = this.lastProbeAt ? now0 - this.lastProbeAt : Infinity;
+    if (this.probeSpacingMs > 0 && sinceLast < this.probeSpacingMs) {
+      await this.transport.sleep(this.probeSpacingMs - sinceLast, signal);
+    }
+    if (this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted) return false;
+    if (!this.isAdmitted() || this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen) return false;
+
+    // 原子预占预算（发送前落盘计数，失败也记账）
+    this._syncUtcDay(this.now());
+    if (this.probeUsed >= cfg.probe_daily_limit) return false;
+    this.probeUsed++;
+    this.lastProbeAt = this.now();
+    const km = `${rec.keyId}|${rec.id}`;
+    this.lastProbeTime.set(km, this.lastProbeAt);
+    await this._persistState();
+    if (this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted || !(this.getConfig()?.enabled)) return false;
+    if (!this.isAdmitted() || this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen) return false;
+
+    const preHealth = this._getHealth(rec.id, keyObj);
+    const preCoolGen = preHealth.coolGen;
+    const startAt = this.now();
+    const body = Buffer.from(JSON.stringify({ model: rec.wireId, ...PROBE_BODY_TEMPLATE }));
+    const ac = new AbortController();
+    const onParentAbort = () => ac.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+    const absTimer = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
+    absTimer.unref?.();
+    let ttftTimer = setTimeout(() => ac.abort(), PROBE_TTFT_TIMEOUT_MS);
+    ttftTimer.unref?.();
+    let ok = false, reason = 'failed', ttftMs = 0, status = 0;
+    try {
+      const { req, res } = await this.transport.send(go, {
+        method: 'POST',
+        path: '/v1/messages',
+        headers: {
+          authorization: 'Bearer ' + keyObj.key,
+          'content-type': 'application/json',
+          'anthropic-version': '2023-06-01',
+          'user-agent': `relay-hub/${this.build}`,
+          'accept-encoding': 'identity',
+        },
+        clientHeaders: { 'content-type': 'application/json' },
+        body,
+        signal: ac.signal,
+        admitted: () => this.isAdmitted() && (this.getConfig()?.enabled === true) && !this.keyBlocked.has(rec.keyId) && this._keyGen(rec.keyId) === keyGen,
+      });
+      status = res.statusCode;
+      if (res.statusCode !== 200) {
+        res.resume();
+        reason = `http-${res.statusCode}`;
+        try { req.destroy(); } catch { /* ignore */ }
+      } else {
+        const parser = createProbeStreamParser(startAt, this.now);
+        let bytes = 0;
+        await new Promise((resolve, reject) => {
+          res.on('data', chunk => {
+            bytes += chunk.length;
+            if (bytes > PROBE_MAX_BYTES) { reason = 'too-large'; res.destroy(); return reject(Error('too-large')); }
+            parser.push(chunk);
+            if (ttftTimer && parser.hasTtft()) { clearTimeout(ttftTimer); ttftTimer = null; }
+          });
+          res.on('end', resolve);
+          res.on('error', reject);
+          res.on('aborted', () => reject(Error('aborted')));
+        });
+        const out = parser.finish();
+        ok = out.ok;
+        reason = out.reason;
+        ttftMs = out.ttftMs;
+      }
+    } catch (e) {
+      reason = ac.signal.aborted ? 'timeout' : (e?.code || e?.message || 'error');
+    } finally {
+      clearTimeout(absTimer);
+      if (ttftTimer) clearTimeout(ttftTimer);
+      signal?.removeEventListener('abort', onParentAbort);
+    }
+    // 旧探针 / 撤权 / 配置变化 / 元数据变化：结果作废，不得恢复资格
+    if (this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted || !(this.getConfig()?.enabled)) return false;
+    if (this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen || this.stateCorrupt) return false;
+    const nowKs = this.keyState.get(rec.keyId);
+    const nowRec = nowKs?.records.get(rec.id);
+    if (!nowRec || nowRec.metaSig !== rec.metaSig || nowRec.fetchedAt !== rec.fetchedAt) return false;
+    if (status === 429 || status >= 500) this.recordSample(rec.id, keyObj, false, 0, status === 429 ? 60000 : 15000, { kind: status === 429 ? 'rate-limit' : 'transient' });
+    else if (ok) this.recordSample(rec.id, keyObj, true, ttftMs, 0, { coolGen: preCoolGen });
+    const endAt = this.now();
+    const exp = rec.expiresAt ? Math.min(endAt + PROBE_TTL_MS, rec.expiresAt) : endAt + PROBE_TTL_MS;
+    this.probeCache.set(km, { ok, probeAt: endAt, expiresAt: exp, metaSig: rec.metaSig, eligGen: keyGen, reason });
+    return ok;
+  }
+
+  peekCooling(id, keyObj = null, now = this.now()) {
+    const h = this._getHealth(id, keyObj);
+    if (h.coolUntil > now) return { ok: false, waitMs: Math.max(1, h.coolUntil - now), coolUntil: h.coolUntil };
+    if (h.coolUntil > 0 && h.halfOpen) return { ok: false, waitMs: 1000, coolUntil: h.coolUntil, halfOpen: true };
+    return { ok: true, halfOpen: false };
+  }
+
+  claimCooling(id, keyObj = null, now = this.now(), holder = null) {
+    const h = this._getHealth(id, keyObj);
+    if (holder && h.halfOpen && h.halfOpenOwner === holder && holder.coolGen === h.coolGen) return { ok: true, halfOpen: true, token: holder };
+    if (h.coolUntil <= now) {
+      if (h.coolUntil > 0 && h.halfOpen) return { ok: false, waitMs: 1000, coolUntil: h.coolUntil, halfOpen: true };
+      if (h.coolUntil > 0) {
+        const token = { model: id, keyId: keyObj?.id || '', keyObj, coolGen: h.coolGen, released: false };
+        h.halfOpen = true; h.halfOpenOwner = token;
+        return { ok: true, halfOpen: true, token };
+      }
+      return { ok: true, halfOpen: false, token: null };
+    }
+    return { ok: false, waitMs: Math.max(1, h.coolUntil - now), coolUntil: h.coolUntil };
+  }
+
+  releaseHalfOpen(id, keyObj = null, token = null) {
+    if (token && typeof token === 'object') {
+      token.released = true;
+      const h = this._getHealth(id, keyObj || token.keyObj || null);
+      if (h.halfOpenOwner === token) { h.halfOpen = false; h.halfOpenOwner = null; }
+      return;
+    }
+    const h = this._getHealth(id, keyObj);
+    h.halfOpen = false; h.halfOpenOwner = null;
+  }
+
+  recordSample(id, keyObj, ok, ttftMs = 0, coolMs = 0, opts = {}) {
+    const now = this.now();
+    const h = this._getHealth(id, keyObj);
+    const token = opts.token || null;
+    const gen = opts.coolGen !== undefined ? opts.coolGen : (token ? token.coolGen : undefined);
+    if (ok) {
+      if (gen === undefined || h.coolGen === gen) {
+        h.consecFails = 0;
+        h.coolUntil = 0;
+        h.coolKind = '';
+      }
+      if (token && h.halfOpenOwner === token) { h.halfOpen = false; h.halfOpenOwner = null; }
+      if (token) token.released = true;
+      h.samples.push({ at: now, ok: true, ttftMs: Math.max(0, Number(ttftMs) || 0) });
+    } else {
+      h.consecFails++;
+      const dur = coolMs > 0 ? coolMs : Math.min(MAX_COOL_MS, BASE_COOL_MS * (2 ** Math.max(0, h.consecFails - 1)));
+      h.coolUntil = Math.max(h.coolUntil, now + dur);
+      h.coolGen++;
+      h.coolKind = opts.kind || 'transient';
+      if (token) token.released = true;
+      h.halfOpen = false; h.halfOpenOwner = null;
+      h.samples.push({ at: now, ok: false, ttftMs: 0 });
+    }
+    if (h.samples.length > HEALTH_SAMPLES_MAX * 2) h.samples.splice(0, h.samples.length - HEALTH_SAMPLES_MAX * 2);
+    this._recomputeScores();
+  }
+
+  revokeModel(id, keyId = '', reason = 'revoked') {
+    for (const [kid, ks] of this.keyState) {
+      if (keyId && kid !== keyId) continue;
+      if (ks.records.delete(id)) {
+        ks.unavailable.push({ id, wireId: id, keyId: kid, reason });
+        this.probeCache.delete(`${kid}|${id}`);
+      }
+    }
+    this._recomputeEvidence();
+    this._publishCurrent({ now: this.now(), lastErrorCode: this.snapshot.lastErrorCode });
+  }
+
+  clearKeyEligibility(keyId) {
+    this._revokeKey(keyId, 'key-401', { publish: true });
+  }
+
+  nestedFreeStatus(binding, ctx = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled) return { ok: false, reason: 'disabled' };
+    if (!binding || !binding.model) return { ok: false, reason: 'missing' };
+    const active = this._activeKeys();
+    if (active.length && active.every(k => this.keyBlocked.has(k.id))) return { ok: false, reason: 'catalog', catalogBlocked: true };
+    const now = this.now();
+    if (this.collisionIds.has(binding.model)) return { ok: false, reason: 'conflict' };
+    const entry = this.snapshot.byModel.get(binding.model);
+    if (!entry) return { ok: false, reason: 'ineligible' };
+    const activeMap = new Map(active.map(k => [k.id, k]));
+    const live = this._liveModelEntry(entry, now, cfg, activeMap);
+    if (!live) return { ok: false, reason: 'expired' };
+    const compatible = this._compatibleEntries(live, binding.model, {
+      history: ctx.history || null,
+      policy: ctx.policy || 'aggressive',
+      estimate: ctx.estimate === undefined ? 0 : ctx.estimate,
+      maxTokens: ctx.maxTokens || 0,
+      needs: ctx.needs || {},
+      toolChoice: ctx.toolChoice || '',
+      imageMimes: ctx.imageMimes || [],
+      midLoop: !!ctx.midLoop,
+      fromModel: binding.model,
+      fromCaps: null,
+      sameModelMid: true,
+    });
+    if (!compatible.length) {
+      const hasKey = live.keyEntries.some(e => activeMap.has(e.keyId));
+      return { ok: false, reason: hasKey ? 'incompatible' : 'no-key' };
+    }
+    return { ok: true, entry: live };
+  }
+
+  _compatibleEntries(live, modelId, compat) {
+    if (!compat.history) return live.keyEntries;
+    const out = [];
+    for (const e of live.keyEntries) {
+      const fromCaps = compat.fromCaps || e.caps;
+      const v = validateSwitch({
+        to: { logicalModel: modelId, providerId: GO_PROVIDER, caps: e.caps },
+        from: { logicalModel: compat.fromModel || modelId, providerId: GO_PROVIDER, caps: fromCaps },
+        policy: compat.policy, forced: false,
+        midLoop: !!compat.midLoop && !(compat.sameModelMid && compat.fromModel === modelId),
+        estimate: compat.estimate, maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice,
+        imageMimes: compat.imageMimes,
+      });
+      if (v.ok) out.push(e);
+    }
+    return out;
+  }
+
+  keyUsableForTarget(target, keyObj, now = this.now()) {
+    if (!target || !target.isGoFree || !keyObj) return false;
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled) return false;
+    if (this.keyBlocked.has(keyObj.id)) return false;
+    const rec = this.snapshot.byKeyModel.get(`${keyObj.id}|${target.logicalModel}`);
+    if (!rec || rec.eligGen !== this._keyGen(keyObj.id)) return false;
+    const live = this._liveProbeRec(rec, now, cfg);
+    if (!live) return false;
+    if (target.compat && target.compat.history) {
+      const v = validateSwitch({
+        to: { logicalModel: target.logicalModel, providerId: GO_PROVIDER, caps: live.caps },
+        from: { logicalModel: target.compat.fromModel || target.logicalModel, providerId: GO_PROVIDER, caps: target.compat.fromCaps || live.caps },
+        policy: target.compat.policy, forced: false,
+        midLoop: !!target.compat.midLoop && !(target.compat.sameModelMid && target.compat.fromModel === target.logicalModel),
+        estimate: target.compat.estimate, maxTokens: target.compat.maxTokens, needs: target.compat.needs, toolChoice: target.compat.toolChoice,
+        imageMimes: target.compat.imageMimes,
+      });
+      if (!v.ok) return false;
+    }
+    return true;
+  }
+
+  admitAttempt(target, keyId, keyObj, now = this.now(), opts = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    if (!cfg.enabled) return { ok: false, reason: 'go-free-disabled', status: 503, code: 'go-free-disabled' };
+    if (!target || !target.isGoFree) return { ok: true, token: null, halfOpen: false };
+    if (opts.pinnedId && target.logicalModel !== opts.pinnedId) return { ok: false, reason: 'go-free-pinned-mismatch', status: 403, code: 'go-free-pinned-mismatch' };
+    const attempted = opts.attemptedFreeIds;
+    if (attempted && attempted.has(target.logicalModel) && opts.allowAttempt !== true) return { ok: false, reason: 'go-free-already-attempted', status: 403, code: 'go-free-already-attempted' };
+    if (this.collisionIds.has(target.logicalModel)) return { ok: false, reason: 'go-free-conflict', status: 403, code: 'go-free-conflict' };
+    const active = this._activeKeys();
+    if (!active.length) return { ok: false, reason: 'go-free-empty', status: 503, code: 'go-free-empty' };
+    if (active.every(k => this.keyBlocked.has(k.id))) return { ok: false, reason: 'go-free-catalog', status: 503, code: 'go-free-catalog', catalogBlocked: true };
+    if (this.lastCatalogOkAt === 0 && this.snapshot.fetchedAt === 0) return { ok: false, reason: 'go-free-catalog', status: 503, code: 'go-free-catalog' };
+    if (this.keyBlocked.has(keyId)) return { ok: false, reason: 'go-free-revoked', status: 503, code: 'go-free-revoked' };
+    const keyGen = this._keyGen(keyId);
+    const rec = this.snapshot.byKeyModel.get(`${keyId}|${target.logicalModel}`);
+    if (!rec || rec.eligGen !== keyGen) return { ok: false, reason: 'go-free-revoked', status: 403, code: 'go-free-revoked' };
+    const denySet = new Set((cfg.deny || []).map(x => x.toLowerCase()));
+    if (denySet.has(target.logicalModel)) return { ok: false, reason: 'go-free-denied', status: 403, code: 'go-free-denied' };
+    if (!cfg.allow_training && rec.training !== false) return { ok: false, reason: 'go-free-training-disallowed', status: 403, code: 'go-free-training-disallowed' };
+    const p = this.probeCache.get(`${keyId}|${target.logicalModel}`);
+    if (!p || !p.ok || p.metaSig !== rec.metaSig || (p.eligGen !== undefined && p.eligGen !== keyGen)) return { ok: false, reason: 'go-free-unverified', status: 503, code: 'go-free-unverified' };
+    const usableUntil = this._usableUntil(rec, p, cfg);
+    if (now >= usableUntil) return { ok: false, reason: 'go-free-expired', status: 503, code: 'go-free-expired' };
+    const liveCaps = this._effectiveCaps(rec, p);
+    const compat = target.compat;
+    if (compat && compat.history) {
+      const v = validateSwitch({
+        to: { logicalModel: target.logicalModel, providerId: GO_PROVIDER, caps: liveCaps },
+        from: { logicalModel: compat.fromModel || target.logicalModel, providerId: GO_PROVIDER, caps: compat.fromCaps || liveCaps },
+        policy: compat.policy, forced: false,
+        midLoop: !!compat.midLoop && !(compat.sameModelMid && compat.fromModel === target.logicalModel),
+        estimate: compat.estimate, maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice,
+        imageMimes: compat.imageMimes,
+      });
+      if (!v.ok) return { ok: false, reason: 'go-free-incompatible', status: 400, code: 'go-free-incompatible' };
+    }
+    const h = this._getHealth(target.logicalModel, keyObj);
+    if (opts.count) {
+      const peek = this.peekCooling(target.logicalModel, keyObj, now);
+      if (!peek.ok) return { ok: false, reason: 'go-free-cooling', status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil((peek.waitMs || 1000) / 1000)), halfOpen: false, coolGen: h.coolGen };
+      return { ok: true, token: null, halfOpen: false, coolGen: h.coolGen };
+    }
+    const claim = this.claimCooling(target.logicalModel, keyObj, now, opts.holder || null);
+    if (!claim.ok) return { ok: false, reason: 'go-free-cooling', status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil((claim.waitMs || 1000) / 1000)), halfOpen: false, coolGen: h.coolGen };
+    return { ok: true, token: claim.token, halfOpen: !!claim.halfOpen, coolGen: claim.token ? claim.token.coolGen : h.coolGen };
+  }
+
+  // 兼容旧调用：返回 '' 或拒绝原因
+  checkFinalAdmission(target, keyId, now = this.now(), opts = {}) {
+    const r = this.admitAttempt(target, keyId, opts.keyObj || null, now, { pinnedId: opts.pinnedId || '', attemptedFreeIds: opts.attemptedFreeIds || null, allowAttempt: !!opts.allowAttempt, count: false });
+    return r.ok ? '' : r.reason;
+  }
+
+  buildFreeSegment({
+    mode = 'pool',
+    pinnedId = '',
+    entry = 'direct',
+    history = null,
+    calib = null,
+    policy = 'aggressive',
+    binding = null,
+    fromCaps = null,
+    attemptedFreeIds = null,
+    now = this.now(),
+    count = false,
+  } = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const snap = this.snapshot;
+    const segmentId = `gf-${++this.segmentSeq}`;
+    const result = {
+      segmentId, mode, entry, generation: snap.generation, units: [], skipped: {}, cooling: [], reject: null,
+      unverifiedExists: false, eligibleCount: 0, stop: false,
+    };
+    const bumpSkip = r => { result.skipped[r] = (result.skipped[r] || 0) + 1; };
+    if (!cfg.enabled) {
+      result.reject = { status: 503, code: 'go-free-disabled', message: 'OpenCode Go free pool is disabled.' };
+      return result;
+    }
+    const go = this.getGoEndpoint();
+    const activeKeys = this._activeKeys();
+    if (!go || !activeKeys.length) {
+      result.reject = { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go key is available.' };
+      return result;
+    }
+    if (activeKeys.every(k => this.keyBlocked.has(k.id))) {
+      result.stop = true;
+      result.reject = { status: 503, code: 'go-free-catalog', message: 'OpenCode Go catalog authorization was rejected for all keys.' };
+      return result;
+    }
+    if (snap.fetchedAt === 0 && this.lastCatalogOkAt === 0) {
+      result.reject = { status: 503, code: 'go-free-catalog', message: 'OpenCode Go free catalog is unavailable or expired.' };
+      return result;
+    }
+    const denySet = new Set((cfg.deny || []).map(x => x.toLowerCase()));
+    const midLoop = !count && !!history && !history.safe;
+    const activeMap = new Map(activeKeys.map(k => [k.id, k]));
+    const activeIds = new Set(activeMap.keys());
+    const liveRanked = this._liveRanked(now, cfg, activeMap);
+    const needs = history ? historyNeeds(history) : {};
+    const imageMimes = history ? (history.imageMimes || []) : [];
+    const estimate = history ? estimateContext(history, calib) : 0;
+    const maxTokens = history ? (history.maxTokens || 0) : 0;
+    const toolChoice = history ? (history.toolChoice || '') : '';
+    const makeCompat = (modelId) => {
+      const sameModelMid = midLoop && binding?.model === modelId;
+      return {
+        history: !!history, policy, estimate, maxTokens, needs, toolChoice, imageMimes,
+        fromModel: binding?.model || modelId, fromCaps: fromCaps || null,
+        midLoop: midLoop && !sameModelMid, sameModelMid,
+      };
+    };
+    const coolingState = (modelId, entries) => {
+      const okEntries = [], cooled = [];
+      for (const e of entries) {
+        const keyObj = activeMap.get(e.keyId);
+        const h = this._getHealth(modelId, keyObj);
+        const peek = this.peekCooling(modelId, keyObj, now);
+        if (peek.ok) okEntries.push(e);
+        else cooled.push({ id: modelId, keyId: e.keyId, coolUntil: h.coolUntil || now + 1000, coolKind: h.coolKind || '' });
+      }
+      return { okEntries, cooled };
+    };
+    const copyUnit = (u, i) => ({
+      segmentId, innerIndex: i, actualId: u.actualId, wireModel: u.wireModel, providerId: GO_PROVIDER, adapterId: 'anthropic', keyPoolRef: GO_PROVIDER,
+      caps: u.caps, eligibleKeyIds: new Set(u.eligibleKeyIds), generation: snap.generation, isGoFree: true, halfOpen: false, halfOpenKeyObj: null, compat: u.compat,
+    });
+
+    if (mode === 'pinned') {
+      if (denySet.has(pinnedId) || this.collisionIds.has(pinnedId)) {
+        result.reject = { status: 403, code: this.collisionIds.has(pinnedId) ? 'go-free-collision' : 'go-free-forbidden', message: `Model ${pinnedId} is restricted.` };
+        return result;
+      }
+      const entryModel = snap.byModel.get(pinnedId);
+      const live = entryModel ? this._liveModelEntry(entryModel, now, cfg, activeMap) : null;
+      if (!live) {
+        const unavailForId = snap.unavailable.filter(u => u.id === pinnedId);
+        if (entryModel) {
+          let timeExpired = false;
+          for (const r of entryModel.keyEntries || []) {
+            const p = this.probeCache.get(`${r.keyId}|${r.id}`);
+            const ok = !!(p && p.ok && p.metaSig === r.metaSig && (p.eligGen === undefined || p.eligGen === this._keyGen(r.keyId)));
+            if (ok && now >= this._usableUntil(r, p, cfg)) { timeExpired = true; break; }
+          }
+          result.reject = (timeExpired || unavailForId.some(u => u.reason === 'expired'))
+            ? { status: 503, code: 'go-free-expired', message: `Model ${pinnedId} free qualification has expired.` }
+            : { status: 403, code: 'go-free-key-unavailable', message: `No active eligible key for ${pinnedId}.` };
+          return result;
+        }
+        const forbidden = unavailForId.find(u => ['paid', 'subscription-usage', 'region-blocked', 'native-only', 'training-disallowed', 'training-unknown', 'conflict', 'denied', 'model-forbidden', 'static-collision'].includes(u.reason));
+        if (forbidden) {
+          result.reject = { status: 403, code: forbidden.reason === 'static-collision' ? 'go-free-collision' : forbidden.reason, message: `Model ${pinnedId} is not eligible (${forbidden.reason}).` };
+          return result;
+        }
+        const unverified = unavailForId.find(u => u.reason === 'unverified' || String(u.reason).startsWith('probe-failed'));
+        if (unverified) {
+          this.enqueuePinnedProbe(pinnedId);
+          result.reject = { status: 503, code: 'go-free-unverified', message: `Model ${pinnedId} is not yet probe-verified.` };
+          return result;
+        }
+        result.reject = { status: 404, code: 'go-free-unknown', message: `Model ${pinnedId} is not available in the OpenCode Go free catalog.` };
+        return result;
+      }
+      if (count && live.caps?.count_tokens !== true) {
+        result.reject = { status: 501, code: 'count-tokens', message: `${pinnedId} count_tokens is not verified.` };
+        return result;
+      }
+      const compat = makeCompat(pinnedId);
+      let compatible = count ? live.keyEntries : this._compatibleEntries(live, pinnedId, compat);
+      if (!compatible.length) {
+        result.reject = { status: 400, code: 'go-free-incompatible', message: `Model ${pinnedId} does not support this request.` };
+        return result;
+      }
+      const cool = coolingState(pinnedId, compatible);
+      if (!cool.okEntries.length) {
+        const earliest = Math.min(...cool.cooled.map(c => c.coolUntil));
+        const waitMs = Math.max(1, earliest - now);
+        result.reject = { status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil(waitMs / 1000)), message: `Model ${pinnedId} is cooling down.` };
+        return result;
+      }
+      const best = cool.okEntries[0];
+      result.units.push(copyUnit({
+        actualId: pinnedId, wireModel: best.wireId, caps: best.caps, eligibleKeyIds: cool.okEntries.map(e => e.keyId), compat,
+      }, 0));
+      result.eligibleCount = 1;
+      return result;
+    }
+
+    // pool 模式：go-free 直调或嵌套节点
+    result.unverifiedExists = snap.unavailable.some(u => u.reason === 'unverified');
+    if (midLoop && entry === 'direct' && (!binding || !binding.model || !binding.trusted)) {
+      result.reject = { status: 400, code: 'history', message: 'Cannot switch mid-loop on go-free without a trusted previous model binding.' };
+      return result;
+    }
+    let ordered = liveRanked;
+    if (midLoop && binding?.model) {
+      const idx = ordered.findIndex(m => m.id === binding.model);
+      if (idx > 0) { const [bm] = ordered.splice(idx, 1); ordered.unshift(bm); }
+    }
+    if (count) {
+      const preferred = (binding?.model && ordered.find(m => m.id === binding.model)) || ordered[0];
+      if (!preferred) {
+        result.reject = { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' };
+        return result;
+      }
+      if (preferred.caps?.count_tokens !== true) {
+        result.reject = { status: 501, code: 'count-tokens', message: `${preferred.id} count_tokens is not verified.` };
+        return result;
+      }
+      const candidates = [preferred, ...ordered.filter(m => m !== preferred && m.caps?.count_tokens === true)];
+      let chosen = null;
+      for (const cand of candidates) {
+        const cool = coolingState(cand.id, cand.keyEntries);
+        if (cool.okEntries.length) { chosen = { cand, entries: cool.okEntries }; break; }
+      }
+      if (!chosen) {
+        const h0 = this._getHealth(preferred.id, activeMap.get(preferred.keyEntries[0].keyId));
+        result.reject = { status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil(Math.max(1, h0.coolUntil - now) / 1000)), message: `Model ${preferred.id} is cooling down.` };
+        return result;
+      }
+      result.units.push(copyUnit({ actualId: chosen.cand.id, wireModel: chosen.cand.wireId, caps: chosen.cand.caps, eligibleKeyIds: chosen.entries.map(e => e.keyId), compat: null }, 0));
+      result.eligibleCount = 1;
+      return result;
+    }
+
+    let innerIndex = 0, incompatCount = 0;
+    for (const m of ordered) {
+      if (attemptedFreeIds?.has(m.id)) { bumpSkip('attempted'); continue; }
+      if (denySet.has(m.id) || this.collisionIds.has(m.id)) { bumpSkip('denied'); continue; }
+      const compat = makeCompat(m.id);
+      const entries = m.keyEntries.filter(e => activeIds.has(e.keyId));
+      if (!entries.length) { bumpSkip('no-key'); continue; }
+      const compatible = history ? this._compatibleEntries({ ...m, keyEntries: entries }, m.id, compat) : entries;
+      if (!compatible.length) {
+        incompatCount++;
+        // 记录最可能的拒绝原因
+        const probeCap = entries[0].caps;
+        const v = validateSwitch({
+          to: { logicalModel: m.id, providerId: GO_PROVIDER, caps: probeCap },
+          from: { logicalModel: compat.fromModel, providerId: GO_PROVIDER, caps: compat.fromCaps || probeCap },
+          policy: compat.policy, forced: false, midLoop: compat.midLoop, estimate: compat.estimate,
+          maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice, imageMimes: compat.imageMimes,
+        });
+        bumpSkip(v.code || 'incompatible');
+        continue;
+      }
+      const cool = coolingState(m.id, compatible);
+      if (!cool.okEntries.length) {
+        for (const c of cool.cooled) result.cooling.push(c);
+        bumpSkip('cooling');
+        continue;
+      }
+      const best = cool.okEntries[0];
+      result.units.push(copyUnit({
+        actualId: m.id, wireModel: best.wireId, caps: best.caps, eligibleKeyIds: cool.okEntries.map(e => e.keyId), compat,
+      }, innerIndex++));
+    }
+    result.eligibleCount = result.units.length;
+    if (!result.units.length) {
+      if (result.cooling.length) {
+        const allRate = result.cooling.every(c => c.coolKind === 'rate-limit');
+        const earliest = Math.min(...result.cooling.map(c => c.coolUntil));
+        if (allRate) result.reject = { status: 429, code: 'go-free-rate-limited', retryAfterS: Math.max(1, Math.ceil((earliest - now) / 1000)), message: 'All eligible OpenCode Go free models are rate limited.' };
+        else result.reject = { status: 503, code: 'go-free-exhausted', message: 'All eligible OpenCode Go free models are temporarily unavailable.' };
+      } else if (incompatCount > 0) {
+        result.reject = { status: 400, code: 'go-free-incompatible', message: 'No eligible OpenCode Go free model matches this request.' };
+      } else {
+        result.reject = { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' };
+      }
+    }
+    return result;
+  }
+
+  recordTrace(trace) {
+    this.traces.push(trace);
+    if (this.traces.length > 50) this.traces.splice(0, this.traces.length - 50);
+  }
+
+  consumeAlert() {
+    const a = this.pendingAlert;
+    this.pendingAlert = null;
+    return a;
+  }
+
+  summary({ detail = false } = {}) {
+    const cfg = this.getConfig() || GO_FREE_DEFAULTS;
+    const snap = this.snapshot;
+    const now = this.now();
+    this._syncUtcDay(now);
+    const live = cfg.enabled ? this._liveRanked(now, cfg) : [];
+    const state = cfg.enabled ? this._computeState(live, snap.byKeyModel, 0, snap.lastErrorCode, cfg, now) : 'off';
+    const leader = live[0]?.id || null;
+    const out = {
+      enabled: !!cfg.enabled,
+      allowTraining: !!cfg.allow_training,
+      state,
+      generation: snap.generation,
+      lastRefreshAt: snap.fetchedAt ? new Date(snap.fetchedAt).toISOString() : null,
+      expiresAt: snap.expiresAt ? new Date(snap.expiresAt).toISOString() : null,
+      nextRefreshAt: this.nextRefreshAt ? new Date(this.nextRefreshAt).toISOString() : null,
+      leader,
+      eligibleCount: live.length,
+      discoveredCount: live.length + snap.unavailable.length,
+      probeUsed: this.probeUsed,
+      probeLimit: cfg.probe_daily_limit,
+      lastErrorCode: snap.lastErrorCode || (this.stateCorrupt ? 'state-corrupt' : ''),
+      refreshing: this.refreshBusy,
+      subscriptionFallback: cfg.subscription_fallback || null,
+      alert: this.pendingAlert,
+    };
+    if (detail) {
+      const candidates = [
+        ...live.slice(0, FREE_IDS_MAX).map((m, i) => {
+          const keyObj = this._activeKeys().find(k => k.id === m.keyId);
+          const h = this._getHealth(m.id, keyObj);
+          return {
+            rank: i + 1,
+            id: m.id,
+            available: true,
+            score: m.score.display,
+            scoreParts: { B: Number(m.score.B.toFixed(2)), F: Number(m.score.F.toFixed(2)), C: Number(m.score.C.toFixed(2)), H: Number(m.score.H.toFixed(2)) },
+            tier: m.score.tier,
+            tierSource: m.score.tierSource,
+            context: m.caps?.context_window || 0,
+            probeAt: m.probeAt ? new Date(m.probeAt).toISOString() : null,
+            medianTtftMs: Math.round(m.score.medianTtftMs),
+            samples: m.score.sampleCount,
+            training: m.training,
+            zdr: m.zdr,
+            limitedRegions: m.limitedRegions,
+            coolLeftS: Math.max(0, Math.ceil((h.coolUntil - now) / 1000)),
+            reason: '',
+          };
+        }),
+        ...snap.unavailable.slice(0, Math.max(0, FREE_IDS_MAX - live.length)).map(u => ({
+          rank: null,
+          id: u.id,
+          available: false,
+          score: u.score ? u.score.display : '',
+          scoreParts: u.score ? { B: Number(u.score.B.toFixed(2)), F: Number(u.score.F.toFixed(2)), C: Number(u.score.C.toFixed(2)), H: Number(u.score.H.toFixed(2)) } : null,
+          tier: u.score ? u.score.tier : null,
+          tierSource: u.score ? u.score.tierSource : '',
+          context: u.caps?.context_window || 0,
+          probeAt: null,
+          medianTtftMs: null,
+          samples: 0,
+          training: u.training ?? 'unknown',
+          zdr: u.zdr ?? null,
+          limitedRegions: !!u.limitedRegions,
+          coolLeftS: 0,
+          reason: u.reason || 'unavailable',
+        })),
+      ];
+      out.candidates = candidates;
+      out.traces = [...this.traces].reverse().slice(0, 20);
+    }
+    return out;
+  }
+}

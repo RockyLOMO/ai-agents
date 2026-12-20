@@ -15,6 +15,23 @@ export const NET_RETRYABLE = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
 export const ERR_MAX = 65536;                              // 上游错误响应最多收这么多（统计日志只用其中的有限长摘要）
 const HOP = ['transfer-encoding', 'connection', 'keep-alive', 'content-length', 'proxy-connection', 'te', 'trailer', 'upgrade'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// 发送尝试的客观状态（用于判断是否"确证未接通"）：只认 socket 是否真正连通，不靠错误码或 bytesWritten 猜。
+function newSendState() { return { created: false, connected: false, wrote: false, responseReceived: false }; }
+function attachSendState(req, state) {
+  req._relaySendState = state;
+  const mark = sock => {
+    if (!sock) return;
+    if (sock.connecting === false) state.connected = true;
+    const onConnect = () => { state.connected = true; };
+    try { sock.once('connect', onConnect); sock.once('secureConnect', onConnect); } catch { /* ignore */ }
+  };
+  if (req.socket) mark(req.socket);
+  req.on('socket', mark);
+}
+function failWithState(e, state) {
+  if (e && typeof e === 'object' && !e.sendState) e.sendState = state;
+  return e;
+}
 // 请求还没收完就回绝了（超过单请求上限 → 413、Buffer 预算不够 → 503、上传卡住 → 408）：剩下的请求体不存、只丢，这条连接保持干净。
 // ① 不能把读取停在半截、又留着连接：那样这条连接看着还在，客户端会按 keep-alive 复用它，可下一个请求一个字节都没人读，永远等不到应答
 //    （2026-12-17 test_resources C2）。② 也不能回完就去关连接：客户端还在往这条连接上写，带没读走的数据关连接是对端复位，它手里那个
@@ -187,7 +204,7 @@ export class Transport {
       check();
       headers['content-encoding'] = 'gzip';
       if (tr) { tr.bytes = body.len; tr.stream = 1; }
-      return body.send(ep, options, tr);
+      return body.send(ep, options, tr, { onCreated: o.onCreated });
     }
     const z = await this.gzipFor(ep, o.clientHeaders || headers, body);   // 上行只有约 8 Mbps：大的请求体先 gzip 再发，上传时间只有原来的几分之一
     check();
@@ -195,11 +212,17 @@ export class Transport {
     if (body.length) { headers['content-length'] = z.body.length; if (z.gz) headers['content-encoding'] = 'gzip'; }
     if (tr) { tr.bytes = body.length; tr.gzBytes = z.gz ? z.body.length : 0; }
     return new Promise((resolve, reject) => {
-      const req = ep.transport.request(options, res => resolve({ req, res }));
+      const state = newSendState();
+      let req;
+      try { req = ep.transport.request(options, res => { state.responseReceived = true; resolve({ req, res }); }); }
+      catch (e) { reject(failWithState(e, state)); return; }
+      state.created = true; attachSendState(req, state);
+      try { if (typeof o.onCreated === 'function') o.onCreated(req, state); }
+      catch (e) { try { req.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
       req.gzipped = z.gz;
       req.setTimeout(this.idleMs, () => req.destroy(new Error('upstream idle timeout')));   // 上游 socket 空闲超时：防挂死请求永久占用并发槽（长 SSE 只要一直有数据就不受影响）
-      req.on('error', reject);
-      if (z.body.length) req.write(z.body);
+      req.on('error', e => reject(failWithState(e, state)));
+      if (z.body.length) { state.wrote = true; req.write(z.body); }
       req.end();
     });
   }
@@ -314,32 +337,40 @@ export class StreamBody {
     }
     return this.buf;
   }
-  send(ep, options, tr) {
+  send(ep, options, tr, hooks = {}) {
     const t = this, level = this.t.gzip.level;
     return new Promise((resolve, reject) => {
       let settled = false, fed = false, out = 0, endOk;
+      const state = newSendState();
       const ended = new Promise(r => { endOk = r; });     // 请求体已经全部交给上游（req.end 已调用）
       const gz = zlib.createGzip({ level, writableHighWaterMark: 1 << 20 });   // 输入侧攒到 1 MB 没压完才算"上游收得慢"（默认 16 KB 比一块请求体还小，会一块一停）
-      const req = ep.transport.request(options, async res => {
-        if (settled) return;
-        if (!fed) {
-          if (res.statusCode >= 300 && !t.over) {
-            // 上游在客户端发完之前就回了错：不再往上发；这条上游连接带着半截请求体不能复用，应答被读完之后就掐掉。
-            // 错误应答不用等：调用方读完它再决定换 key / 换模型，到那时才需要完整请求体（full() 会等客户端发完）
-            t.untap();
-            const kill = () => { gz.destroy(); req.destroy(); };   // 客户端那边的应答流读完（或断了）之后 'end' / 'close' 都会来，两个都挂上保险
-            res.on('end', kill); res.on('close', kill); res.on('error', kill);
-          } else {
-            await ended; if (settled) return;            // 成功的应答不该早于请求体发完；真遇到了就等发完再交出去（这条连接之后才能干净地复用）
+      let req;
+      try {
+        req = ep.transport.request(options, async res => {
+          if (settled) return;
+          state.responseReceived = true;
+          if (!fed) {
+            if (res.statusCode >= 300 && !t.over) {
+              // 上游在客户端发完之前就回了错：不再往上发；这条上游连接带着半截请求体不能复用，应答被读完之后就掐掉。
+              // 错误应答不用等：调用方读完它再决定换 key / 换模型，到那时才需要完整请求体（full() 会等客户端发完）
+              t.untap();
+              const kill = () => { gz.destroy(); req.destroy(); };   // 客户端那边的应答流读完（或断了）之后 'end' / 'close' 都会来，两个都挂上保险
+              res.on('end', kill); res.on('close', kill); res.on('error', kill);
+            } else {
+              await ended; if (settled) return;            // 成功的应答不该早于请求体发完；真遇到了就等发完再交出去（这条连接之后才能干净地复用）
+            }
           }
-        }
-        t.untap();
-        if (tr) { tr.bytes = t.len; tr.gzBytes = out; tr.stream = 1; }
-        req.streamed = true;
-        resolve({ req, res });
-      });
-      const fail = e => { if (settled) return; settled = true; t.untap(); gz.destroy(); req.destroy(); reject(e); };
-      gz.on('data', c => { out += c.length; if (!req.destroyed && !req.write(c)) { gz.pause(); req.once('drain', () => gz.resume()); } });
+          t.untap();
+          if (tr) { tr.bytes = t.len; tr.gzBytes = out; tr.stream = 1; }
+          req.streamed = true;
+          resolve({ req, res });
+        });
+      } catch (e) { settled = true; try { gz.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
+      state.created = true; attachSendState(req, state);
+      const fail = e => { if (settled) return; settled = true; t.untap(); gz.destroy(); req.destroy(); reject(failWithState(e, state)); };
+      try { if (typeof hooks.onCreated === 'function') hooks.onCreated(req, state); }
+      catch (e) { fail(e); return; }
+      gz.on('data', c => { out += c.length; state.wrote = true; if (!req.destroyed && !req.write(c)) { gz.pause(); req.once('drain', () => gz.resume()); } });
       gz.on('end', () => { fed = true; endOk(); if (!req.destroyed) req.end(); });
       gz.on('drain', () => t.flow());
       gz.on('error', fail);                               // 压缩流出错：这次发送作废，调用方按网络错误重发

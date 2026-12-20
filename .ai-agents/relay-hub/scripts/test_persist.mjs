@@ -20,6 +20,8 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { copyBuild, buildOf } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）、读版本号：各套共用的一份方法
+import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_C, GF_GLM, GF_KIMI, GF_V } from './lib/go-free-19b-kit.mjs';
+import { waitUntil } from './lib/relay-test-kit.mjs';
 
 const BUILD = buildOf();
 const stamp = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
@@ -355,6 +357,113 @@ try {
   eq([by[idOf(X)], by[idOf(Y)], by[idOf(Z)]], [[4, 'new-api'], [10, 'opencode'], [6, 'opencode']], '10c 下一条请求各走各的：X 还在 GLM 上；Y、Z 在 Flash 上（高峰期的新会话才去 GLM，这两个不是新的；既有 Flash 会话要空闲满 10 分钟才迁）；次数都接着数');
   await save();
   eq(saved().sessions.map(x => x[0]).sort(), [digest(X), digest(Y), digest(Z)].sort(), '10d 来过请求的会话都换成了完整的键');
+
+  // ================= 19b C-08：关闭热重载 / 同端口重启 / 不同端口 / 损坏 v1 / 写失败重试 / UTC 跨日 =================
+  console.log('=== 19b C-08 免费身份状态保护 ===');
+  {
+    const fx = await createGoFreeFixture('persist-c08');
+    const nsId = 'synthetic-nonsuffix';
+    const nsItem = { ...publicFree(nsId), go: { monthly_usage: null, training: false, zdr: false, free: true } };
+    const stateDir = path.join(path.dirname(fx.persistFile), 'go-free-' + fx.port);
+    const stateFile = path.join(stateDir, 'go-free-state.v1.json');
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.catalog = [nsItem, publicFree(GF_A)];
+      await fx.boot({ waitEligible: 2 });
+      const st0 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      eq([st0.version, st0.knownFreeIds.includes(nsId), Array.isArray(st0.knownFreeIds)], [1, true, true], '19b-C-08 状态文件 v1 记录已知免费 ID（含无后缀 synthetic-nonsuffix）');
+      // 热关闭：不发现/不探测/不写盘，身份保护不丢，普通请求照常，外层链跳过关闭节点
+      const beforeMtime = fs.statSync(stateFile).mtimeMs, beforeContent = fs.readFileSync(stateFile, 'utf8');
+      fx.writeConfig({ go_free: { enabled: false } });
+      const offOk = !!(await waitUntil(async () => (await fx.health()).routing?.goFree?.enabled === false, { timeoutMs: 6000, stepMs: 80 }));
+      fx.resetHits();
+      const rOff = await fx.refresh({ force: true });
+      const rVoff = await fx.ask(GF_V), rPoff = await fx.ask(nsId), rGoff = await fx.ask(GF_GLM);
+      await delay(300);
+      eq([offOk, rOff.status, rVoff.status, rPoff.status, rGoff.status, fx.catalogHits.length, fx.probeHits.length, fx.hits.map(h => h.model), fs.readFileSync(stateFile, 'utf8') === beforeContent, fs.statSync(stateFile).mtimeMs === beforeMtime],
+        [true, 409, 503, 503, 200, 0, 0, [GF_GLM], true, true], '19b-C-08a 热关闭：禁止发现/探针/写盘，V 与受保护无后缀 ID 503，普通 GLM 正常');
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 429, body: { error: { message: '[1308] quota exhausted' } } } : undefined);
+      fx.resetHits();
+      const rChainOff = await fx.ask(GF_GLM, { session: randomUUID() });
+      eq([rChainOff.status, fx.seq()], [200, ['main/' + GF_GLM, 'main/' + GF_KIMI]], '19b-C-08b 关闭时外层链跳过免费节点，Kimi 正常兜底');
+      fx.behavior = null;
+      await fx.boot({ over: { go_free: { enabled: false } } });
+      fx.resetHits();
+      const rRestartV = await fx.ask(GF_V), rRestartP = await fx.ask(nsId), rRestartG = await fx.ask(GF_GLM);
+      eq([rRestartV.status, rRestartP.status, rRestartG.status, fx.catalogHits.length, fx.probeHits.length, fx.seq()], [503, 503, 200, 0, 0, ['main/' + GF_GLM]], '19b-C-08c 同端口关闭重启：曾识别无后缀免费 ID 仍 503，普通 GLM 正常，0 发现/探针');
+      // 不同端口首次启动：共享同一状态根目录，但端口不同不互读
+      const fx2 = await createGoFreeFixture('persist-c08-other');
+      try {
+        fx2.setClock('12:00:00', 19);
+        await fx2.boot({ over: { persist_file: fx.persistFile, go_free: { enabled: false } } });
+        fx2.resetHits();
+        const rOtherP = await fx2.ask(nsId), rOtherG = await fx2.ask(GF_GLM);
+        eq([rOtherP.status, rOtherG.status, fx2.catalogHits.length, fx2.probeHits.length, fx2.seq()], [200, 200, 0, 0, ['main/' + nsId, 'main/' + GF_GLM]], '19b-C-08d 不同端口首次启动不互读别的端口状态：无后缀 ID 未被当作受保护身份（透传主站），0 发现/0 探针');
+      } finally { await fx2.close(); }
+      // 关闭且无历史文件：不新建状态目录/文件
+      const fx3 = await createGoFreeFixture('persist-c08-new');
+      try {
+        fx3.setClock('12:00:00', 19);
+        await fx3.boot({ over: { go_free: { enabled: false } } });
+        await delay(300);
+        const dir3 = path.join(path.dirname(fx3.persistFile), 'go-free-' + fx3.port);
+        eq([fs.existsSync(dir3), fx3.catalogHits.length, fx3.probeHits.length], [false, 0, 0], '19b-C-08e 关闭且无历史文件：不新建状态目录/文件、不探测');
+      } finally { await fx3.close(); }
+      // 损坏 v1
+      const fx4 = await createGoFreeFixture('persist-c08-corrupt');
+      try {
+        fx4.setClock('12:00:00', 19);
+        const sd4 = path.join(path.dirname(fx4.persistFile), 'go-free-' + fx4.port), sf4 = path.join(sd4, 'go-free-state.v1.json');
+        fs.mkdirSync(sd4, { recursive: true }); fs.writeFileSync(sf4, '{bad v1');
+        fx4.catalog = [publicFree(GF_A)];
+        await fx4.boot({ waitEligible: null });
+        await waitUntil(async () => { const g = (await fx4.health()).routing?.goFree; return g && !g.refreshing && g.state === 'blocked'; }, { timeoutMs: 8000, stepMs: 50 });
+        fx4.resetHits();
+        const rMystery = await fx4.ask('mystery-model'), rG4 = await fx4.ask(GF_GLM), h4 = await fx4.health();
+        eq([rMystery.status, rMystery.headers.get('x-relay-proxy-reject'), rG4.status, fx4.hits.map(h => h.model), fx4.probeHits.length, h4.routing.goFree.eligibleCount, h4.routing.goFree.lastErrorCode, fs.readFileSync(sf4, 'utf8')],
+          [503, 'go-free-state-corrupt', 200, [GF_GLM], 0, 0, 'state-corrupt', '{bad v1'], '19b-C-08f 损坏 v1：明确告警、禁探针/禁新增放行、未知无后缀模型 503、已注册普通模型可用、不覆盖损坏文件');
+        fs.writeFileSync(sf4, JSON.stringify({ version: 1, knownFreeIds: [nsId], probeDayUtc: '2026-12-19', probeUsed: 2 }) + '\n');
+        await fx4.boot({ over: { go_free: { enabled: false } } });
+        fx4.resetHits();
+        const rRestored = await fx4.ask(nsId);
+        eq([rRestored.status, fx4.hits.length], [503, 0], '19b-C-08g 恢复已验证备份并重启：受保护无后缀 ID 重新被拦截');
+      } finally { await fx4.close(); }
+      // 原子写失败再成功：失败不发布，重试落盘后才准入
+      const fx5 = await createGoFreeFixture('persist-c08-writefail');
+      try {
+        fx5.setClock('12:00:00', 19);
+        const sd5 = path.join(path.dirname(fx5.persistFile), 'go-free-' + fx5.port), sf5 = path.join(sd5, 'go-free-state.v1.json'), tmpBlocker = path.join(sd5, '.syncthing.go-free-state.v1.json.tmp');
+        fs.mkdirSync(tmpBlocker, { recursive: true });
+        fx5.catalog = [nsItem];
+        await fx5.boot({ waitEligible: null });
+        await waitUntil(async () => { const g = (await fx5.health()).routing?.goFree; return g && !g.refreshing; }, { timeoutMs: 8000, stepMs: 50 });
+        fx5.resetHits();
+        const rFailPin = await fx5.ask(nsId), hFail = await fx5.health();
+        eq([hFail.routing.goFree.eligibleCount, rFailPin.status >= 400, fx5.hits.length, fx5.probeHits.length, fs.existsSync(sf5)], [0, true, 0, 0, false], '19b-C-08h 状态原子写失败：新 ID 不发布、准入 0、不探测/不发送、未落盘');
+        fs.rmSync(tmpBlocker, { recursive: true, force: true });
+        await fx5.refresh(); await fx5.waitEligible(1);
+        fx5.resetHits();
+        const rOkPin = await fx5.ask(nsId);
+        const st5 = JSON.parse(fs.readFileSync(sf5, 'utf8'));
+        eq([rOkPin.status, fx5.seq(), st5.knownFreeIds.includes(nsId)], [200, ['go/' + nsId], true], '19b-C-08i 写失败后下轮重试落盘成功才发布准入：synthetic-nonsuffix 200 且状态文件包含');
+      } finally { await fx5.close(); }
+      // UTC 跨日预算
+      const fx6 = await createGoFreeFixture('persist-c08-utc');
+      try {
+        fx6.setClock('12:00:00', 19);
+        fx6.catalog = [publicFree(GF_A), publicFree(GF_B), publicFree(GF_C)];
+        await fx6.boot({ over: { go_free: { probe_top: 2, probe_daily_limit: 2 } }, waitEligible: 2 });
+        const h61 = await fx6.health(), probes1 = fx6.probeHits.length;
+        await fx6.refresh();
+        const h62 = await fx6.health(), probes2 = fx6.probeHits.length;
+        eq([h61.routing.goFree.probeUsed, probes1, h62.routing.goFree.probeUsed, probes2], [2, 2, 2, 2], '19b-C-08j 同一 UTC 日探针日预算 2：已用 2 后刷新不再探测');
+        fx6.setClock('08:00:00', 20);
+        await fx6.refresh();
+        const h63 = await fx6.health(), probes3 = fx6.probeHits.length;
+        eq([h63.routing.goFree.probeUsed, probes3 > probes2, h63.routing.goFree.eligibleCount >= 3], [1, true, true], '19b-C-08k UTC 跨日后日预算重置：新一天可再探测（已用 1 次）并恢复候选');
+      } finally { await fx6.close(); }
+    } finally { await fx.close(); }
+  }
 } catch (e) {
   console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 14).join('\n') : e));
   process.exitCode = 1;

@@ -14,6 +14,7 @@ import path from 'node:path';
 import { createHash, randomFillSync } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ADMIN_AUTH, ADMIN_USER, adminConfig, basicAuth, call, fakeClock, freePort, health, readBody, sandbox, serve, sid, startProxy, waitUntil, tally, FRESH, SINGLE, LOOP_OPEN, LOOP_DONE, text } from './lib/relay-test-kit.mjs';
+import { createGoFreeFixture, catalogItem, publicFree, GF_Q, GF_V, GF_A, GF_B, GF_GLM, GF_KIMI, GF_FLASH, GF_M4 } from './lib/go-free-19b-kit.mjs';
 
 const sb = sandbox('relay-release-routing');
 const clock = fakeClock(sb.write), nowFile = path.join(sb.dir, 'now');
@@ -150,7 +151,7 @@ try {
   await setT('12:30:00');                                  // 周四午休：不是高峰、不是夜间
   await boot({ fallbacks: CHAINS });
   { const h = await H(), pk = h.routing.rules.find(r => r.id === 'weekday-peak'), ns = h.routing.rules.find(r => r.id === 'night-switch');
-    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19a', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
+    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19b', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
     eq(h.routing.rules.filter(r => r.phase === 'intent').map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'M01b 规则表（健康检查 routing.rules）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
     eq([pk.enabled, pk.switch, ns.switch, h.routing.rules.find(r => r.id === 'peak-glm-exhausted')?.enabled], [true, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, false], 'M01c 高峰规则 prefer-safe / 10 分钟 / 不强制；夜间规则 force / 300 秒；peak-glm-exhausted（GLM 限额退回 Flash）停用'); }
   await reconfig({ fallbacks: { ...CHAINS, [M31]: [G53, M4] } });
@@ -611,7 +612,7 @@ try {
     eq(o.v, 2, 'M34d 状态文件是 v2');
     await proc.stop(); proc = await startProxy(sb.script, relay, { args: clock.args });
     { const h = await H(), st = await state();
-      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19a', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19a，两个会话和它们的统计 / 实际模型都读回来了'); }
+      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19b', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19b，两个会话和它们的统计 / 实际模型都读回来了'); }
     await setT('18:20:00');
     eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
     const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
@@ -784,7 +785,7 @@ try {
   await setT('09:00:10', 19);
   await boot(E12);                                        // 重启：从状态文件读回当前版绑定与恢复目标
   { const h = await H(), b = bind12(await save12());
-    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19a', '2026-12-19a', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
+    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19b', '2026-12-19b', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
   { const stBefore = await save12(), n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: rg12, count: true });
     const stAfter = await save12();
     eq([r.status, up(r), hits['new-api'].at(-1)?.path, hits['new-api'].slice(n0).map(h => h.model), JSON.stringify(bind12(stAfter)), JSON.stringify(bind12(stBefore))],
@@ -1242,6 +1243,289 @@ try {
     eq(await res0(), [0, 0, 0], 'H06g 结束后并发槽 / 队列 / Buffer 归零');
   }
   }   // H 段结束
+  // ================= 19b C-01：混合目录 / 前缀重写 / 静态冲突 / 跨 key 改价 =================
+  console.log('=== 19b C-01 混合目录身份与分类 ===');
+  {
+    const fx = await createGoFreeFixture('release-c01');
+    try {
+      fx.setClock('12:00:00', 19);
+      const mixed = [
+        catalogItem(GF_GLM, { price: 1 }), catalogItem(GF_KIMI, { price: 1 }), catalogItem(GF_M4, { price: 1 }),
+        publicFree(GF_Q), publicFree('beam-contributor'), publicFree('iceman-contributor-free'), catalogItem('plain-zero'),
+      ];
+      fx.setCatalog(mixed);
+      await fx.boot({ waitEligible: 3 });
+      // 前缀 Flash（目录里已移除 Flash）：普通正文与 gzip 正文各发一次，上游正文不许带前缀
+      for (const [tag, extra] of [['普通正文', {}], ['gzip 正文', { pad: 'x'.repeat(6000) }]]) {
+        fx.resetHits();
+        const r = await fx.ask('opencode_go/' + GF_FLASH, { extra });
+        eq([r.status, fx.seq(), fx.hits[0]?.body?.model], [200, ['go/' + GF_FLASH], GF_FLASH], `19b-C-01 ${tag}：带前缀 Flash 发一次且上游正文用真实 wire ID`);
+      }
+      fx.resetHits();
+      const rUnk = await fx.ask('opencode_go/no-such-model');
+      eq([rUnk.status, fx.hits.length], [404, 0], '19b-C-01b 未知 Go 前缀目标 404 且 0 发送');
+      fx.resetHits();
+      const rPreV = await fx.ask('opencode_go/' + GF_V);
+      eq([rPreV.status, fx.hits.length], [400, 0], '19b-C-01c 带前缀 go-free 400 且 0 发送');
+      for (const [id, expectSeq] of [[GF_GLM, ['main/' + GF_GLM]], [GF_KIMI, ['main/' + GF_KIMI]], [GF_FLASH, ['go/' + GF_FLASH]], [GF_M4, ['main/' + GF_M4]]]) {
+        fx.resetHits();
+        const r = await fx.ask(id);
+        eq([r.status, fx.seq()], [200, expectSeq], `19b-C-01d 混合目录下普通模型 ${id} 仍按原分类路由`);
+      }
+      const stateFile = path.join(path.dirname(fx.persistFile), 'go-free-' + fx.port, 'go-free-state.v1.json');
+      const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      eq([[GF_GLM, GF_KIMI, GF_FLASH, GF_M4, 'plain-zero'].some(id => st.knownFreeIds.includes(id)), [GF_Q, 'beam-contributor', 'iceman-contributor-free'].every(id => st.knownFreeIds.includes(id))], [false, true], '19b-C-01e 状态历史只记免费证据 ID，付费/零价无证据模型不污染');
+
+      // 静态真实免费冲突：把 alpha-free 配进静态 model_upstreams，目录里又有免费证据 → 仅隔离 alpha-free
+      fx.setCatalog([...mixed, publicFree(GF_A)]);
+      fx.catalogByAuth = null;
+      await fx.boot({ over: { model_upstreams: { opencode: { models: [GF_FLASH, GF_A] } } }, waitEligible: 3 });
+      fx.resetHits();
+      const rCol = await fx.ask(GF_A);
+      eq([rCol.status, rCol.headers.get('x-relay-proxy-reject'), fx.hits.length], [403, 'go-free-collision', 0], '19b-C-01f 静态真实免费冲突只拒绝对应 ID（403 go-free-collision、0 发送）');
+      for (const [id, expectSeq] of [[GF_GLM, ['main/' + GF_GLM]], [GF_KIMI, ['main/' + GF_KIMI]], [GF_FLASH, ['go/' + GF_FLASH]], [GF_M4, ['main/' + GF_M4]]]) {
+        fx.resetHits();
+        const r = await fx.ask(id);
+        eq([r.status, fx.seq()], [200, expectSeq], `19b-C-01g 静态冲突下普通模型 ${id} 仍可通`);
+      }
+
+      // 跨 key 改价：key1 目录 alpha 免费，key2 目录 alpha 付费 → 冲突只隔离 alpha，不污染普通模型
+      fx.setKeys({ go: [{ key: 'go-key-0001', group: 'a', account: 'ws1' }, { key: 'go-key-0002', group: 'a', account: 'ws2' }] });
+      fx.setCatalogByAuth({
+        'Bearer go-key-0001': { status: 200, data: [publicFree(GF_A), publicFree(GF_B), catalogItem(GF_GLM, { price: 1 }), catalogItem(GF_KIMI, { price: 1 })] },
+        'Bearer go-key-0002': { status: 200, data: [catalogItem(GF_A, { price: 1 }), publicFree(GF_B), catalogItem(GF_GLM, { price: 1 }), catalogItem(GF_KIMI, { price: 1 })] },
+      });
+      await fx.boot({ over: { model_upstreams: { opencode: { models: [GF_FLASH] } } }, waitEligible: 1 });
+      fx.resetHits();
+      const rPrice = await fx.ask(GF_A);
+      eq([rPrice.status, rPrice.headers.get('x-relay-proxy-reject'), fx.hits.length], [403, 'go-free-collision', 0], '19b-C-01h 跨 key 免费/收费证据矛盾：对应 ID 被隔离，0 发送');
+      fx.resetHits();
+      const rOkB = await fx.ask(GF_B);
+      eq([rOkB.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-01i 跨 key 改价冲突只隔离 alpha，未冲突免费 B 仍可用');
+      fx.resetHits();
+      const rOkG = await fx.ask(GF_GLM);
+      eq([rOkG.status, fx.seq()], [200, ['main/' + GF_GLM]], '19b-C-01j 跨 key 改价后普通 GLM 仍走主站');
+    } finally { await fx.close(); }
+  }
+  // ================= 19b C-04：发送边界 / 重放判断（连接前失败、写后断连、超时、SSE、取消、非流半截） =================
+  console.log('=== 19b C-04 发送边界与不可重放 ===');
+  {
+    const settled = async fx => waitUntil(async () => { const r = (await fx.health()).resources; return r && r.inFlight === 0 && r.queued === 0 && r.buffered === 0; }, { timeoutMs: 5000, stepMs: 30 });
+    // 连接前失败：测试副本内只在 alpha-free 创建真实 socket 之前注入"确证未接通"的失败
+    const preFailPatch = (text, rel) => {
+      if (rel !== 'core/transport.mjs') return text;
+      const needle = "  async send(ep, o, tr = null) {\n    const headers = o.headers, signal = o.signal, admitted = typeof o.admitted === 'function' ? o.admitted : null;";
+      if (!text.includes(needle)) return text;
+      const inject = needle + `
+    if (Buffer.isBuffer(o.body) && typeof o.onCreated === 'function') {
+      let mid = ''; try { const j = JSON.parse(o.body.toString('utf8')); mid = j && j.model || ''; } catch { /* 非 JSON */ }
+      if (mid === 'alpha-free') {
+        const st = { created: true, connected: false, wrote: false, responseReceived: false };
+        o.onCreated({ destroy() {} }, st);
+        throw new TransportError('ECONNREFUSED', 'connect ECONNREFUSED (injected guaranteed-not-connected)', { sendState: st });
+      }
+    }`;
+      return text.replace(needle, inject);
+    };
+    const fx = await createGoFreeFixture('release-c04', { patchBuild: preFailPatch });
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.setCatalog([publicFree(GF_A), publicFree(GF_B)]);
+      await fx.boot({ waitEligible: 2 });
+      fx.resetHits();
+      const rpc = await fx.ask(GF_V);
+      eq([rpc.status, fx.seq(), !!await settled(fx)], [200, ['go/' + GF_B], true], '19b-C-04 连接前失败（确证未接通）：直调 V 按序改试下一个免费 ID B 并成功一次，资源回基线');
+      fx.setClock('12:00:20', 19);
+      fx.resetHits();
+      const rPcPin = await fx.ask(GF_A);
+      eq([rPcPin.status, fx.seq(), !!await settled(fx)], [502, [], true], '19b-C-04b 连接前失败：点名 A 不跨 ID、不转外层，502 且 0 个实际上游命中');
+      fx.setClock('12:00:40', 19);
+      fx.resetHits();
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 429, body: { error: { message: '[1308] quota exhausted' } } } : undefined);
+      const rPcNest = await fx.ask(GF_GLM, { session: sid() });
+      eq([rPcNest.status, fx.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_B]], '19b-C-04c 连接前失败：嵌套段 GLM 耗尽后可改试下一个免费 ID B，不借外层 Kimi');
+      eq(!!await settled(fx), true, '19b-C-04d 连接前失败嵌套结束后资源回基线');
+    } finally { await fx.close(); }
+
+    const fx2 = await createGoFreeFixture('release-c04b');
+    try {
+      fx2.setClock('12:00:00', 19);
+      fx2.setCatalog([publicFree(GF_A), publicFree(GF_B)]);
+      await fx2.boot({ waitEligible: 2 });
+      // 写后断连：直调 / 点名 / 嵌套
+      const dropAfterBody = (hit, { req }) => { if (hit.model === GF_A) { req.socket.destroy(); return null; } };
+      fx2.behavior = dropAfterBody; fx2.resetHits();
+      const d1 = await fx2.ask(GF_V);
+      eq([d1.status, fx2.seq()], [502, ['go/' + GF_A]], '19b-C-04e 写后断连：直调 V 只有 go/A 一次、本地 502，不重放 B/Kimi');
+      fx2.resetHits();
+      const d2 = await fx2.ask(GF_A);
+      eq([d2.status, fx2.seq()], [502, ['go/' + GF_A]], '19b-C-04f 写后断连：点名 A 只发一次、502');
+      fx2.resetHits();
+      fx2.behavior = (hit, c) => { if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } }; return dropAfterBody(hit, c); };
+      const d3 = await fx2.ask(GF_GLM, { session: sid() });
+      eq([d3.status, fx2.seq()], [502, ['main/' + GF_GLM, 'go/' + GF_A]], '19b-C-04g 写后断连：嵌套 GLM 耗尽 → A 断连后本地 502，不再转 B / 外层 Kimi');
+      eq(!!await settled(fx2), true, '19b-C-04h 写后断连结束后活动槽 / 队列 / 缓冲回基线');
+
+      // 上游空闲超时（上传完成但长时间无响应）：直调 + 点名
+      await fx2.boot({ over: { idle_timeout_ms: 1000 }, waitEligible: 2 });
+      fx2.behavior = (hit, { res }) => { if (hit.model === GF_A) { fx2.held.push({ kind: 'biz', res }); return null; } };
+      fx2.resetHits();
+      const t1 = await fx2.ask(GF_V);
+      eq([t1.status, fx2.seq()], [502, ['go/' + GF_A]], '19b-C-04i 上传后超时（无响应）：直调 V 只有 go/A 一次、502，不重放');
+      fx2.resetHits();
+      const t2 = await fx2.ask(GF_A);
+      eq([t2.status, fx2.seq()], [502, ['go/' + GF_A]], '19b-C-04j 上传后超时：点名 A 只发一次、502');
+      for (const h of fx2.held.splice(0)) { try { h.res.destroy(); } catch { /* ignore */ } }
+      eq(!!await settled(fx2), true, '19b-C-04k 超时结束后资源回基线');
+
+      // SSE 开始后断连：不重放
+      await fx2.boot({ waitEligible: 2 });
+      fx2.behavior = hit => (hit.model === GF_A ? { rawSseAbort: true } : undefined);
+      fx2.resetHits();
+      await fx2.ask(GF_V, { extra: { stream: true } }).catch(() => null);
+      await delay(150);
+      eq(fx2.seq(), ['go/' + GF_A], '19b-C-04l SSE 开始后断连：不进入通用重试 / 不转 B，只有 go/A 一次');
+      eq(!!await settled(fx2), true, '19b-C-04m SSE 断连后资源回基线');
+
+      // 非流半截：上游发 200 头 + 半截 JSON 后断开，不重放
+      fx2.behavior = (hit, { res }) => { if (hit.model === GF_A) { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"id":"half"'); setTimeout(() => res.destroy(), 20); return null; } };
+      fx2.resetHits();
+      await fx2.ask(GF_V).catch(() => null);
+      await delay(120);
+      eq(fx2.seq(), ['go/' + GF_A], '19b-C-04n 非流半截断流：不进入通用重试，只有 go/A 一次');
+      eq(!!await settled(fx2), true, '19b-C-04o 非流半截后资源回基线');
+
+      // 客户端取消：上游挂住时客户端断开，不重放，资源回基线，随后点 B 正常
+      fx2.behavior = (hit, { res }) => { if (hit.model === GF_A) { fx2.held.push({ kind: 'biz', res }); return null; } };
+      fx2.resetHits();
+      const ac = new AbortController();
+      const cancelReq = fetch(fx2.relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client' }, body: JSON.stringify({ model: GF_V, max_tokens: 128, messages: FRESH }) }).catch(() => null);
+      await waitUntil(() => fx2.hits.length === 1, { timeoutMs: 5000, stepMs: 20 });
+      ac.abort();
+      await cancelReq;
+      await delay(150);
+      for (const h of fx2.held.splice(0)) { try { h.res.destroy(); } catch { /* ignore */ } }
+      eq([fx2.seq(), !!await settled(fx2)], [['go/' + GF_A], true], '19b-C-04p 客户端取消：只有 go/A 一次、不重放，活动槽 / 队列 / 缓冲回基线');
+      fx2.behavior = null;
+      fx2.resetHits();
+      const after = await fx2.ask(GF_B);
+      eq([after.status, fx2.seq()], [200, ['go/' + GF_B]], '19b-C-04q 取消之后新请求可正常发送 B');
+    } finally { await fx2.close(); }
+  }
+  // ================= 19b C-10：同一真实 ID 整条请求最多一次 401 换 key =================
+  console.log('=== 19b C-10 401 换 key 上限 ===');
+  {
+    const fx = await createGoFreeFixture('release-c10');
+    const K1 = 'go-key-0001', K2 = 'go-key-0002', K3 = 'go-key-0003';
+    const resetFx = () => { fx.behavior = null; fx.probeBehavior = null; fx.catalogByAuth = null; fx.catalogStatus = 200; fx.catalog = [publicFree(GF_A), publicFree(GF_B)]; };
+    try {
+      fx.setClock('12:00:00', 19);
+      // 1 把 key：401 只发一次；count_tokens 永远至多一次
+      resetFx(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }] });
+      await fx.boot({ waitEligible: 1 });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const r1 = await fx.ask(GF_A);
+      eq([r1.status, fx.hits.length, new Set(fx.hits.map(h => h.auth)).size], [401, 1, 1], '19b-C-10 一把 key 的 401：只发一次，无替补不换');
+      resetFx(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      await fx.boot({ waitEligible: 1 });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const rc = await fx.ask(GF_A, { count: true });
+      eq([rc.status, fx.hits.length], [401, 1], '19b-C-10b count_tokens 即使有多把 key 也至多发送一次');
+
+      // 2 把 key：替补成功即停
+      resetFx(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      await fx.boot({ waitEligible: 1 });
+      let seenFirst = '';
+      fx.behavior = (hit) => { if (!seenFirst) { seenFirst = hit.auth; return { status: 401, body: { error: { message: 'invalid api key' } } }; } return undefined; };
+      fx.resetHits(); const r2 = await fx.ask(GF_A);
+      eq([r2.status, fx.hits.length, new Set(fx.hits.map(h => h.auth)).size], [200, 2, 2], '19b-C-10c 两把 key：首次 401 换另一把成功即停（同 ID 两次、key 不同）');
+
+      // 2 把 key：替补再 401 立即终止（不换第三把，不转外层）
+      resetFx(); await fx.boot({ waitEligible: 1 });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const r2b = await fx.ask(GF_V);
+      eq([r2b.status, fx.hits.length, new Set(fx.hits.map(h => h.auth)).size], [401, 2, 2], '19b-C-10d 两把 key 均 401：直调 V 同 ID 最多两次、第二次 401 返回 401');
+
+      // 3 把 key：全 401 仍只两次；替补成功只两次
+      resetFx(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }, { key: K3, group: 'a', account: 'ws3' }] });
+      await fx.boot({ waitEligible: 1 });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const r3 = await fx.ask(GF_A);
+      eq([r3.status, fx.hits.length, new Set(fx.hits.map(h => h.auth)).size], [401, 2, 2], '19b-C-10e 三把 key 全 401：同 ID 仍最多两次、不试第三把');
+      resetFx(); await fx.boot({ waitEligible: 1 });
+      let seen3 = '';
+      fx.behavior = (hit) => { if (!seen3) { seen3 = hit.auth; return { status: 401, body: { error: { message: 'invalid api key' } } }; } return undefined; };
+      fx.resetHits(); const r3b = await fx.ask(GF_V);
+      eq([r3b.status, fx.hits.length, new Set(fx.hits.map(h => h.auth)).size], [200, 2, 2], '19b-C-10f 三把 key：同 ID 第二次成功即停，不使用第三把');
+
+      // 嵌套：GLM 耗尽 → 免费 A 首次 401 → 换 key 成功；不再去 Kimi
+      resetFx(); await fx.boot({ waitEligible: 1 });
+      let seenN = '';
+      fx.behavior = (hit) => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A) { if (!seenN) { seenN = hit.auth; return { status: 401, body: { error: { message: 'invalid api key' } } }; } }
+        return undefined;
+      };
+      fx.resetHits(); const rn = await fx.ask(GF_GLM, { session: sid() });
+      const aHitsN = fx.hits.filter(h => h.model === GF_A);
+      eq([rn.status, fx.seq(), new Set(aHitsN.map(h => h.auth)).size], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_A], 2], '19b-C-10g 嵌套：免费 A 401 换 key 成功即停，不再转 Kimi');
+      // 嵌套：两把 key 都 401 立即 401，不转 Kimi
+      resetFx(); await fx.boot({ waitEligible: 1 });
+      fx.behavior = (hit) => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        return { status: 401, body: { error: { message: 'invalid api key' } } };
+      };
+      fx.resetHits(); const rn2 = await fx.ask(GF_GLM, { session: sid() });
+      eq([rn2.status, fx.seq()], [401, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_A]], '19b-C-10h 嵌套：第二次 401 立即返回 401，不转 B / Kimi / 套餐');
+
+      // 替补不合格（另一把 key 探针失败）：不发送替补，只发一次后 401
+      resetFx();
+      fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      fx.probeBehavior = ph => (ph.auth === 'Bearer ' + K2 ? { status: 500, body: { error: { message: 'probe failed' } } } : undefined);
+      await fx.boot({ waitEligible: 1 });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const rBadAlt = await fx.ask(GF_A);
+      eq([rBadAlt.status, fx.hits.length, fx.hits[0]?.auth], [401, 1, 'Bearer ' + K1], '19b-C-10i 替补 key 未通过探针资格：不发送，只发一次 401');
+
+      // max_attempts=1：首次 401 后不再换替补
+      resetFx(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      await fx.boot({ waitEligible: 1, over: { max_attempts: 1 } });
+      fx.behavior = () => ({ status: 401, body: { error: { message: 'invalid api key' } } });
+      fx.resetHits(); const rMax = await fx.ask(GF_A);
+      eq([rMax.status, fx.hits.length], [401, 1], '19b-C-10j max_attempts=1：401 后没有剩余尝试预算，只发一次');
+
+      // 替补排队时撤权：A 首次 401（延迟响应占住唯一并发槽）→ B 排队 → A 401 释放槽让 B 占住并挂起 → A 替补请求排队
+      // 排队期间该替补 key 目录 403 撤权 → 放行 B 后 A 不再发送替补、返回 401
+      resetFx();
+      fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      await fx.boot({ waitEligible: 1, over: { model_upstreams: { opencode: { max_concurrent: 1 } } } });
+      await fx.refresh(); // 第二轮探针补齐第二个 key × B 的资格（时钟前进后可再次手动刷新）
+      fx.setClock('12:02:00', 19);
+      const heldB = [];
+      let firstAuthA = '', altKey = '';
+      fx.behavior = async (hit, { res }) => {
+        if (hit.model === GF_A) {
+          if (!firstAuthA) { firstAuthA = hit.auth; await delay(300); return { status: 401, body: { error: { message: 'invalid api key' } } }; }
+          return { status: 500, body: { error: { message: 'unexpected second A send' } } }; // 第二次 A 不应发生；万一发生立刻暴露
+        }
+        if (hit.model === GF_B) { heldB.push(res); return null; }
+        return undefined;
+      };
+      fx.resetHits();
+      const aReq = fx.ask(GF_A); aReq.catch(() => {});
+      ok(!!await waitUntil(() => fx.hits.some(h => h.model === GF_A), { timeoutMs: 5000, stepMs: 10 }), '19b-C-10k 前置：A 首次请求已发到上游');
+      const bReq = fx.ask(GF_B); bReq.catch(() => {});
+      ok(!!await waitUntil(() => heldB.length === 1, { timeoutMs: 5000, stepMs: 10 }), '19b-C-10k 前置：B 已占住唯一的 opencode 并发槽（挂起响应）');
+      ok(!!await waitUntil(async () => (await fx.health()).resources.queued >= 1, { timeoutMs: 5000, stepMs: 10 }), '19b-C-10k 前置：A 的替补请求正在排队');
+      altKey = firstAuthA === 'Bearer ' + K1 ? 'Bearer ' + K2 : 'Bearer ' + K1;
+      fx.setCatalogByAuth({ [altKey]: { status: 403, data: [] }, [firstAuthA]: { status: 200, data: [publicFree(GF_A), publicFree(GF_B)] } });
+      await fx.refresh();
+      const queuedWhileHeld = (await fx.health()).resources.queued >= 1;
+      for (const r of heldB.splice(0)) { try { r.writeHead(200, { 'content-type': 'application/json' }); r.end('{"ok":true}'); } catch { /* ignore */ } }
+      const [ra, rb] = await Promise.all([aReq, bReq]);
+      eq([queuedWhileHeld, ra.status, fx.hits.filter(h => h.model === GF_A).length, rb.status], [true, 401, 1, 200], '19b-C-10k 替补排队期间被撤权：A 不再发送（仅首次 401 一次）、返回 401；B 正常结束');
+    } finally { await fx.close(); }
+  }
   await proc?.stop(); proc = null;
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));

@@ -148,7 +148,12 @@ export class ModelRegistry {
 // messages 里 role = system 的那几条（Claude Code 第一条请求的环境信息）不算历史。
 // 其它情况（最后一条是 assistant、user 里还有 tool_result、结构认不出来）一律按不安全处理。activeCount = 0、空闲多久都只是辅助条件，不能当安全点。
 export function inspectHistory(o) {
-  const h = { ok: false, turns: 0, safe: false, why: '', toolUse: 0, toolResult: 0, openToolUse: 0, thinking: 0, signed: 0, redacted: 0, images: 0, documents: 0, toolRef: 0, mcp: 0, bytes: 0, maxTokens: 0, thinkingOff: false, tools: 0, toolChoice: '' };
+  const h = { ok: false, turns: 0, safe: false, why: '', toolUse: 0, toolResult: 0, openToolUse: 0, thinking: 0, signed: 0, redacted: 0, images: 0, imageMimes: [], documents: 0, toolRef: 0, mcp: 0, bytes: 0, maxTokens: 0, thinkingOff: false, tools: 0, toolChoice: '' };
+  const noteImage = b => {
+    h.images++;
+    const mt = b && b.source && typeof b.source.media_type === 'string' ? b.source.media_type.trim().toLowerCase() : '';
+    if (!h.imageMimes.includes(mt)) h.imageMimes.push(mt);
+  };
   if (!o || typeof o !== 'object' || !Array.isArray(o.messages)) { h.why = '请求体不是 Anthropic Messages 格式'; return h; }
   h.ok = true;
   h.maxTokens = Number.isFinite(o.max_tokens) ? o.max_tokens : 0;
@@ -175,9 +180,9 @@ export function inspectHistory(o) {
         h.toolResult++; if (ids.has(b.tool_use_id)) ids.set(b.tool_use_id, true);
         const cc = b.content;
         if (typeof cc === 'string') bytes += Buffer.byteLength(cc);
-        else if (Array.isArray(cc)) for (const x of cc) { if (x && x.type === 'image') h.images++; else if (x && x.type === 'text') bytes += Buffer.byteLength(x.text || ''); else bytes += size(x); }
+        else if (Array.isArray(cc)) for (const x of cc) { if (x && x.type === 'image') noteImage(x); else if (x && x.type === 'text') bytes += Buffer.byteLength(x.text || ''); else bytes += size(x); }
       }
-      else if (b.type === 'image') h.images++;
+      else if (b.type === 'image') noteImage(b);
       else if (b.type === 'thinking') { h.thinking++; bytes += Buffer.byteLength(b.thinking || ''); if (b.signature) { h.signed++; bytes += Buffer.byteLength(b.signature); } }
       else if (b.type === 'redacted_thinking') { h.redacted++; bytes += Buffer.byteLength(b.data || ''); }
       else if (b.type === 'document') { h.documents++; bytes += size(b); }
@@ -226,6 +231,7 @@ export function validateSwitch(o) {
   if (maxTokens > c.max_output_tokens) return no('output', `请求的 max_tokens=${maxTokens} 超过 ${name} 的输出上限 ${c.max_output_tokens}`);
   const need = o.needs || {};
   if (need.vision && c.vision !== true) return no('vision', name + ' 能不能看图没有依据');
+  if (need.vision && Array.isArray(c.image_input_mimes) && Array.isArray(o.imageMimes) && o.imageMimes.some(m => !c.image_input_mimes.includes(m))) return no('vision', name + ' 不支持请求中的图片格式');
   if (need.tools && c.tool_use !== true) return no('tools', name + ' 支不支持工具调用没有依据');
   const tc = o.toolChoice || need.toolChoice;
   if (tc && Array.isArray(c.tool_choices) && !c.tool_choices.includes(tc)) return no('tool-choice', `${name} 不支持 tool_choice=${tc}`);
@@ -465,7 +471,7 @@ export class ModelRouter {
     const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
     const v = validateSwitch({ to: { logicalModel: d.intentModel, providerId: toProv, caps: reg.caps(d.intentModel, toProv) },
       from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy, forced: !!d.forcedByDeadline,
-      midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs: count ? {} : historyNeeds(h) });
+      midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs: count ? {} : historyNeeds(h), toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     this.switchWhy = v.ok ? '' : v.code;
     return v.ok;
   }
@@ -543,7 +549,7 @@ export class ModelRouter {
     const back = !!binding?.want && binding.want === ctx.requested;   // 这个会话现在是兜底模型在答（限额 / 故障），而客户端要的正是规则想回去的那个模型：到了安全点让出意图、回到请求的模型
     if (isNestedFreeActual && h && !h.safe && !ctx.count) {
       const stillInOuter = outerHasGoFree();
-      const nf = stillInOuter && typeof ctx.nestedFreeStatus === 'function' ? ctx.nestedFreeStatus(actualBinding) : null;
+      const nf = stillInOuter && typeof ctx.nestedFreeStatus === 'function' ? ctx.nestedFreeStatus(actualBinding, { history: h, policy: snap.policy, estimate: h ? estimateContext(h, s?.stats) || 0 : 0, maxTokens: h?.maxTokens || 0, needs: h ? historyNeeds(h) : {}, toolChoice: h?.toolChoice || '', imageMimes: h?.imageMimes || [], midLoop: false }) : null;
       if (stillInOuter && nf?.ok) {
         d.intentRuleId = 'existing-binding';
         d.intentModel = actualBinding.model;
@@ -556,7 +562,7 @@ export class ModelRouter {
         d.orderedModels = [];
         return d;
       }
-      d.nestedFreeRevoked = { binding: actualBinding, parentIntent: outerParent, reason: stillInOuter ? (nf?.reason || 'ineligible') : 'removed-from-chain', stillInOuter };
+      d.nestedFreeRevoked = { binding: actualBinding, parentIntent: outerParent, reason: stillInOuter ? (nf?.reason || 'ineligible') : 'removed-from-chain', stillInOuter, catalogBlocked: !!nf?.catalogBlocked };
     }
     const solve = (skipLinked, from = 0) => {
       for (let i = from; i < rules.length; i++) {

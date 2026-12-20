@@ -29,7 +29,8 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ADMIN_AUTH, adminConfig, call, freePort, gcHook, health, readBody, sandbox, serve, startProxy, waitUntil, FRESH } from './lib/relay-test-kit.mjs';
+import { ADMIN_AUTH, adminConfig, call, freePort, gcHook, health, readBody, sandbox, serve, startProxy, waitUntil, FRESH, sid } from './lib/relay-test-kit.mjs';
+import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_V } from './lib/go-free-19b-kit.mjs';
 
 const sb = sandbox('relay-resources', { entryName: 'proxy.mjs' });
 const port = await freePort(), relay = 'http://127.0.0.1:' + port;
@@ -695,6 +696,169 @@ try {
     eq([[...new Set(rows.slice(0, 6).map(r => r[3]))], rows[6][3]], [['keep-alive'], 'keep-alive'], 'H03b 请求体没收完就应答：Connection: close 的连接，应答也是 keep-alive 的（入口的 lingerClose）；本来就是 keep-alive 的照旧');
     const end = await untilSettled();
     eq([hits.length, end.rejected.budget, settled(end), await overloadLines(mark)], [12, 0, true, 0], 'H03c 上游只收到这 12 个请求（每个一次，没有重试）；没有多出 Buffer 拒绝、没有"过载"日志；结束后并发槽 / 队列 / Buffer 归零');
+  }
+  // ================= 19b C-03 / C-04 / C-05 资源与撤权回归 =================
+  console.log('=== 19b C-03 目录拒绝撤权 / C-04 取消无重放 / C-05 半开资源 ===');
+  {
+    const fx = await createGoFreeFixture('resources-c03');
+    const K1 = 'go-key-0001', K2 = 'go-key-0002';
+    const reset = () => { fx.behavior = null; fx.probeBehavior = null; fx.catalogByAuth = null; fx.catalogStatus = 200; fx.catalog = []; fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] }); };
+    try {
+      fx.setClock('12:00:00', 19);
+      // 双 key：key1 目录 401、key2 正常
+      reset();
+      fx.setCatalogByAuth({ ['Bearer ' + K1]: { status: 401, data: [] }, ['Bearer ' + K2]: { status: 200, data: [publicFree(GF_A)] } });
+      await fx.boot({ waitEligible: 1 });
+      const h401 = await fx.health();
+      const probes401 = fx.probeHits.map(p => p.auth);
+      fx.resetHits();
+      const r401 = await fx.ask(GF_A);
+      eq([h401.routing.goFree.eligibleCount, probes401.length > 0 && probes401.every(a => a === 'Bearer ' + K2), r401.status, fx.hits.length, fx.hits[0]?.auth], [1, true, 200, 1, 'Bearer ' + K2], '19b-C-03 key1 目录 401 立即撤权：仅 key2 探测与服务，key1 后续 0 次');
+      // 双 key：key1 目录 403、key2 正常
+      reset();
+      fx.setCatalogByAuth({ ['Bearer ' + K1]: { status: 403, data: [] }, ['Bearer ' + K2]: { status: 200, data: [publicFree(GF_A)] } });
+      await fx.boot({ waitEligible: 1 });
+      const h403 = await fx.health();
+      const probes403 = fx.probeHits.map(p => p.auth);
+      fx.resetHits();
+      const r403 = await fx.ask(GF_A);
+      eq([h403.routing.goFree.eligibleCount, probes403.length > 0 && probes403.every(a => a === 'Bearer ' + K2), r403.status, fx.hits.length, fx.hits[0]?.auth], [1, true, 200, 1, 'Bearer ' + K2], '19b-C-03a key1 目录 403 立即撤权：仅 key2 可服务，key1 后续 0 次');
+
+      // 双 key 全拒绝 → 503 且 0 业务/探针；有效目录恢复只恢复探测资格，新探针成功才可服务
+      reset();
+      fx.setCatalogByAuth({ ['Bearer ' + K1]: { status: 401, data: [] }, ['Bearer ' + K2]: { status: 403, data: [] } });
+      await fx.boot({});
+      await waitUntil(async () => { const g = (await fx.health()).routing?.goFree; return g && g.state === 'blocked' && !g.refreshing; }, { timeoutMs: 8000, stepMs: 50 });
+      const hAll = await fx.health();
+      fx.resetHits();
+      const rVAll = await fx.ask(GF_V), rPAll = await fx.ask(GF_A);
+      eq([hAll.routing.goFree.state, hAll.routing.goFree.eligibleCount, hAll.routing.goFree.leader, rVAll.status, rVAll.headers.get('x-relay-proxy-reject'), rPAll.status, rPAll.headers.get('x-relay-proxy-reject'), fx.hits.length, fx.probeHits.length],
+        ['blocked', 0, null, 503, 'go-free-catalog', 503, 'go-free-catalog', 0, 0], '19b-C-03b 双 key 全拒绝：health=blocked、eligibleCount=0、无 leader；虚拟与点名 503 go-free-catalog，业务 / 探针 0 次');
+      fx.setCatalogByAuth({ ['Bearer ' + K1]: { status: 200, data: [publicFree(GF_A)] }, ['Bearer ' + K2]: { status: 200, data: [publicFree(GF_A)] } });
+      fx.probeBehavior = () => ({ status: 500, body: { error: { message: 'probe failed' } } });
+      await fx.refresh();
+      const hNoProbe = await fx.health();
+      fx.resetHits();
+      const rNoProbe = await fx.ask(GF_V);
+      eq([hNoProbe.routing.goFree.eligibleCount, rNoProbe.status >= 400, fx.hits.length], [0, true, 0], '19b-C-03c 合法目录只恢复探测资格：新探针成功前不准入、0 发送');
+      fx.setClock('12:02:00', 19); fx.probeBehavior = null;
+      await fx.refresh(); await fx.waitEligible(1);
+      fx.resetHits(); const rRec = await fx.ask(GF_A);
+      eq([rRec.status, fx.hits.length], [200, 1], '19b-C-03d 重新探测成功后才恢复服务');
+
+      // 排队期间的旧目标在撤权后不能复活（单 key，max_concurrent=1：B 占槽挂起，A 排队，撤权后放行槽位）
+      reset();
+      fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }] });
+      fx.catalog = [publicFree(GF_A), publicFree(GF_B)];
+      await fx.boot({ over: { model_upstreams: { opencode: { max_concurrent: 1 } } }, waitEligible: 2 });
+      const heldB = [];
+      fx.behavior = (hit, { res }) => { if (hit.model === GF_B) { heldB.push(res); return null; } return undefined; };
+      fx.resetHits();
+      const bReq = fx.ask(GF_B); bReq.catch(() => {});
+      ok(!!await waitUntil(() => fx.hits.some(h => h.model === GF_B), { timeoutMs: 5000, stepMs: 10 }), '19b-C-03e 前置：B 占住唯一并发槽并挂起');
+      const aReq = fx.ask(GF_A); aReq.catch(() => {});
+      ok(!!await waitUntil(async () => (await fx.health()).resources.queued >= 1, { timeoutMs: 5000, stepMs: 10 }), '19b-C-03e 前置：A 在队列中等待槽位');
+      fx.setCatalogByAuth({ ['Bearer ' + K1]: { status: 403, data: [] } });
+      await fx.refresh();
+      for (const res of heldB.splice(0)) { try { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); } catch { /* ignore */ } }
+      const [rbQ, raQ] = await Promise.all([bReq, aReq]);
+      eq([rbQ.status, fx.hits.filter(h => h.model === GF_A).length, raQ.status >= 400], [200, 0, true], '19b-C-03e 排队中的旧目标在撤权后不能复活：A 未发送且被拒，B 正常结束');
+      fx.resetHits(); const rAfterRev = await fx.ask(GF_A);
+      eq([rAfterRev.status >= 400, fx.hits.length], [true, 0], '19b-C-03f 撤权后该 key 后续 0 次发送');
+
+      // 空表：立即撤销
+      reset(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }] }); fx.catalog = [publicFree(GF_A)];
+      await fx.boot({ waitEligible: 1 });
+      fx.catalog = []; await fx.refresh();
+      const hEmpty = await fx.health(); fx.resetHits();
+      const rEmptyCF = await fx.ask(GF_A);
+      eq([hEmpty.routing.goFree.eligibleCount, hEmpty.routing.goFree.state, rEmptyCF.status >= 400, fx.hits.length], [0, 'empty', true, 0], '19b-C-03g 合法认证空表立即移除：eligible=0、state=empty、点名本地拒绝 0 发送');
+
+      // 临时 5xx：沿用仍有效旧记录
+      reset(); fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }] }); fx.catalog = [publicFree(GF_A)];
+      await fx.boot({ waitEligible: 1 });
+      fx.catalogStatus = 500; await fx.refresh();
+      const h500 = await fx.health(); fx.resetHits();
+      const r500 = await fx.ask(GF_A);
+      eq([h500.routing.goFree.eligibleCount, r500.status, fx.hits.length, h500.routing.goFree.lastErrorCode], [1, 200, 1, 'catalog-500'], '19b-C-03h 临时 5xx 沿用仍有效旧记录：服务保留、lastErrorCode=catalog-500');
+
+      // 热删 key：被删 key 不再使用，剩余 key 可用
+      reset(); fx.catalog = [publicFree(GF_A)];
+      await fx.boot({ waitEligible: 1 });
+      fx.setKeys({ go: [{ key: K2, group: 'a', account: 'ws2' }] });
+      const hotOk = await waitUntil(async () => { const h = await fx.health(); const u = h.upstreams?.find(x => x.name === 'opencode'); return u && u.keys?.length === 1; }, { timeoutMs: 7000, stepMs: 100 });
+      fx.resetHits(); const rHot = await fx.ask(GF_A);
+      eq([hotOk, rHot.status, fx.hits.length, fx.hits[0]?.auth], [true, 200, 1, 'Bearer ' + K2], '19b-C-03i 热删 key 后不选被删 key，剩余合格 key 可用');
+    } finally { await fx.close(); }
+  }
+  {
+    const fx = await createGoFreeFixture('resources-c04-c05');
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.catalog = [publicFree(GF_A), publicFree(GF_B)];
+      await fx.boot({ waitEligible: 2 });
+      const settledFx = async () => waitUntil(async () => { const r = (await fx.health()).resources; return r && r.inFlight === 0 && r.queued === 0 && r.buffered === 0; }, { timeoutMs: 5000, stepMs: 30 });
+      // C-04：客户端取消（上游无响应）不重放，活动槽 / 队列 / 缓冲回基线
+      const held = [];
+      fx.behavior = (hit, { res }) => { if (hit.model === GF_A) { held.push(res); return null; } return undefined; };
+      fx.resetHits();
+      const ac = new AbortController();
+      const reqCancel = fetch(fx.relay + '/v1/messages?beta=true', { method: 'POST', signal: ac.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': sid() }, body: JSON.stringify({ model: GF_V, max_tokens: 128, messages: FRESH }) }).catch(() => null);
+      await waitUntil(() => fx.hits.length === 1, { timeoutMs: 5000, stepMs: 20 });
+      ac.abort(); await reqCancel; await delay(150);
+      for (const r of held.splice(0)) { try { r.destroy(); } catch { /* ignore */ } }
+      eq([fx.seq(), !!await settledFx()], [['go/' + GF_A], true], '19b-C-04r 客户端取消：只有 go/A 一次、不重放，活动槽 / 队列 / Buffer 回基线');
+      // C-04：上传失败（请求体只发开头就断开）不产生重试、资源回基线
+      fx.behavior = null; fx.resetHits();
+      await new Promise(resolve => {
+        const r = http.request({ host: '127.0.0.1', port: fx.port, path: '/v1/messages?beta=true', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'user-agent': 'claude-cli/2.1.347 (external, cli)' } }, () => resolve());
+        r.on('error', () => resolve());
+        r.write('{"model":"go-free","max_tokens":128,"messages":[');
+        setTimeout(() => { try { r.destroy(); } catch { /* ignore */ } resolve(); }, 80);
+      });
+      await delay(200);
+      eq([fx.hits.length, !!await settledFx()], [0, true], '19b-C-04s 上传中途客户端断开：0 个上游请求、不重试，资源回基线');
+      fx.resetHits(); const afterCancel = await fx.ask(GF_B);
+      eq([afterCancel.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-04t 取消 / 上传失败后新请求正常发送');
+
+      // C-05：半开只放一个 + 资源无泄漏（成功 / 429 / 取消 三种释放）
+      const c5Base = Date.parse('2026-12-19T12:00:00+08:00');
+      const setC5 = ms => fs.writeFileSync(path.join(fx.sb.dir, 'now'), String(ms));
+      let c5Ok = true, c5Settled = true;
+      for (let r = 0; r < 3 && c5Ok; r++) {
+        const tR = c5Base + r * 600000;
+        setC5(tR);
+        fx.resetHits(); fx.behavior = () => ({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '90' }, body: { error: { message: 'model rate limit' } } });
+        const cool = await fx.ask(GF_A);
+        if (cool.status !== 429) { c5Ok = false; break; }
+        setC5(tR + 90000);
+        fx.resetHits();
+        let roundHits = 0, release = null;
+        fx.behavior = (hit, { res }) => {
+          roundHits++;
+          if (roundHits === 1) return new Promise(resolve => { let done = false; const fin = v => { if (done) return; done = true; resolve(v); }; res.on('close', () => fin(null)); release = fin; });
+          return {};
+        };
+        const ctrls = Array.from({ length: 20 }, () => new AbortController());
+        let doneC = 0;
+        const ps = ctrls.map(c => fetch(fx.relay + '/v1/messages?beta=true', { method: 'POST', signal: typeof AbortSignal.any === 'function' ? AbortSignal.any([c.signal, AbortSignal.timeout(15000)]) : c.signal, headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': sid() }, body: JSON.stringify({ model: GF_A, max_tokens: 128, messages: FRESH }) }).then(async rr => ({ status: rr.status })).catch(e => ({ status: 0, error: e.name })).then(x => { doneC++; return x; }));
+        const arrived = await waitUntil(() => fx.hits.length === 1 && !!release, { timeoutMs: 5000, stepMs: 10 });
+        const others = await waitUntil(() => doneC >= 19, { timeoutMs: 5000, stepMs: 10 });
+        if (!(arrived && others && fx.hits.length === 1 && doneC === 19 && roundHits === 1)) { c5Ok = false; console.log('C-05 resource peak failed', r, { arrived, others, hits: fx.hits.length, doneC, roundHits }); }
+        if (r === 0) release?.({});
+        else if (r === 1) release?.({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '90' }, body: { error: { message: 'model rate limit' } } });
+        else { for (const c of ctrls) c.abort(); release?.(null); }
+        const rs = await Promise.all(ps);
+        const sts = rs.map(x => x.status);
+        if (r === 0 && (sts.filter(s => s === 200).length !== 1 || sts.filter(s => s === 429).length !== 19)) c5Ok = false;
+        if (r === 1 && sts.filter(s => s === 429).length !== 20) c5Ok = false;
+        if (r === 2 && (sts.filter(s => s === 0).length !== 1 || sts.filter(s => s === 429).length !== 19)) c5Ok = false;
+        if (!await settledFx()) c5Settled = false;
+      }
+      fx.behavior = null; fx.resetHits();
+      const c5After = await fx.ask(GF_B);
+      eq([c5Ok, c5Settled, c5After.status, fx.seq()], [true, true, 200, ['go/' + GF_B]], '19b-C-05 半开成功 / 429 / 取消三种释放：放行前命中峰值 1、每次资源回基线、无令牌泄漏、之后可正常发送');
+    } finally { await fx.close(); }
   }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));

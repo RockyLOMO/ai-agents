@@ -17,6 +17,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ADMIN_AUTH, adminConfig, call, fakeClock, freePort, health, readBody, sandbox, serve, sid, startProxy, waitUntil, tally, FRESH, LOOP_OPEN, LOOP_DONE, IMAGE, text } from './lib/relay-test-kit.mjs';
+import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_Q, GF_V, GF_GLM, GF_KIMI, GF_FLASH } from './lib/go-free-19b-kit.mjs';
 
 const sb = sandbox('relay-model-switch');
 const clock = fakeClock(sb.write);
@@ -445,6 +446,169 @@ try {
   { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s11 });
     eq([r.status, r.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model], [200, 'new-api', GLM], 'C11e 恢复成功后实际绑定已是 glm@new-api：后续请求留在主站 glm'); }
   await proc.stop(); proc = null;
+  // ================= 19b C-02：目录能力证据 / 探针 / 每 key 兼容集合 / 不兼容 400 / 未验证计数 501 =================
+  console.log('=== 19b C-02 能力证据与兼容集合 ===');
+  {
+    const fx = await createGoFreeFixture('model-c02');
+    const K1 = 'go-key-0001', K2 = 'go-key-0002';
+    const makeItem = (id, { tools = true, image = 'none', count = true } = {}) => {
+      const o = { id, type: 'chat', limit: { context: 4194304, output: 131072 }, cost: { text: { input: { price: 0 }, output: { price: 0 } } }, go: { monthly_usage: null, training: false, zdr: true },
+        capabilities: { reasoning: { supported: true }, structured_output: true }, modalities: { input: image === 'png' ? ['text', 'image/png'] : ['text'], output: ['text'] } };
+      if (count) o.capabilities.count_tokens = true;
+      if (tools === true) o.capabilities.tools = { supported: true };
+      else if (tools === false) o.capabilities.tool_call = false;
+      return o;
+    };
+    const resetFx = () => { fx.behavior = null; fx.probeBehavior = null; fx.catalogByAuth = null; fx.catalogStatus = 200; fx.catalog = []; };
+    try {
+      fx.setClock('12:00:00', 19);
+      resetFx();
+      fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }, { key: K2, group: 'a', account: 'ws2' }] });
+      fx.setCatalogByAuth({
+        ['Bearer ' + K1]: { status: 200, data: [makeItem(GF_A), makeItem(GF_B)] },
+        ['Bearer ' + K2]: { status: 200, data: [makeItem(GF_A, { image: 'png' }), makeItem(GF_B)] },
+      });
+      await fx.boot({ waitEligible: 2 });
+      fx.resetHits();
+      const imgOk = await fx.ask(GF_V, { messages: [{ role: 'user', content: [IMAGE] }] });
+      eq([imgOk.status, fx.seq(), fx.hits[0]?.auth], [200, ['go/' + GF_A], 'Bearer ' + K2], '19b-C-02 同模型两 key 能力不同：PNG 图片只投给声明 image/png 的 key2');
+      fx.resetHits();
+      const imgBad = await fx.ask(GF_A, { messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } }] }] });
+      eq([imgBad.status, imgBad.headers.get('x-relay-proxy-reject'), fx.hits.length], [400, 'go-free-incompatible', 0], '19b-C-02a 所有 key 都不兼容 JPEG 图片：400 go-free-incompatible、0 发送');
+      fx.resetHits();
+      const toolOk = await fx.ask(GF_V, { extra: { tools: [{ name: 'add', description: 'math', input_schema: { type: 'object', properties: {} } }] } });
+      eq([toolOk.status, fx.seq()], [200, ['go/' + GF_A]], '19b-C-02b 纯文本 / 工具请求仍投给兼容的 A');
+
+      // 显式 false：key2 该模型被排除且不探测、不发送；key1 正常
+      resetFx();
+      fx.setCatalogByAuth({
+        ['Bearer ' + K1]: { status: 200, data: [publicFree(GF_A)] },
+        ['Bearer ' + K2]: { status: 200, data: [publicFree(GF_A, { tool: false })] },
+      });
+      await fx.boot({ waitEligible: 1 });
+      const probeAuthsFalse = fx.probeHits.map(p => p.auth);
+      fx.resetHits();
+      const rFalse = await fx.ask(GF_V, { extra: { tools: [{ name: 'add', description: 'math', input_schema: { type: 'object', properties: {} } }] } });
+      eq([probeAuthsFalse.includes('Bearer ' + K2), rFalse.status, fx.hits.length, fx.hits[0]?.auth], [false, 200, 1, 'Bearer ' + K1], '19b-C-02c 显式 tools false：不探测不发送；工具请求只用合格 key1');
+
+      // 未知工具能力：同 key 有效探针补证；另一个 key 探针失败不得借光
+      resetFx();
+      fx.probeBehavior = ph => (ph.auth === 'Bearer ' + K2 ? { status: 500, body: { error: { message: 'probe failed' } } } : undefined);
+      fx.setCatalogByAuth({
+        ['Bearer ' + K1]: { status: 200, data: [makeItem(GF_A, { tools: 'unknown' })] },
+        ['Bearer ' + K2]: { status: 200, data: [makeItem(GF_A, { tools: 'unknown' })] },
+      });
+      await fx.boot({ waitEligible: 1 });
+      const unknownProbeAuths = new Set(fx.probeHits.filter(p => p.model === GF_A).map(p => p.auth));
+      fx.resetHits();
+      const rUnknown = await fx.ask(GF_A, { extra: { tools: [{ name: 'add', description: 'math', input_schema: { type: 'object', properties: {} } }] } });
+      eq([[K1, K2].every(k => unknownProbeAuths.has('Bearer ' + k)), rUnknown.status, fx.hits.length, fx.hits[0]?.auth], [true, 200, 1, 'Bearer ' + K1], '19b-C-02d 工具能力未知：key1 探针补证可发；key2 探针失败不得由 key1 成功放行');
+
+      // 元数据变化使旧探针失效：新签名探针失败时旧证明不得继续放行
+      resetFx();
+      fx.setKeys({ go: [{ key: K1, group: 'a', account: 'ws1' }] });
+      fx.setCatalog([makeItem(GF_A, { tools: 'unknown', image: 'none' })]);
+      await fx.boot({ waitEligible: 1 });
+      const probesBefore = fx.probeHits.length;
+      fx.probeBehavior = () => ({ status: 500, body: { error: { message: 'probe failed' } } });
+      fx.setCatalog([makeItem(GF_A, { tools: 'unknown', image: 'png' })]);
+      await fx.refresh();
+      const hMeta = await fx.health();
+      const probeIncreased = fx.probeHits.length > probesBefore;
+      fx.resetHits();
+      const rMeta = await fx.ask(GF_A, { messages: [{ role: 'user', content: [IMAGE] }] });
+      eq([hMeta.routing.goFree.eligibleCount, probeIncreased, rMeta.status >= 400, fx.hits.length], [0, true, true, 0], '19b-C-02e 目录元数据签名变化撤旧探针：新探针失败前不准入、0 发送');
+
+      // 未验证 count_tokens：501
+      resetFx();
+      fx.setCatalog([makeItem(GF_A, { count: false })]);
+      await fx.boot({ waitEligible: 1 });
+      fx.resetHits();
+      const rCount = await fx.ask(GF_A, { count: true });
+      eq([rCount.status, rCount.headers.get('x-relay-proxy-reject'), fx.hits.length], [501, 'count-tokens', 0], '19b-C-02f 未验证 count_tokens 能力：501 count-tokens、0 发送');
+    } finally { await fx.close(); }
+  }
+  // ================= 19b C-07：混合目录下免费段结算、路径、绑定与总预算 =================
+  console.log('=== 19b C-07 嵌套免费段结算与绑定 ===');
+  {
+    const fx = await createGoFreeFixture('model-c07');
+    const resetFx = () => { fx.behavior = null; fx.probeBehavior = null; fx.catalogByAuth = null; fx.catalogStatus = 200; fx.catalog = [publicFree(GF_A), publicFree(GF_B)]; };
+    const teleGF = async () => (await fx.state()).tele.goFree;
+    try {
+      fx.setClock('12:00:00', 19);
+      resetFx(); await fx.boot({ waitEligible: 2 });
+      fx.resetHits();
+      const rOk = await fx.ask(GF_GLM);
+      eq([rOk.status, fx.seq()], [200, ['main/' + GF_GLM]], '19b-C-07 GLM 正常成功：不进免费池，仅 main/GLM');
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 400, body: { error: { message: 'bad request' } } } : undefined);
+      fx.resetHits();
+      const r400 = await fx.ask(GF_GLM);
+      eq([r400.status, fx.seq()], [400, ['main/' + GF_GLM]], '19b-C-07a GLM 400：不进免费池，原样交回 400');
+
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '10' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      const tBefore = await teleGF();
+      fx.resetHits();
+      const sC7 = sid();
+      const rAB = await fx.ask(GF_GLM, { session: sC7 });
+      const stAB = await fx.state(), recAB = stAB.recent[0], tAfter = stAB.tele.goFree;
+      eq([rAB.status, fx.seq(), recAB.billing, recAB.routePath?.includes(GF_KIMI)], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B], 'free', false], '19b-C-07b GLM 配额耗尽 → A 429 → B 成功即停：路径只到 B，不发 Kimi，最终计费 free');
+      eq([tAfter.succeeded - tBefore.succeeded, tAfter.exhausted - tBefore.exhausted, tAfter.entered - tBefore.entered], [1, 0, 1], '19b-C-07c B 成功：免费段只结算一次 succeeded=1、exhausted=0');
+      fx.behavior = null;
+      fx.resetHits();
+      const rCont = await fx.ask(GF_GLM, { session: sC7, messages: LOOP_OPEN });
+      eq([rCont.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-07d 工具循环中只续接已确认的免费绑定 B（不回 GLM / A）');
+      fx.setClock('12:10:00', 19);
+      fx.resetHits();
+      const rBack = await fx.ask(GF_GLM, { session: sC7, messages: LOOP_DONE });
+      eq([rBack.status, fx.seq()], [200, ['main/' + GF_GLM]], '19b-C-07e 下一安全点回到父意图 GLM（绑定确认后可回切）');
+
+      resetFx(); await fx.boot({ waitEligible: 2 });
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A || hit.model === GF_B) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '90' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      const tK0 = await teleGF();
+      fx.resetHits();
+      const rK = await fx.ask(GF_GLM, { session: sid() });
+      const stK = await fx.state(), recK = stK.recent[0], tK1 = stK.tele.goFree;
+      eq([rK.status, fx.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B, 'main/' + GF_KIMI]], '19b-C-07f 混合目录 GLM 耗尽 → A/B 均 429 → 外层 Kimi 成功');
+      eq([recK.billing === 'free', recK.routePath?.includes(GF_KIMI), tK1.succeeded - tK0.succeeded, tK1.exhausted - tK0.exhausted, tK1.entered - tK0.entered], [false, true, 0, 1, 1], '19b-C-07g Kimi 成功：billing 非 free、路径含 Kimi、免费段结算 exhausted=1 / succeeded=0 仅一次');
+
+      resetFx();
+      await fx.boot({ over: { fallbacks: { [GF_GLM]: [GF_V] } }, waitEligible: 2 });
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A || hit.model === GF_B) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '90' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      fx.resetHits();
+      const rNoK = await fx.ask(GF_GLM, { session: sid() });
+      eq([rNoK.status, rNoK.headers.get('x-relay-proxy-reject'), fx.seq()], [429, 'go-free-rate-limited', ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B]], '19b-C-07h 无 Kimi 外层后继：不造 Kimi，A/B 全 429 交回全池 429');
+
+      resetFx();
+      await fx.boot({ over: { fallbacks: { [GF_GLM]: [GF_KIMI] }, routing_rules: [{ id: 'glm-free-concurrent', phase: 'fallback', priority: 750, match: { logicalModels: [GF_GLM], failureKinds: ['concurrent'] }, action: { type: 'appendFallback', models: [GF_V] } }] }, waitEligible: 2 });
+      fx.behavior = hit => (hit.model === GF_GLM ? { status: 429, body: { error: { message: '[1308] quota exhausted' } } } : undefined);
+      fx.resetHits();
+      const rCond = await fx.ask(GF_GLM, { session: sid() });
+      eq([rCond.status, fx.seq()], [200, ['main/' + GF_GLM, 'main/' + GF_KIMI]], '19b-C-07i 父条件不匹配（仅 concurrent 追加 go-free）：GLM 额度耗尽直接走原 Kimi，不进免费池');
+
+      resetFx();
+      await fx.boot({ over: { max_attempts: 2 }, waitEligible: 2 });
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '90' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      fx.resetHits();
+      const rBud = await fx.ask(GF_GLM, { session: sid() });
+      eq([rBud.status, fx.seq()], [503, ['main/' + GF_GLM, 'go/' + GF_A]], '19b-C-07j 总尝试预算 max_attempts=2 跨外层与免费段共用：GLM + A 两次后不再发 B / Kimi');
+    } finally { await fx.close(); }
+  }
 } catch (e) {
   failed = true; console.error('FAIL ' + ((e && e.stack) || e));
 } finally {

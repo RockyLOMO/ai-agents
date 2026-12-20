@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-18 23:12 已上线，当前线上仍 = `2026-12-17g`**，`2026-12-19a` 尚未发布）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-18 23:12 已上线，当前线上仍 = `2026-12-17g`**；`2026-12-19a` 未发布，已被 `2026-12-19b` 复查修复候选替代，19b 同样尚未发布）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,7 +16,31 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-19a：OpenCode Go 免费模型自动发现、`go-free` 路由与嵌套兜底（开发完成，未发布；线上仍为 `17g`）
+## 2026-12-19b：OpenCode Go 免费路由 19a 复查修复（候选，本地验证完成，未发布；线上仍为 `17g`）
+
+> 按 `docs/2026-12-19-relay-hub-go-free-19b-review-fix-plan.md` 修复 19a 复查的 R-01～R-10（T-01～T-10），保留 `go_free.enabled` 默认 `false`、不自动开启套餐末级。**未执行 A-32 真实账号核验与 AnZhi-PC 发布**；线上仍为 `2026-12-17g`。
+
+1. **身份、分类与目录证据分离（T-01 / T-02）**：
+   - `classifyRequest` 固定顺序：精确逻辑名 → 已保护真实 ID（`knownFreeIds` / `pinned_ids` / `-free` / 当前独立免费证据）→ 已注册 Go 前缀 → 普通路由；旧目录行（含 `unavailable` 与静态同名行）只作诊断，不凭成员关系进入受保护集合或历史。静态真实冲突 / 跨 key 改价只隔离对应 ID（`go-free-collision`）；普通付费项、缺价项不污染索引。
+   - 目录能力字段与受控 `report_sum` 探针共用证据：`tools.supported` 三态合并（任一显式 `false` 拒绝）、`tool_choice` 只保留端点声明的 `auto`/`none`、图片精确匹配 `image/png|jpeg|webp` 且显式禁用优先；归一能力 / 限制 / 端点进 `metaSig`，目录元数据变化即撤旧探针并重走两阶段发布。探针与兼容集合按 key × 真实 ID 隔离，全部不兼容回 400 `go-free-incompatible`，未验证的 `count_tokens` 回 501。已注册的 Go 前缀普通模型正文按真实 wire ID 重写（gzip / 明文均改写），未知前缀 404、带前缀逻辑名 400。
+2. **认证拒绝即时撤权与到期（T-03 / T-06）**：
+   - 目录 401/403 到达即按 key 置 `keyBlocked`、递增资格代次，清旧探针 / 排队操作；全批失败也不等刷新结束。合法 200 空表 / 删 ID 立即移除，空表或全拒绝 `blocked` + 503 `go-free-catalog`（业务 / 探针 0 命中）；临时 5xx 沿用有效旧记录，恢复须新探针通过。热删 / 换 key 不复活。
+   - `catalogUntil = lastGoodCatalog + (refresh_minutes + 15) min`，`usableUntil = min(catalogUntil, expires_at, probeAt + 24h)`；A 在 12:05 到期后 12:06 B 仍可点名 / V 首选 / 会话续接，12:07 全过期本地拒绝 0 命中；每把 key 每模型独立到期，互不续期。
+3. **发送边界与不可重放（T-04）**：
+   - 免费分支在最终准入通过且创建真实请求前一次性记账（实际 ID / key / sends / hadRealSend），预检不记账；`Transport` 区分未创建、确证未接通、可能已送达、已提交。仅确证未接通且无下游提交时逻辑池可转下一 ID；送达不明 / 写后断连 / 超时 / SSE 开始后断连 / 半截非流均不重放，本地 502 或关闭已提交流；取消与上传失败不重放、不转外层或套餐。
+4. **冷却 / 半开 / 过期与 429 恢复时间（T-05 / T-09）**：
+   - 排队 / 压缩等异步操作后、发送前同段复核资格 / 预算 / 冷却并取得半开所有权；并发槽 1 下首请求 429 冷却后，排队同 ID 请求本地拒绝，不再发送。半开在途峰值 1，令牌绑定 `coolGen`，成功 / 429 / 取消均幂等释放，20 轮 queue 与 20 轮 half-open 回归通过。
+   - 全池仅可恢复模型级限流时返回 429 + `max(1,ceil((minDeadline-now)/1000))` 的 `Retry-After`（含已有历史冷却、HTTP 日期、缺省 60 秒、最小 1 秒）；账号级 / 混合错误 / 预算用尽不伪造全池 429。
+5. **免费段与整条请求分别结算（T-07）**：
+   - 免费段进入保存父意图 / 路径位置，离开仅结算一次；实际发出时追加目标，最终计费取最终目标。GLM 配额耗尽 → A 429 → B 成功即停且 billing `free`、池 `succeeded=1`；B 也耗尽且有 Kimi 时路径 `glm-5.4 → go-free → alpha-free → bravo-free → kimi-k3`、billing 非 `free`、`succeeded=0/exhausted=1`；无 Kimi 不追加。工具循环续接仅认可合法绑定，安全点再回 GLM；同一会话三个 requested 状态隔离。
+6. **状态持久保护、401 换 key 上限与 17f 小项（T-08 / T-10）**：
+   - 免费身份状态独立 `go-free-<port>/go-free-state.v1.json`（位于 `PERSIST.file` 同目录，否则配置目录），含 `knownFreeIds`（上限 4096）/ UTC 日探针预算；新 ID 先待保护、串行原子落盘成功后才发布，写失败继续拦截并下轮重试；损坏 / 不可读明确告警、拒绝覆盖与新增放行，仅拒绝未知无后缀模型，已注册普通模型可用。热关闭保留保护、不发现 / 不探测 / 不写盘、缺文件不建目录；不同端口不互读。
+   - 同一真实 ID 整条请求最多一次 401 换 key（排除旧 key、只用同 ID 同渠道已核验兼容替补，创建时消费许可）；3 把 key 全 401 最多两次发送，第二次 401 立即 401；`count_tokens` 至多一次；替补排队期间撤权不复活。
+   - `ToolChoice` 透传、`metaSig` 目录验证与 401 / 429 / 500 / 超时分类沿用既有策略；新增 `go-free-catalog` / `go-free-collision` / `go-free-incompatible` / `go-free-state-corrupt` 明确拒绝码。
+
+**版本 / 验证 / 快照**：`BUILD = '2026-12-19b'`；附录 `A-01～A-19` 复现 **19/19 PASS**；定向 9 套 / 全量 16 套 `run_all.ps1` 全部 exit=0、0 FAIL（`test_go_free` 110、`test_routing_core` 550、`test_model_switch` 131、`test_release_routing` 367、`test_resources` 154、`test_persist` 144、`test_sessions` 177 次请求、`test_settings` 133、`test_ajax` 49 等）；`tplcheck.mjs` exit=0（`SYNC script=D7670ABDBC66D420 ok=True build=2026-12-19b core=9`，26/26）；`guardtest.mjs` **40/40**；`mirror_local.mjs` 四变体（`off` / `default` / `pending` / `active`，带 `persist live`）各 **55 PASS / 0 FAIL**；A-31 六场复验通过（`2-19b-off` P95 `+0.32ms` / CPU `+0.5%` / heap `+6.19MiB`；`3-19b-on-unused` P95 `+0.22ms` / CPU `-1.6%` / heap `+6.38MiB`；六场 sync `0/0`；场景 4/5/6 发送序列硬条件全部核对）。快照 `.ai-agents/relay-hub/builds/relay-retry-proxy.2026-12-19b/`（10 个源码文件 + `manifest.json`，入口 `359,369` 字节，SHA256 前 16 位 `D7670ABDBC66D420`；历史 `17g` / `19a` 快照未改）。**未做**：A-32 真实 OpenCode Go 账号核验（待授权）、AnZhi-PC 发布与回滚演练。
+
+## 2026-12-19a：OpenCode Go 免费模型自动发现、`go-free` 路由与嵌套兜底（开发完成，未发布；线上仍为 `17g`；19b 已修复其复查问题）
 
 > 按 `docs/2026-12-19-relay-hub-go-free-routing-plan.md` 实施。新增 `core/go-free-pool.mjs`（core 模块 8 → 9 个，仍零第三方依赖、单向无环）。**默认关闭（`go_free.enabled = false`）**，尚未执行真实账号联调（A-32，待授权）及 AnZhi-PC 发布，当前线上仍为 `2026-12-17g`。
 

@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -20,6 +20,7 @@ import * as SS from '../../../relay-hub/core/session-store.mjs';
 import * as TE from '../../../relay-hub/core/telemetry.mjs';
 import * as PA from '../../../relay-hub/core/provider-adapter.mjs';
 import * as CS from '../../../relay-hub/core/config-store.mjs';
+import * as GF from '../../../relay-hub/core/go-free-pool.mjs';
 import * as TR from '../../../relay-hub/core/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -971,7 +972,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19a', '2026-12-19a'], 'J2b buildOf 从入口读出当前版本号（2026-12-19a）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19b', '2026-12-19b'], 'J2b buildOf 从入口读出当前版本号（2026-12-19b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1111,6 +1112,186 @@ try {
     const lvGF = prGF.levels(dGF);
     const poolLv = lvGF.find(l => l.isGoFree);
     eq([!!poolLv, poolLv?.kind, poolLv?.targets.length, poolLv?.ruleId, poolLv?.kinds], [true, 'pool', 0, 'glm-quota-free', ['exhausted']], 'C15 ProviderRouter 输出虚拟 pool 节点（targets 为空、不造 wireModel）');
+  }
+  // ================= 19b C-01 / C-02 / C-06 / C-09 单元回归 =================
+  console.log('=== 19b C-01/C-02/C-06/C-09 核心单元 ===');
+  {
+    const KIMI19 = 'kimi-k3', GO_A19 = 'alpha-free', GO_B19 = 'bravo-free', GO_Q19 = 'subq-savant-1.4-free';
+    const t19 = at('12:00:00', 19);
+    const item = (id, { price = 0, caps = null, modalities = null, api = null, go = null, limit = null, expiresAt = null } = {}) => {
+      const o = { id, type: 'chat', limit: { context: 4194304, output: 131072, ...(limit || {}) }, cost: { text: { input: { price }, output: { price } } }, go: { monthly_usage: price ? 10 : null, training: false, zdr: true, ...(go || {}) }, capabilities: { tool_call: true, reasoning: { supported: true }, structured_output: true, ...(caps || {}) } };
+      if (modalities) o.modalities = modalities;
+      if (api) o.api = api;
+      if (expiresAt !== null) o.expires_at = expiresAt;
+      return o;
+    };
+    const cfg19 = () => ({ ...CS.GO_FREE_DEFAULTS, enabled: true, allow_training: true, probe_top: 4, probe_daily_limit: 100, refresh_minutes: 15, tiers: {}, deny: [], pinned_ids: [] });
+    const probeSse19 = (() => {
+      const ev = (t, d) => `event: ${t}\ndata: ${JSON.stringify(d)}\n\n`;
+      return ev('message_start', { type: 'message_start', message: { id: 'm', role: 'assistant', usage: { input_tokens: 1, output_tokens: 1 } } })
+        + ev('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', name: 'report_sum', id: 't', input: {} } })
+        + ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"value":5}' } })
+        + ev('content_block_stop', { type: 'content_block_stop', index: 0 })
+        + ev('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } })
+        + ev('message_stop', { type: 'message_stop' });
+    })();
+    const fakeTransport = (getCatalog) => ({
+      async requestSmall(go, opts) {
+        const key = String(opts.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        const r = getCatalog(key) || {};
+        if (r.error) return { error: r.error };
+        return { status: r.status ?? 200, text: JSON.stringify({ object: 'list', data: r.data || [] }), headers: r.headers || {} };
+      },
+      async send() { const req = { destroy() {} }; const res = Readable.from([Buffer.from(probeSse19)]); res.statusCode = 200; return { req, res }; },
+      async sleep() { return true; },
+    });
+    const makePool19 = ({ keys, cfgRef, nowRef, transport, stateDir }) => {
+      const p = new GF.GoFreePool({
+        transport, getGoEndpoint: () => ({ url: new URL('https://opencode.ai') }),
+        getPool: () => ({ KEYS: keys, groupWeight: () => 1 }), getConfig: () => cfgRef.cfg,
+        isAdmitted: () => true, stateDir, now: () => nowRef.now, log: () => {}, build: 'unit-19b', probeSpacingMs: 0,
+      });
+      p.started = true;
+      return p;
+    };
+
+    // ---- C-01 目录诊断 / 身份 / 分类 ----
+    const staticKnown19 = id => id === GLM || id === KIMI19 || id === FLASH;
+    const isGoStatic19 = id => id === FLASH;
+    const clsBase = { knownFreeIds: new Set(), pinnedIds: new Set(['beam-contributor']), protectedIds: new Set([GO_A19]), collisionIds: new Set(), staticKnown: staticKnown19, isGoStatic: isGoStatic19 };
+    eq(GF.classifyGoRequest('opencode_go/' + FLASH, clsBase), { kind: 'normal', requested: FLASH, requestedRaw: FLASH, strippedPrefix: true }, '19b-C-01 带前缀静态 Flash 归普通路由并剥离前缀');
+    eq(GF.classifyGoRequest('opencode_go/no-such-model', clsBase).status, 404, '19b-C-01a 未知 Go 前缀目标 404');
+    eq(GF.classifyGoRequest('opencode_go/go-free', clsBase).status, 400, '19b-C-01b 带前缀 go-free 400');
+    eq(GF.classifyGoRequest(GLM, clsBase).kind, 'normal', '19b-C-01c 普通 GLM 不受保护集合影响');
+    const colCls = GF.classifyGoRequest(GO_A19, { ...clsBase, staticKnown: id => id === GO_A19 || id === GLM });
+    eq([colCls.kind, colCls.status, colCls.code], ['collision', 403, 'go-free-collision'], '19b-C-01d 受保护免费 ID 与静态定义重名 → 403 go-free-collision');
+    eq(GF.classifyGoRequest(GLM, { ...clsBase, staticKnown: id => id === GO_A19 || id === GLM }).kind, 'normal', '19b-C-01e 冲突只隔离对应 ID，普通模型继续路由');
+    const pC1 = makePool19({ keys: [{ key: 'k1', id: 'k1', group: 'a', account: 'ws1' }, { key: 'k2', id: 'k2', group: 'a', account: 'ws2' }], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } });
+    pC1.keyState.set('k1', { gen: 0, freeIds: new Set([GO_A19, GO_B19]), paidIds: new Set([GO_A19]), staticCollisionIds: new Set() });
+    pC1.keyState.set('k2', { gen: 0, freeIds: new Set(), paidIds: new Set(), staticCollisionIds: new Set() });
+    pC1._recomputeEvidence();
+    eq([pC1.collisionIds.has(GO_A19), pC1.collisionIds.has(GO_B19), pC1.protectedEvidenceIds.has(GO_B19)], [true, false, true], '19b-C-01f 跨 key 免费/收费证据冲突只隔离该 ID');
+    eq(GF.classifyGoRequest(GO_B19, { protectedIds: pC1.protectedEvidenceIds, collisionIds: pC1.collisionIds, staticKnown: staticKnown19 }).kind, 'pinned', '19b-C-01g 未冲突的免费证据 ID 受保护');
+    eq(GF.classifyGoRequest(GO_A19, { protectedIds: pC1.protectedEvidenceIds, collisionIds: pC1.collisionIds, staticKnown: staticKnown19 }).kind, 'collision', '19b-C-01h 冲突 ID 进入分类即拒绝');
+    const pC1b = makePool19({ keys: [{ key: 'k1', id: 'k1', group: 'a', account: 'ws1' }], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } });
+    pC1b._processKeyCatalog({ key: 'k1', id: 'k1' }, [item(GLM, { price: 1 }), item(KIMI19, { price: 1 }), item(FLASH, { price: 1 }), item('minimax-m4', { price: 1 }), item('plain-zero', { price: 0 }), item(GO_A19)], { now: t19, cfg: pC1b.getConfig(), denySet: new Set(), genAt: 0 });
+    eq([...pC1b.knownFreeIds], [GO_A19], '19b-C-01i 混合目录只把真正免费证据 ID 写入已知保护索引，付费/零价无证据不污染历史');
+    eq([GF.normalizeModel(item('plain-zero'), { now: t19 }).freeEvidence, GF.normalizeModel(item(GLM, { price: 1 }), { now: t19 }).freeEvidence], [false, false], '19b-C-01j 零价无证据与付费项不进入免费索引');
+
+    // ---- C-02 能力证据 / 探针 / 兼容校验 ----
+    const rawNoTool = item(GO_A19); rawNoTool.capabilities.tools = { supported: true }; rawNoTool.capabilities.tool_call = false;
+    eq(GF.normalizeModel(rawNoTool, { now: t19 }).reason, 'no-tools', '19b-C-02 显式 tool_call=false 压过 tools.supported=true，拒绝探测与发送');
+    const rawTools = item(GO_A19); delete rawTools.capabilities.tool_call; rawTools.capabilities.tools = { supported: true };
+    eq(GF.normalizeModel(rawTools, { now: t19 }).caps.tool_use, true, '19b-C-02a capabilities.tools.supported=true 归一为工具可用');
+    const rawUnknown = item(GO_A19); delete rawUnknown.capabilities.tool_call;
+    const nmUnknown = GF.normalizeModel(rawUnknown, { now: t19 });
+    eq([nmUnknown.ok, nmUnknown.caps.tool_use], [true, 'unknown'], '19b-C-02b 没有工具声明时保持 unknown，等待同 key 探针补证');
+    eq(makePool19({ keys: [], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } })._effectiveCaps({ caps: { ...nmUnknown.caps }, metaSig: nmUnknown.metaSig }, { ok: true, metaSig: nmUnknown.metaSig }).tool_use, true, '19b-C-02c 同 key 同签名有效探针可补基础工具能力');
+    eq(makePool19({ keys: [], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } })._effectiveCaps({ caps: { ...nmUnknown.caps }, metaSig: nmUnknown.metaSig }, null).tool_use, 'unknown', '19b-C-02d 无成功探针时工具能力仍未知');
+    eq(makePool19({ keys: [], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } })._effectiveCaps({ caps: { ...nmUnknown.caps, tool_use: false }, metaSig: nmUnknown.metaSig }, { ok: true, metaSig: nmUnknown.metaSig }).tool_use, false, '19b-C-02e 探针不能覆盖显式 false');
+    const nmMod = GF.normalizeModel(item(GO_Q19, { modalities: { input: ['text', 'image/png', 'image/jpeg', 'image/webp', 'application/pdf'], output: ['text'] }, api: { responses: { capabilities: { tools: { choice: ['auto', 'none'] } } } } }), { now: t19 });
+    eq([nmMod.ok, nmMod.caps.vision, nmMod.caps.image_input_mimes, nmMod.caps.tool_choices, nmMod.caps.tool_choices_source], [true, true, ['image/png', 'image/jpeg', 'image/webp'], ['auto', 'none'], 'api.responses.capabilities.tools.choice'], '19b-C-02f modalities 图片格式与 Responses choice 归一保留来源');
+    const nmText = GF.normalizeModel(item(GO_Q19, { modalities: { input: ['text', 'application/pdf'], output: ['text'] } }), { now: t19 });
+    eq([nmText.caps.vision, nmText.caps.image_input_mimes], [false, []], '19b-C-02g 仅 text/pdf 不构成视觉证据');
+    const nmExplicitNo = GF.normalizeModel(item(GO_Q19, { caps: { vision: false }, modalities: { input: ['text', 'image/png'], output: ['text'] } }), { now: t19 });
+    eq([nmExplicitNo.caps.vision, nmExplicitNo.caps.image_input_mimes], [false, []], '19b-C-02h 显式禁用视觉优先于 modalities');
+    const swBase = { from: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmMod.caps }, policy: 'aggressive', forced: false, midLoop: false, estimate: 10, maxTokens: 128, needs: {}, toolChoice: '', imageMimes: [] };
+    eq(MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmMod.caps }, needs: { vision: true }, imageMimes: ['image/png'] }).ok, true, '19b-C-02i 已声明 PNG 接受 PNG 图片请求');
+    eq(MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmMod.caps }, needs: { vision: true }, imageMimes: ['image/gif'] }).code, 'vision', '19b-C-02j 未声明图片格式按实际请求拒绝');
+    eq(MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmText.caps }, needs: { vision: true }, imageMimes: ['image/png'] }).code, 'vision', '19b-C-02k 仅 text 模型拒绝图片请求');
+    eq([MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmMod.caps }, toolChoice: 'auto' }).ok, MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmMod.caps }, toolChoice: 'any' }).code], [true, 'tool-choice'], '19b-C-02l auto/none 声明不扩展成 any/指定工具');
+    eq(MR.validateSwitch({ ...swBase, to: { logicalModel: GO_Q19, providerId: 'opencode', caps: nmUnknown.caps }, needs: { tools: true } }).code, 'tools', '19b-C-02m 未补证工具能力前工具请求被拒');
+    const sigBases = [nmMod.metaSig, nmText.metaSig, nmUnknown.metaSig];
+    eq(new Set(sigBases).size, 3, '19b-C-02n 图片能力 / 工具能力 / 元数据变化都纳入 metaSig');
+    const pC2 = makePool19({ keys: [{ key: 'k1', id: 'k1', group: 'a', account: 'ws1' }], cfgRef: { cfg: cfg19() }, nowRef: { now: t19 } });
+    pC2.probeCache.set('k1|' + GO_Q19, { ok: true, probeAt: t19, expiresAt: t19 + 24 * 3600e3, metaSig: nmMod.metaSig, eligGen: 0 });
+    const nmMod2 = GF.normalizeModel(item(GO_Q19, { modalities: { input: ['text', 'image/png'], output: ['text'] }, api: { responses: { capabilities: { tools: { choice: ['auto', 'none'] } } } } }), { now: t19 });
+    pC2._processKeyCatalog({ key: 'k1', id: 'k1' }, [{ ...item(GO_Q19, { modalities: { input: ['text', 'image/png'], output: ['text'] }, api: { responses: { capabilities: { tools: { choice: ['auto', 'none'] } } } } }) }], { now: t19, cfg: pC2.getConfig(), denySet: new Set(), genAt: 0 });
+    eq([nmMod2.metaSig !== nmMod.metaSig, pC2.probeCache.has('k1|' + GO_Q19)], [true, false], '19b-C-02o 元数据签名变化立即撤销旧探针');
+    const liveCompat = { id: GO_A19, keyEntries: [
+      { id: GO_A19, wireId: GO_A19, keyId: 'k1', caps: nmMod.caps, metaSig: 'a', training: false, probeAt: t19, probeOk: true, usableUntil: t19 + 3600e3 },
+      { id: GO_A19, wireId: GO_A19, keyId: 'k2', caps: nmUnknown.caps, metaSig: 'b', training: false, probeAt: t19, probeOk: true, usableUntil: t19 + 3600e3 },
+    ] };
+    const compatC2 = { history: { ok: true, safe: true }, policy: 'aggressive', estimate: 10, maxTokens: 128, needs: { tools: true }, toolChoice: '', imageMimes: [], midLoop: false, fromModel: GO_A19, fromCaps: null };
+    const compC2 = pC2._compatibleEntries(liveCompat, GO_A19, compatC2);
+    eq(compC2.map(e => e.keyId), ['k1'], '19b-C-02p 按 key×ID 筛选兼容集合：工具请求只投给声明/补证可用的 key');
+    const compImg = pC2._compatibleEntries(liveCompat, GO_A19, { ...compatC2, needs: { vision: true }, imageMimes: ['image/png'] });
+    eq(compImg.map(e => e.keyId), ['k1'], '19b-C-02q 同模型不同 key 的视觉/格式能力独立筛选');
+
+    // ---- C-06 每 key 每模型独立到期 ----
+    const cfgRef6 = { cfg: { ...cfg19(), refresh_minutes: 15 } };
+    const nowRef6 = { now: t19 };
+    const keys6 = [{ key: 'ok1', id: 'k1', group: 'a', account: 'ws1' }];
+    const cat6 = { data: [item(GO_A19, { expiresAt: new Date(t19 + 5 * 60000).toISOString() }), item(GO_B19)] };
+    const p6 = makePool19({ keys: keys6, cfgRef: cfgRef6, nowRef: nowRef6, transport: fakeTransport(() => cat6), stateDir: fs.mkdtempSync(path.join(sb.dir, 'gf19b-')) });
+    try {
+      await p6.refreshCatalog({ reason: 'unit' });
+      eq([p6.snapshot.byKeyModel.size, p6.snapshot.ranked.length], [2, 2], '19b-C-06 初始目录两模型均探针就绪');
+      eq(p6._liveRanked(t19 + 5 * 60000 - 1, cfgRef6.cfg).map(m => m.id), [GO_A19, GO_B19], '19b-C-06a 截止前 1ms A 仍有效');
+      eq(p6._liveRanked(t19 + 5 * 60000, cfgRef6.cfg).map(m => m.id), [GO_B19], '19b-C-06b 等于截止时刻 A 被剔除，B 不受连累');
+      eq(p6._liveRanked(t19 + 5 * 60000 + 1, cfgRef6.cfg).map(m => m.id), [GO_B19], '19b-C-06c 截止后 1ms B 仍可用');
+      eq(p6.buildFreeSegment({ mode: 'pool', now: t19 + 6 * 60000 }).units.map(u => u.actualId), [GO_B19], '19b-C-06d 12:06 直调 V 只选未过期的 B');
+      eq(p6.buildFreeSegment({ mode: 'pinned', pinnedId: GO_B19, now: t19 + 6 * 60000 }).units.map(u => u.actualId), [GO_B19], '19b-C-06e 12:06 点名 B 可用');
+      const pinExp = p6.buildFreeSegment({ mode: 'pinned', pinnedId: GO_A19, now: t19 + 6 * 60000 });
+      eq([pinExp.units.length, pinExp.reject?.status, pinExp.reject?.code], [0, 503, 'go-free-expired'], '19b-C-06f 12:06 点名已过期 A 本地拒绝 go-free-expired');
+      const recCat = { id: 'cat-bound-free', wireId: 'cat-bound-free', keyId: 'k1', eligGen: p6._keyGen('k1'), metaSig: 'm-cat', caps: nmMod.caps, fetchedAt: t19, expiresAt: 0 };
+      p6.probeCache.set('k1|cat-bound-free', { ok: true, probeAt: t19, expiresAt: t19 + 24 * 3600e3, metaSig: 'm-cat', eligGen: p6._keyGen('k1') });
+      eq(p6._usableUntil(recCat, p6.probeCache.get('k1|cat-bound-free'), { ...cfgRef6.cfg, refresh_minutes: 15 }), t19 + 30 * 60000, '19b-C-06g catalogUntil = fetchedAt + (refresh_minutes+15)min');
+      eq([!!p6._liveProbeRec(recCat, t19 + 30 * 60000 - 1, { ...cfgRef6.cfg, refresh_minutes: 15 }), p6._liveProbeRec(recCat, t19 + 30 * 60000, { ...cfgRef6.cfg, refresh_minutes: 15 }), p6._liveProbeRec(recCat, t19 + 30 * 60000 + 1, { ...cfgRef6.cfg, refresh_minutes: 15 })], [true, null, null], '19b-C-06h 目录时间到点即失效（前 1ms 有效、等于/后 1ms 无效）');
+      const recExp = { ...recCat, id: 'exp-bound-free', metaSig: 'm-exp', expiresAt: t19 + 5 * 60000 };
+      p6.probeCache.set('k1|exp-bound-free', { ok: true, probeAt: t19, expiresAt: t19 + 24 * 3600e3, metaSig: 'm-exp', eligGen: p6._keyGen('k1') });
+      eq(p6._usableUntil(recExp, p6.probeCache.get('k1|exp-bound-free'), { ...cfgRef6.cfg, refresh_minutes: 720 }), t19 + 5 * 60000, '19b-C-06i expiresAt 约束优先于目录时间');
+      const recProbe = { ...recCat, id: 'probe-bound-free', metaSig: 'm-pr' };
+      const probeOldAt = t19 - (24 * 3600e3 - 10 * 60000);
+      p6.probeCache.set('k1|probe-bound-free', { ok: true, probeAt: probeOldAt, expiresAt: probeOldAt + 24 * 3600e3, metaSig: 'm-pr', eligGen: p6._keyGen('k1') });
+      const cfgPr = { ...cfgRef6.cfg, refresh_minutes: 720 };
+      eq(p6._usableUntil(recProbe, p6.probeCache.get('k1|probe-bound-free'), cfgPr), t19 + 10 * 60000, '19b-C-06j usableUntil 取 catalogUntil / expiresAt / probeAt+24h 三者最小值');
+      eq([!!p6._liveProbeRec(recProbe, t19 + 10 * 60000 - 1, cfgPr), p6._liveProbeRec(recProbe, t19 + 10 * 60000, cfgPr), p6._liveProbeRec(recProbe, t19 + 10 * 60000 + 1, cfgPr)], [true, null, null], '19b-C-06k 探针时间到点即失效（前 1ms 有效、等于/后 1ms 无效）');
+      const recUnprobed = { ...recCat, id: 'unprobed-free', metaSig: 'm-un' };
+      eq(p6._liveProbeRec(recUnprobed, t19, cfgPr), null, '19b-C-06l 缺成功探针的记录不准入');
+    } finally { p6.stop(); }
+    const cfgRefM = { cfg: { ...cfg19(), refresh_minutes: 15 } };
+    const nowRefM = { now: t19 };
+    const keysM = [{ key: 'mk1', id: 'k1', group: 'a', account: 'ws1' }, { key: 'mk2', id: 'k2', group: 'a', account: 'ws2' }];
+    let catM = { mk1: { status: 200, data: [item(GO_A19)] }, mk2: { status: 200, data: [item(GO_A19)] } };
+    const pM = makePool19({ keys: keysM, cfgRef: cfgRefM, nowRef: nowRefM, transport: fakeTransport(k => catM[k]), stateDir: fs.mkdtempSync(path.join(sb.dir, 'gf19b-')) });
+    try {
+      await pM.refreshCatalog({ reason: 'unit' });
+      eq(pM._liveRanked(t19, cfgRefM.cfg).map(m => m.keyEntries.map(e => e.keyId)), [['k1', 'k2']], '19b-C-06m 初始两 key 都就绪');
+      nowRefM.now = t19 + 10 * 60000;
+      catM = { mk1: { status: 500, data: [] }, mk2: { status: 200, data: [item(GO_A19)] } };
+      await pM.refreshCatalog({ reason: 'unit' });
+      eq(pM.snapshot.byModel.get(GO_A19).keyEntries.map(e => [e.keyId, e.fetchedAt]), [['k1', t19], ['k2', nowRefM.now]], '19b-C-06n key1 失败不续期、key2 新目录只更新自己的 fetchedAt');
+      eq(pM._liveRanked(t19 + 30 * 60000 - 1, cfgRefM.cfg)[0]?.keyEntries.map(e => e.keyId), ['k1', 'k2'], '19b-C-06o 12:29:59.999 两 key 均有效');
+      eq(pM._liveRanked(t19 + 30 * 60000, cfgRefM.cfg)[0]?.keyEntries.map(e => e.keyId), ['k2'], '19b-C-06p 12:30:00 key1 到期被剔除，key2 新目录不延长旧资格');
+      const now30 = t19 + 30 * 60000; nowRefM.now = now30;
+      const kObj1 = keysM[0], kObj2 = keysM[1];
+      const targetM = { isGoFree: true, logicalModel: GO_A19, wireModel: GO_A19, providerId: 'opencode', compat: null };
+      const admK1 = pM.admitAttempt(targetM, 'k1', kObj1, now30);
+      const admK2 = pM.admitAttempt(targetM, 'k2', kObj2, now30);
+      eq([admK1.ok, admK1.reason, admK2.ok], [false, 'go-free-expired', true], '19b-C-06q 最终准入与读取一致：过期 key1 拒绝、有效 key2 放行');
+      const summ30 = pM.summary();
+      eq([summ30.eligibleCount, summ30.leader], [1, GO_A19], '19b-C-06r 12:30 leader/eligibleCount 只按有效 key2 计');
+      eq([pM.nestedFreeStatus({ model: GO_A19, providerId: 'opencode', via: 'go-free' }, { history: null }).ok, pM.buildFreeSegment({ mode: 'pool', now: now30 }).units.map(u => u.actualId)], [true, [GO_A19]], '19b-C-06s 嵌套续接与直调仍一致可用 B/A');
+      eq([pM.buildFreeSegment({ mode: 'pinned', pinnedId: GO_A19, now: now30 }).units.map(u => u.actualId)], [[GO_A19]], '19b-C-06t 12:30 点名仍成功（key2）');
+      nowRefM.now = t19 + 40 * 60000;
+      eq(pM._liveRanked(nowRefM.now, cfgRefM.cfg), [], '19b-C-06u 12:40 key2 也到期，全部过期后 0 候选');
+      const summ40 = pM.summary();
+      eq([summ40.eligibleCount, summ40.leader, summ40.state], [0, null, 'empty'], '19b-C-06v 全部过期后 summary eligibleCount=0、无 leader');
+      eq(pM.buildFreeSegment({ mode: 'pool', now: nowRefM.now }).units.length, 0, '19b-C-06w 全部过期后直调 V 0 个可发目标');
+      eq(pM.admitAttempt(targetM, 'k2', kObj2, nowRefM.now).reason, 'go-free-expired', '19b-C-06x 全部过期后最终准入拒绝 key2');
+    } finally { pM.stop(); }
+
+    // ---- C-09 Retry-After / 全池最早恢复时间解析 ----
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '5' }, body: '{}', now: t19 }).coolMs, 5000, '19b-C-09 模型级 429 解析 Retry-After 秒数');
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model' }, body: '{}', now: t19 }).coolMs, 60000, '19b-C-09a 缺失 Retry-After 回退 60 秒');
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '0.2' }, body: '{}', now: t19 }).coolMs, 1000, '19b-C-09b 解析结果至少 1 秒');
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': new Date(t19 + 120000).toUTCString() }, body: '{}', now: t19 }).coolMs, 120000, '19b-C-09c 支持 HTTP 日期');
+    eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '5', 'x-ratelimit-reset': new Date(t19 + 90000).toUTCString() }, body: '{}', now: t19 }).coolMs, 90000, '19b-C-09d 同项多个有效重置约束取较晚者');
+    const acc9 = PA.classifyGoFailure({ status: 429, headers: { 'retry-after': '5' }, body: JSON.stringify({ error: { message: 'workspace monthly quota exceeded' } }), now: t19 });
+    eq([acc9.kind, acc9.stopChain, acc9.healthSample], ['account-rate-limit', true, false], '19b-C-09e 账号级 429 立即停链，不进入模型级冷却聚合');
+    const mix9 = PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '5' }, body: JSON.stringify({ error: { message: 'model rate limit' } }), now: t19 });
+    eq([mix9.kind, mix9.healthSample, mix9.coolMs], ['model-rate-limit', true, 5000], '19b-C-09f 模型级 429 作为全池最早恢复候选');
   }
 } catch (e) {
   failed = true;

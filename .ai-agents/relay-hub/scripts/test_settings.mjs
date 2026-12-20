@@ -18,13 +18,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import vm from 'node:vm';
 import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
+import { createGoFreeFixture, publicFree, GF_A, GF_GLM, GF_V } from './lib/go-free-19b-kit.mjs';
 
 const scratch = process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', 'relay-retry-proxy');   // 任务临时目录（没设 RELAY_TEST_DIR 就是 %TEMP%\ai\relay-retry-proxy）
 fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19a', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19b', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -597,6 +598,45 @@ try {
   addTime(80000);
   await q12(); await delay(200);                          // 这一次请求顺手去查（查成以前标签还是"更新失败"），等它查完再看
   check('12f 下一次查成了：回到没有标签', (await q12()) === '' && (await state()).goQuota.stale === false, JSON.stringify(await q12()));
+
+  console.log('=== 13 19b C-08 设置页保存 go_free 热开关与状态保护 ===');
+  {
+    const fx = await createGoFreeFixture('settings-c08');
+    try {
+      fx.setClock('12:00:00', 19);
+      const nsId = 'synthetic-nonsuffix';
+      const nsItem = { ...publicFree(nsId), go: { monthly_usage: null, training: false, zdr: false, free: true } };
+      fx.catalog = [nsItem, publicFree(GF_A)];
+      await fx.boot({ waitEligible: 2 });
+      const sf = path.join(path.dirname(fx.persistFile), 'go-free-' + fx.port, 'go-free-state.v1.json');
+      const beforeTxt = fs.readFileSync(sf, 'utf8'), beforeM = fs.statSync(sf).mtimeMs;
+      const s0 = (await fx.manage('settings=1')).json;
+      check('13a 设置数据含 go_free 配置且无 key 明文', s0?.routing?.go_free?.enabled === true && s0.routing.go_free.pinned_ids.includes('beam-contributor') && !/go-key-0001|main-1111/.test(JSON.stringify(s0)), json(s0?.routing?.go_free));
+      const gfOff = { ...s0.routing.go_free, enabled: false };
+      const pOff = await fx.manage('settings=1', { post: true, body: { routing: { go_free: gfOff } } });
+      const offOk = await waitOk(async () => (await fx.health()).routing?.goFree?.enabled === false, 6000);
+      fx.resetHits();
+      const rRefresh = await fx.refresh({ force: true });
+      const rV = await fx.ask(GF_V), rP = await fx.ask(nsId), rG = await fx.ask(GF_GLM);
+      await delay(200);
+      check('13b 设置页关 go_free 热生效：不改状态文件/不发现/不探测，V 与受保护无后缀 503，普通 GLM 200',
+        pOff.status === 200 && pOff.json?.ok === true && pOff.json?.changed?.includes('go_free') && pOff.json?.settings?.routing?.go_free?.enabled === false && offOk && rRefresh.status === 409 && rV.status === 503 && rP.status === 503 && rG.status === 200 && fx.catalogHits.length === 0 && fx.probeHits.length === 0 && fx.seq().join(',') === 'main/' + GF_GLM && fs.readFileSync(sf, 'utf8') === beforeTxt && fs.statSync(sf).mtimeMs === beforeM,
+        json([pOff.status, pOff.json?.changed, offOk, rRefresh.status, rV.status, rP.status, rG.status, fx.catalogHits.length, fx.probeHits.length]));
+      const cfgFileFx = path.join(fx.dir, 'relay-proxy.config.json');
+      const pBad = await fx.manage('settings=1', { post: true, body: { routing: { go_free: { ...gfOff, pinned_ids: ['go-free'] } } } });
+      check('13c 非法 go_free 保存 400：配置文件不动、内存仍关闭',
+        pBad.status === 400 && /go-free/.test(String(pBad.json?.error || '')) && (await fx.health()).routing.goFree.enabled === false && JSON.parse(fs.readFileSync(cfgFileFx, 'utf8')).go_free.enabled === false,
+        json([pBad.status, pBad.json?.error]));
+      const pOn = await fx.manage('settings=1', { post: true, body: { routing: { go_free: { ...gfOff, enabled: true } } } });
+      const onOk = await waitOk(async () => (await fx.health()).routing?.goFree?.enabled === true, 6000);
+      await fx.waitEligible(2, 12000);
+      fx.resetHits();
+      const rV2 = await fx.ask(GF_V);
+      check('13d 设置页重新开启：热生效、自动刷新并恢复候选，V 200 只发一次 go/A',
+        pOn.status === 200 && pOn.json?.ok === true && onOk && rV2.status === 200 && fx.hits.length === 1 && fx.hits[0].site === 'go' && fx.hits[0].model === GF_A,
+        json([pOn.status, pOn.json?.changed, onOk, rV2.status, fx.hits.map(h => h.site + '/' + h.model)]));
+    } finally { await fx.close(); }
+  }
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（设置 / 夜间规则 / 备注 / 刷新间隔）${fail ? `，FAIL ${fail}` : ''}`);

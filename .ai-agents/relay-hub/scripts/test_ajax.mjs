@@ -7,11 +7,12 @@
 // 用法: node test_ajax.mjs（要和 PowerShell 套件错开：共用 %TEMP%\ai\relay-retry-proxy\dev 和 4018 / 8420 端口）
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
+import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_GLM, GF_KIMI } from './lib/go-free-19b-kit.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)), t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), mock = path.join(here, 'mock_chain.mjs').replace(/\\/g, '/');   // t = 工作目录（%TEMP%\ai\relay-retry-proxy\dev）；mock_chain.mjs 和本脚本在同一个目录
 fs.mkdirSync(t, { recursive: true });
@@ -330,6 +331,50 @@ try {
   console.log('=== J8 整个过程里页面脚本没有抛过异常，也没有发生过我没主动做的导航 ===');
   check('J8a 没有 Runtime.exceptionThrown', errors().length === 0, errors().join(' | ').slice(0, 300));
   check('J8b 导航次数 = 我主动的 4 次（首屏、J12、J11、J14）+ J14 换版引起的 1 次自动重载，自动刷新和切 tab 都没有整页跳转', navsAll() === myNavs + extraNavs && myNavs === 4 && extraNavs === 1, `navs=${navsAll()} mine=${myNavs} extra=${extraNavs}`);
+
+  console.log('=== 19b C-07 查询页 ajax：免费段路径/计费/耗尽兜底 ===');
+  {
+    const fx = await createGoFreeFixture('ajax-c07');
+    try {
+      fx.setClock('12:00:00', 19);
+      fx.catalog = [publicFree(GF_A), publicFree(GF_B)];
+      await fx.boot({ waitEligible: 2 });
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '10' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      fx.resetHits();
+      const r1 = await fx.ask(GF_GLM, { session: randomUUID() });
+      const st1 = await fx.state(), rec1 = st1.recent[0], g1 = st1.tele.goFree;
+      check('C-07a 免费段成功：GLM→A429→B200 即停，json 路径/计费/尝试次数/遥测只结算一次',
+        r1.status === 200 && JSON.stringify(fx.seq()) === JSON.stringify(['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B]) && rec1.routePath === `${GF_GLM} → go-free → ${GF_A} → ${GF_B}` && rec1.viaNode === 'go-free' && rec1.billing === 'free' && rec1.attempts === 3 && rec1.via === GF_B && g1.entered === 1 && g1.succeeded === 1 && g1.exhausted === 0,
+        JSON.stringify([r1.status, fx.seq(), rec1.routePath, rec1.billing, rec1.attempts, g1]));
+      const a1 = await fx.manage('ajax=1&tab=recent'), p1 = String(a1.json?.pane || '');
+      check('C-07b 调用 tab ajax：有 GLM→bravo-free 兜底行、无 Kimi、无 key 明文', a1.status === 200 && p1.includes(GF_GLM) && p1.includes('→') && p1.includes(GF_B) && p1.includes('go-model-429') && p1.includes('兜底') && !p1.includes(GF_KIMI) && !/go-key-0001|main-1111/.test(JSON.stringify(a1.json)),
+        a1.status);
+      const u1 = await fx.manage('ajax=1&tab=usage'), h1 = String(u1.json?.head || '');
+      const f1 = { status: u1.status, ready: h1.includes('data-gf-state="ready"'), leader: h1.includes('data-gf-leader="alpha-free"'), avail: h1.includes('可用 <b>2/2</b>'), cool: h1.includes('冷却 10s'), noKey: !/go-key-0001|main-1111/.test(h1) };
+      check('C-07c 用量 tab ajax 页头：Go 免费模型 ready、首选 alpha-free、可用 2/2、A 显示模型冷却', f1.status === 200 && f1.ready && f1.leader && f1.avail && f1.cool && f1.noKey,
+        JSON.stringify(f1) + ' ' + h1.slice(Math.max(0, h1.indexOf('gfp') - 60), h1.indexOf('gfp') + 420));
+
+      // A/B 都耗尽 → 外层 Kimi 接班：账单不再是 free，路径含 Kimi，免费段只结算 exhausted 一次
+      fx.setNowMs(Date.parse('2026-12-19T12:10:00+08:00'));
+      fx.behavior = hit => {
+        if (hit.model === GF_GLM) return { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+        if (hit.model === GF_A || hit.model === GF_B) return { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '30' }, body: { error: { message: 'model rate limit' } } };
+        return undefined;
+      };
+      fx.resetHits();
+      const r2 = await fx.ask(GF_GLM, { session: randomUUID() });
+      const st2 = await fx.state(), rec2 = st2.recent[0], g2 = st2.tele.goFree;
+      check('C-07d 免费段耗尽转 Kimi：有序路径 GLM→A→B→Kimi，计费非 free，succeeded 不增、exhausted 只加 1',
+        r2.status === 200 && JSON.stringify(fx.seq()) === JSON.stringify(['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B, 'main/' + GF_KIMI]) && String(rec2.routePath || '').includes(GF_KIMI) && rec2.billing !== 'free' && rec2.attempts === 4 && g2.succeeded === g1.succeeded && g2.exhausted === g1.exhausted + 1 && g2.entered === g1.entered + 1,
+        JSON.stringify([r2.status, fx.seq(), rec2.routePath, rec2.billing, rec2.attempts, g2]));
+      const a2 = await fx.manage('ajax=1&tab=recent'), p2 = String(a2.json?.pane || '');
+      check('C-07e 耗尽转 Kimi 后调用 tab ajax：行里有 Kimi、仍为兜底标记、无 key 明文', a2.status === 200 && p2.includes(GF_KIMI) && p2.includes('兜底') && !/go-key-0001|main-1111/.test(JSON.stringify(a2.json)), a2.status);
+    } finally { await fx.close(); }
+  }
   console.log(`build=${build} buildAuth=${buildAuth}`);
 } catch (e) {
   check('测试脚本自己跑完了', false, ((e && e.stack) || String(e)).slice(0, 600));

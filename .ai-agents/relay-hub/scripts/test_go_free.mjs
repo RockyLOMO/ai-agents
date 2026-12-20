@@ -201,9 +201,10 @@ const mockState = {
   catalog: [],
   catalogStatus: 200,
   catalogDelayMs: 0,
+  catalogByAuth: null, // 可选：按 Authorization 自定义每个 key 的目录回法 { auth: { status, data } }
   usage: { stale: false, remaining: 50, limited: false },
-  goBehavior: {}, // model -> (info) => { status, headers, body, sse }
-  mainBehavior: {}, // model -> (info) => { status, headers, body, sse }
+  goBehavior: {}, // model -> (info, res, req) => { status, headers, body, sse } | null（null = 自己写应答/挂起/断开）
+  mainBehavior: {}, // model -> (info, res, req) => { status, headers, body, sse } | null
   bizHits: [],
   probeHits: [],
   catalogHits: [],
@@ -218,6 +219,7 @@ function resetMock() {
   ];
   mockState.catalogStatus = 200;
   mockState.catalogDelayMs = 0;
+  mockState.catalogByAuth = null;
   mockState.usage = { stale: false, remaining: 50, limited: false };
   mockState.goBehavior = {};
   mockState.mainBehavior = {};
@@ -230,10 +232,14 @@ const mock = await serve(async (req, res) => {
   if (isProbe(req)) return answerProbe(res);
   if (req.method === 'GET' && req.url === '/inference/go/v1/models') {
     mockState.catalogHits.push({ auth: req.headers.authorization, url: req.url, at: Date.now() });
+    const auth = String(req.headers.authorization || '');
+    const per = mockState.catalogByAuth && mockState.catalogByAuth[auth];
     if (mockState.catalogDelayMs) await delay(mockState.catalogDelayMs);
-    res.writeHead(mockState.catalogStatus, { 'content-type': 'application/json' });
-    if (typeof mockState.catalog === 'string') return res.end(mockState.catalog);
-    return res.end(JSON.stringify({ object: 'list', data: mockState.catalog }));
+    const cat = per && per.data !== undefined ? per.data : mockState.catalog;
+    const st = per && per.status ? per.status : mockState.catalogStatus;
+    res.writeHead(st, { 'content-type': 'application/json' });
+    if (typeof cat === 'string') return res.end(cat);
+    return res.end(JSON.stringify({ object: 'list', data: cat }));
   }
   if (req.method === 'GET' && req.url === '/inference/go/v1/usage') {
     const pct = 100 - mockState.usage.remaining;
@@ -256,7 +262,8 @@ const mock = await serve(async (req, res) => {
   const table = isGo ? mockState.goBehavior : mockState.mainBehavior;
   const handler = table[model] || table['*'];
   if (handler) {
-    const r = handler(hit);
+    const r = await handler(hit, res, req);
+    if (r === null) return;
     if (r?.rawSseAbort) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm1', usage: { input_tokens: 5, output_tokens: 1 } } })}\n\n`);
@@ -520,12 +527,34 @@ try {
     mockState.bizHits = [];
     const rBefore = await call(relay, { model: GO_A, max_tokens: 128, messages: FRESH });
     t.eq([rBefore.status, mockState.bizHits.length], [429, 0], 'A-12b 冷却到期前 1ms 为 0 次发送');
-    // 90s 时 20 个并发点名 A，最多 1 个半开发送
+    // 90s 时 20 个并发点名 A：挂住首个半开响应，其余 19 个完成准入判定（必须全部被拒），放行前后真实命中数 / 半开峰值均为 1
     fs.writeFileSync(path.join(sb.dir, 'now'), String(tBase + 90000));
     mockState.bizHits = [];
-    mockState.goBehavior = {};
-    const conc = await Promise.all(Array.from({ length: 20 }, () => call(relay, { model: GO_A, max_tokens: 128, messages: FRESH })));
-    t.ok(conc.some(r => r.status === 200) && mockState.bizHits.filter(h => h.model === GO_A).length >= 1, 'A-12c 冷却到期后半开恢复成功');
+    let halfHits = 0, releaseHalf = null;
+    mockState.goBehavior = {
+      [GO_A]: (hit, res) => {
+        halfHits++;
+        if (halfHits === 1) return new Promise(resolve => {
+          let done = false;
+          const fin = v => { if (done) return; done = true; resolve(v); };
+          res.on('close', () => fin(null));
+          releaseHalf = fin;
+        });
+        return {};
+      },
+    };
+    let doneC = 0;
+    const concPs = Array.from({ length: 20 }, () => call(relay, { model: GO_A, max_tokens: 128, messages: FRESH }).then(r => { doneC++; return r; }));
+    const halfArrived = await waitUntil(() => mockState.bizHits.length === 1 && !!releaseHalf, { timeoutMs: 5000 });
+    const othersDone = await waitUntil(() => doneC >= 19, { timeoutMs: 5000 });
+    const beforeReleaseHits = mockState.bizHits.length;
+    if (releaseHalf) releaseHalf({});
+    const conc = await Promise.all(concPs);
+    t.eq([halfArrived, othersDone, beforeReleaseHits, conc.filter(r => r.status === 200).length, conc.filter(r => r.status === 429).length],
+      [true, true, 1, 1, 19], 'A-12c 20 并发点名半开：放行前真实命中 1、其余 19 个 429，仅首个成功');
+    mockState.bizHits = []; mockState.goBehavior = {};
+    const afterHalf = await call(relay, { model: GO_A, max_tokens: 128, messages: FRESH });
+    t.eq([afterHalf.status, mockState.bizHits.length], [200, 1], 'A-12d 半开成功后新请求可正常发送');
   } finally { await proc.stop(); }
 
   console.log('=== A-15/16/18/29 历史兼容、工具循环隔离、401/工作区 429 边界与嵌套持久化 ===');
@@ -603,6 +632,270 @@ try {
     const html = await fetch(relay + '/__relay_proxy_recent', { headers: { authorization: ADMIN_AUTH } }).then(r => r.text());
     t.ok(html.includes('Go 免费模型') && !html.includes('<script>alert('), 'A-24 看板含 Go 免费模型折叠区且无脚本注入');
   } finally { await proc.stop(); }
+
+  // ===== 19b-A：19a 复现脚本 19 项断言（A-01～A-19，保留原编号） =====
+  console.log('=== 19b-A-01～19 复现断言 ===');
+  const A19 = 'alpha-free', B19 = 'bravo-free', G19 = 'glm-5.4', K19 = 'kimi-k3', F19 = 'deepseek-v4.1-flash', M19 = 'minimax-m4', Q19 = 'subq-savant-1.4-free', V19 = 'go-free';
+  const row19 = (id, price = 0) => ({ id, type: 'chat', limit: { context: 4194304, output: 131072 }, cost: { text: { input: { price, cache: { read: 0 } }, output: { price } } }, go: { monthly_usage: price ? { go: 10 } : null, training: id !== Q19, zdr: false }, capabilities: { tool_call: true, reasoning: { supported: true }, structured_output: true, count_tokens: true } });
+  const public19 = id => { const m = row19(id); delete m.capabilities.tool_call; m.capabilities.tools = { supported: true }; m.modalities = { input: id === Q19 ? ['text', 'image/png', 'image/jpeg', 'image/webp', 'application/pdf'] : ['text'], output: ['text'] }; m.api = { responses: { capabilities: { tools: { choice: ['auto', 'none'] } } } }; return m; };
+  const persist19 = path.join(sb.dir, 'p19b', 'state.json');
+  let proc19 = null;
+  const ask19 = (model, extra = {}) => call(relay, { model, max_tokens: 128, messages: FRESH, ...extra }, { session: sid() });
+  const run19 = async (model, extra = {}) => { mockState.bizHits = []; const r = await ask19(model, extra); return [r.status, mockState.bizHits.map(h => (h.site === 'opencode' ? 'go/' : 'main/') + h.model)]; };
+  const manage19 = (q, post = false) => fetch(relay + '/__relay_proxy_recent?' + q, { method: post ? 'POST' : 'GET', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: post ? '{}' : undefined }).then(r => r.json());
+  async function refresh19() {
+    const gen = (await health(relay)).routing.goFree.generation;
+    const r = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
+    if (r.status !== 202) throw Error('refresh19 status ' + r.status);
+    if (!await waitUntil(async () => { const h = (await health(relay)).routing.goFree; return h.generation > gen && !h.refreshing; }, { timeoutMs: 12000 })) throw Error('refresh19 timeout');
+  }
+  async function boot19b(rows, n, { enabled = true, keyCount = 1, opencode = {}, go = {}, cfgOver = {} } = {}) {
+    if (proc19) { await proc19.stop(); proc19 = null; }
+    resetMock();
+    clock.set('12:00:00', 19);
+    mockState.catalog = rows;
+    const key_pool_file = sb.write('main19b.json', { keys: [{ key: 'mock-main-1111', group: 'a' }], allow: ['client'] });
+    const goKeys = sb.write('go19b.json', { keys: Array.from({ length: keyCount }, (_, i) => ({ key: 'fake-open-key-000' + i, group: 'a', account: 'ws1' })) });
+    const cfg = {
+      ...baseCfg, ...cfgOver,
+      key_pool_file, persist_file: persist19,
+      model_upstreams: { opencode: { base_url: mock.url + '/inference/go/anthropic', models: [F19], key_pool_file: goKeys, ...opencode } },
+      fallback_error_pattern: '1308|2056',
+      fallbacks: { [G19]: [V19, K19], [K19]: [G19] },
+      go_free: { ...baseCfg.go_free, enabled, allow_training: true, probe_top: 4, probe_daily_limit: 100, tiers: { [A19]: 91, [B19]: 71, [Q19]: 99 }, ...go },
+    };
+    sb.write('relay-proxy.config.json', cfg);
+    proc19 = await startProxy(sb.script, relay, { args: clock.args });
+    if (enabled && n > 0) {
+      const ready = await waitUntil(async () => { const h = (await health(relay)).routing.goFree; return h.eligibleCount >= n && !h.refreshing; }, { timeoutMs: 12000 });
+      if (!ready) throw Error('19b 目录未就绪 ' + JSON.stringify((await health(relay)).routing.goFree));
+    }
+  }
+  const limit19 = seconds => () => ({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': String(seconds) }, body: { error: { message: 'model rate limit' } } });
+  try {
+    await boot19b([...[G19, K19, F19, M19].map(x => row19(x, 1)), ...[Q19, 'beam-contributor', 'iceman-contributor-free'].map(public19)], 3);
+    for (const [label, id] of [['A-01', G19], ['A-02', K19], ['A-03', F19], ['A-04', M19]]) {
+      t.eq(await run19(id), [200, [(id === F19 ? 'go/' : 'main/') + id]], `19b-${label} 普通路由 ${id} 保持原分类`);
+    }
+    t.eq(await run19(V19), [200, ['go/' + Q19]], '19b-A-05 对照，V 普通文本 go/Q');
+    const tools19 = [{ name: 'add', description: 'math', input_schema: { type: 'object', properties: {} } }];
+    t.eq(await run19(V19, { tools: tools19 }), [200, ['go/' + Q19]], '19b-A-06 V 带 add 工具 go/Q');
+    t.eq(await run19(Q19, { tools: tools19 }), [200, ['go/' + Q19]], '19b-A-07 Q 带 add 工具 go/Q');
+    t.eq(await run19(Q19, { messages: [{ role: 'user', content: [IMAGE] }] }), [200, ['go/' + Q19]], '19b-A-08 Q 发送图片 go/Q');
+
+    mockState.catalogStatus = 403; await refresh19();
+    let [c9, s9] = await run19(V19); t.eq([c9 >= 400, s9], [true, []], '19b-A-09 目录 403 后 V 本地拒绝，业务 0 次');
+    let [c10, s10] = await run19(Q19); t.eq([c10 >= 400, s10], [true, []], '19b-A-10 目录 403 后点名 Q 本地拒绝，业务 0 次');
+
+    await boot19b([{ ...row19(A19), expires_at: '2026-12-19T04:05:00Z' }, row19(B19)], 2);
+    clock.set('12:06:00', 19);
+    t.eq(await run19(B19), [200, ['go/' + B19]], '19b-A-11 A 到期后 B 仍可点名');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: (hit, res, req) => { req.socket.destroy(); return null; } };
+    const a12 = await run19(V19);
+    t.eq([a12[1], a12[0]], [['go/' + A19], 502], '19b-A-12 上游收完正文即断开：只有 go/A 一次，不重放');
+
+    await boot19b([row19(A19), row19(B19)], 2, { opencode: { max_concurrent: 1 } });
+    mockState.goBehavior = { [A19]: async () => { await delay(300); return limit19(90)(); } };
+    mockState.bizHits = [];
+    const first13 = ask19(A19);
+    await waitUntil(() => mockState.bizHits.length === 1, { timeoutMs: 5000 });
+    const second13 = ask19(A19);
+    await Promise.all([first13, second13]);
+    t.eq(mockState.bizHits.map(h => (h.site === 'opencode' ? 'go/' : 'main/') + h.model), ['go/' + A19], '19b-A-13 排队期间进入冷却：两个请求合计只发一次 go/A');
+
+    await boot19b([row19(B19)], 1);
+    mockState.mainBehavior = { [G19]: () => ({ status: 429, body: { error: { message: '[1308] quota exhausted' } } }) };
+    mockState.goBehavior = { [B19]: limit19(90) };
+    const r14 = await run19(G19);
+    t.eq(r14, [200, ['main/' + G19, 'go/' + B19, 'main/' + K19]], '19b-A-14 GLM 配额耗尽 → B 模型级 429 → 外层 Kimi 成功');
+    const log14 = await manage19('json=1'), rec14 = log14.recent[0];
+    t.eq([rec14.billing === 'free', rec14.routePath?.includes(K19), log14.tele.goFree.succeeded, log14.tele.goFree.exhausted], [false, true, 0, 1], '19b-A-15 Kimi 成功不记免费：billing 非 free、路径含 Kimi、池计数 0/1');
+
+    const ns19 = 'synthetic-nonsuffix';
+    await boot19b([{ ...row19(ns19), go: { monthly_usage: null, training: false, free: true } }], 1);
+    t.eq(await run19(ns19), [200, ['go/' + ns19]], '19b-A-16 显式免费、零价无后缀 ID 可直用');
+    await boot19b([], 0, { enabled: false });
+    t.eq(await run19(ns19), [503, []], '19b-A-17 关闭重启后仍保护曾识别的无后缀免费 ID：503，业务 0 次');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: limit19(5), [B19]: limit19(90) };
+    const rate18 = await ask19(V19);
+    t.eq([rate18.status, rate18.headers.get('retry-after')], [429, '5'], '19b-A-18 全候选限流取最早恢复时间 5 秒');
+
+    await boot19b([row19(A19)], 1, { keyCount: 3 });
+    await refresh19();
+    t.ok(mockState.probeHits.length >= 3, '19b-A-19 前置：三把模拟 key 均已探测');
+    mockState.goBehavior = { [A19]: () => ({ status: 401, body: { error: { message: 'invalid api key' } } }) };
+    t.eq(await run19(A19), [401, ['go/' + A19, 'go/' + A19]], '19b-A-19 三把 key 均 401 时同真实 ID 最多两次发送，第二次 401 返回 401');
+  } finally { if (proc19) { await proc19.stop(); proc19 = null; } }
+
+  // ===== 19b-C-05：冷却到期半开只放一个；队列 / 半开各 20 轮（0 越权发送、0 重放、0 资源泄漏） =====
+  console.log('=== 19b-C-05 半开与队列 20 轮 ===');
+  try {
+    const c05Base = Date.parse('2026-12-19T12:00:00+08:00');
+    const setC05Now = ms => fs.writeFileSync(path.join(sb.dir, 'now'), String(ms));
+    // 队列场景：并发槽 1，首个在途后限流 90s，第二个排队；排队期间冷却生效 → 只发一次
+    await boot19b([row19(A19)], 1, { opencode: { max_concurrent: 1 } });
+    let queueRoundsOk = true, queueTotalHits = 0;
+    for (let r = 0; r < 20 && queueRoundsOk; r++) {
+      setC05Now(c05Base + r * 600000);
+      mockState.bizHits = [];
+      mockState.goBehavior = { [A19]: async () => { await delay(100); return limit19(90)(); } };
+      const first = ask19(A19), second = ask19(A19);
+      const [ra, rb] = await Promise.all([first, second]);
+      const hs = mockState.bizHits.filter(h => h.site === 'opencode' && h.model === A19).length;
+      queueTotalHits += hs;
+      if (ra.status !== 429 || rb.status !== 429 || hs !== 1 || mockState.bizHits.length !== 1) {
+        queueRoundsOk = false; console.log('C-05 queue round failed', r, ra.status, rb.status, hs, mockState.bizHits.map(h => h.model));
+      }
+    }
+    const qSettled = await waitUntil(async () => { const rs = (await health(relay)).resources; return rs && rs.inFlight === 0 && rs.queued === 0 && rs.buffered === 0; }, { timeoutMs: 4000 });
+    t.eq([queueRoundsOk, queueTotalHits, !!qSettled], [true, 20, true], '19b-C-05 队列场景 20 轮：每轮只发 1 次、排队请求全部 429、资源回基线');
+
+    // 半开场景：并发槽足够，20 个并发点名同时到达准入检查；挂住首个，其余 19 个完成准入判定；放行前真实命中与半开峰值均为 1
+    await boot19b([row19(A19)], 1);
+    const askHalf = async ctrl => fetch(relay + '/v1/messages?beta=true', {
+      method: 'POST', signal: typeof AbortSignal.any === 'function' ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(15000)]) : ctrl.signal,
+      headers: { 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': sid() },
+      body: JSON.stringify({ model: A19, max_tokens: 128, messages: FRESH }),
+    }).then(async rr => ({ status: rr.status, text: await rr.text() })).catch(e => ({ status: 0, error: e.name }));
+    let halfRoundsOk = true, halfLeakFree = true;
+    for (let r = 0; r < 20 && halfRoundsOk; r++) {
+      const tR = c05Base + r * 600000;
+      setC05Now(tR);
+      mockState.bizHits = [];
+      mockState.goBehavior = { [A19]: limit19(90) };
+      const rc = await ask19(A19);
+      if (rc.status !== 429) { halfRoundsOk = false; console.log('C-05 cool failed', r, rc.status); break; }
+      setC05Now(tR + 90000); // 精确到期
+      mockState.bizHits = [];
+      let roundHits = 0, releaseFirst = null;
+      mockState.goBehavior = {
+        [A19]: (hit, res) => {
+          roundHits++;
+          if (roundHits === 1) return new Promise(resolve => {
+            let done = false;
+            const fin = v => { if (done) return; done = true; resolve(v); };
+            res.on('close', () => fin(null));
+            releaseFirst = fin;
+          });
+          return {}; // 不该出现第二次命中；出现则直接回 200 让断言暴露
+        },
+      };
+      const ctrls = Array.from({ length: 20 }, () => new AbortController());
+      let doneCount = 0;
+      const ps = ctrls.map(c => askHalf(c).then(x => { doneCount++; return x; }));
+      const arrived = await waitUntil(() => mockState.bizHits.length >= 1 && !!releaseFirst, { timeoutMs: 5000 });
+      const others = await waitUntil(() => doneCount >= 19, { timeoutMs: 5000 });
+      const beforeRelease = mockState.bizHits.length;
+      const peakOk = arrived && others && beforeRelease === 1 && doneCount === 19 && roundHits === 1;
+      if (!peakOk) { halfRoundsOk = false; console.log('C-05 peak failed', r, { arrived, others, beforeRelease, doneCount, roundHits }); }
+      const mode = r % 3; // 0 成功 / 1 429 / 2 取消
+      if (mode === 0) releaseFirst?.({});
+      else if (mode === 1) releaseFirst?.(limit19(90)());
+      else { for (const c of ctrls) c.abort(); releaseFirst?.(null); }
+      const rs = await Promise.all(ps);
+      const statuses = rs.map(x => x.status);
+      const hitsAfterRelease = mockState.bizHits.length;
+      if (mode === 0) {
+        if (statuses.filter(s => s === 200).length !== 1 || statuses.filter(s => s === 429).length !== 19 || hitsAfterRelease !== 1) {
+          halfRoundsOk = false; console.log('C-05 success mode failed', r, statuses, hitsAfterRelease);
+        }
+        mockState.goBehavior = {};
+        mockState.bizHits = [];
+        const nxt = await ask19(A19);
+        if (nxt.status !== 200 || mockState.bizHits.length !== 1) { halfRoundsOk = false; console.log('C-05 after success failed', r, nxt.status, mockState.bizHits.length); }
+      } else if (mode === 1) {
+        if (statuses.filter(s => s === 429).length !== 20 || hitsAfterRelease !== 1) {
+          halfRoundsOk = false; console.log('C-05 429 mode failed', r, statuses, hitsAfterRelease);
+        }
+        mockState.goBehavior = {};
+        mockState.bizHits = [];
+        const nxt = await ask19(A19);
+        if (nxt.status !== 429 || mockState.bizHits.length !== 0) { halfRoundsOk = false; console.log('C-05 after 429 failed', r, nxt.status, mockState.bizHits.length); }
+      } else {
+        if (statuses.filter(s => s === 429).length !== 19 || statuses.filter(s => s === 0).length !== 1 || hitsAfterRelease !== 1) {
+          halfRoundsOk = false; console.log('C-05 cancel mode failed', r, statuses, hitsAfterRelease);
+        }
+        mockState.goBehavior = {};
+        mockState.bizHits = [];
+        const nxt = await ask19(A19);
+        if (nxt.status !== 200 || mockState.bizHits.length !== 1) { halfRoundsOk = false; console.log('C-05 after cancel failed', r, nxt.status, mockState.bizHits.length); }
+      }
+      const setRes = await waitUntil(async () => { const res = (await health(relay)).resources; return res && res.inFlight === 0 && res.queued === 0 && res.buffered === 0; }, { timeoutMs: 3000 });
+      if (!setRes) halfLeakFree = false;
+    }
+    t.eq([halfRoundsOk, halfLeakFree], [true, true], '19b-C-05 半开场景 20 轮：放行前 1 次真实命中 / 峰值 1；成功恢复、429 重新冷却、取消释放令牌，0 泄漏');
+  } finally { if (proc19) { await proc19.stop(); proc19 = null; } }
+
+  // ===== 19b-C-09：全池 429 最早恢复时间（返回次序、历史冷却、HTTP 日期 / 缺省、账号级 / 混合 / 预算） =====
+  console.log('=== 19b-C-09 全池 429 最早恢复时间 ===');
+  try {
+    const c09Base = Date.parse('2026-12-19T12:00:00+08:00');
+    const set09Now = ms => fs.writeFileSync(path.join(sb.dir, 'now'), String(ms));
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: limit19(90), [B19]: limit19(5) };
+    const swap09 = await ask19(V19);
+    t.eq([swap09.status, swap09.headers.get('retry-after'), mockState.bizHits.length], [429, '5', 2], '19b-C-09 交换返回次序（A 90s / B 5s）仍返回最早 5 秒');
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: limit19(5), [B19]: limit19(90) };
+    const ord09 = await ask19(V19);
+    t.eq([ord09.status, ord09.headers.get('retry-after')], [429, '5'], '19b-C-09a A 5s / B 90s 首次即返回 5 秒');
+    set09Now(c09Base + 5000);
+    mockState.bizHits = []; mockState.goBehavior = {};
+    const after09 = await ask19(V19);
+    t.eq([after09.status, mockState.bizHits.map(h => (h.site === 'opencode' ? 'go/' : 'main/') + h.model)], [200, ['go/' + A19]], '19b-C-09b 5 秒后按新时钟重算：A 恢复可用');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: limit19(5) };
+    const pin09 = await ask19(A19);
+    t.eq([pin09.status, pin09.headers.get('retry-after')], [429, '5'], '19b-C-09c 前置：点名 A 限流 5 秒');
+    mockState.bizHits = []; mockState.goBehavior = { [B19]: limit19(90) };
+    const hist09 = await ask19(V19);
+    t.eq([hist09.status, hist09.headers.get('retry-after'), mockState.bizHits.map(h => h.model)], [429, '5', [B19]], '19b-C-09d 历史冷却 A(5s) 与本次 B(90s) 合并取最早 5 秒，不沿用最后错误头');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = {
+      [A19]: () => ({ status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': new Date(c09Base + 45000).toUTCString() }, body: { error: { message: 'model rate limit' } } }),
+      [B19]: () => ({ status: 429, headers: { 'x-ratelimit-scope': 'model' }, body: { error: { message: 'model rate limit' } } }),
+    };
+    const date09 = await ask19(V19);
+    t.eq([date09.status, date09.headers.get('retry-after')], [429, '45'], '19b-C-09e HTTP 日期 + 缺省缺失头：有效日期 45 秒优先，缺失头回退 60 秒');
+    await boot19b([row19(A19)], 1);
+    mockState.goBehavior = { [A19]: () => ({ status: 429, headers: { 'x-ratelimit-scope': 'model' }, body: { error: { message: 'model rate limit' } } }) };
+    const miss09 = await ask19(A19);
+    t.eq([miss09.status, miss09.headers.get('retry-after')], [429, '60'], '19b-C-09f 缺失 Retry-After 回退 60 秒');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: () => ({ status: 429, headers: { 'retry-after': '5' }, body: { error: { message: 'workspace monthly quota exceeded' } } }) };
+    const acc09 = await ask19(V19);
+    t.eq([acc09.status, acc09.headers.get('retry-after'), mockState.bizHits.map(h => h.model)], [429, '5', [A19]], '19b-C-09g 账号级 429 立即停链：不尝试 B、不伪造全池最早时间');
+
+    await boot19b([row19(A19), row19(B19)], 2);
+    mockState.goBehavior = { [A19]: limit19(5), [B19]: () => ({ status: 400, body: { error: { message: 'bad request' } } }) };
+    const mix09 = await ask19(V19);
+    t.eq([mix09.status, mockState.bizHits.map(h => h.model)], [400, [A19, B19]], '19b-C-09h 混合失败（A 429 + B 400）不冒充全池 429，交回 400');
+
+    await boot19b([row19(A19), row19(B19)], 2, { cfgOver: { max_attempts: 1 } });
+    mockState.goBehavior = { [A19]: limit19(5), [B19]: limit19(90) };
+    const bud09 = await ask19(V19);
+    t.eq([bud09.status, bud09.headers.get('x-relay-proxy-reject'), bud09.headers.get('retry-after'), mockState.bizHits.map(h => h.model)], [503, 'go-free-exhausted', '15', [A19]], '19b-C-09i 尝试预算用尽不伪造全池 429：503 go-free-exhausted，只发 A');
+
+    console.log('=== 19b-C-10 401 换 key（go_free 补充） ===');
+    await boot19b([row19(A19)], 1, { keyCount: 2 });
+    let seen10 = '';
+    mockState.goBehavior = { [A19]: hit => { if (!seen10) { seen10 = hit.auth; return { status: 401, body: { error: { message: 'invalid api key' } } }; } return {}; } };
+    mockState.bizHits = [];
+    const r10 = await ask19(A19);
+    t.eq([r10.status, mockState.bizHits.length, new Set(mockState.bizHits.map(h => h.auth)).size, mockState.bizHits.every(h => h.model === A19)], [200, 2, 2, true], '19b-C-10a 两把 key：首次 401 换另一把成功即停，同 ID 两次且 key 不同');
+    await boot19b([row19(A19)], 1, { keyCount: 2 });
+    mockState.goBehavior = { [A19]: () => ({ status: 401, body: { error: { message: 'invalid api key' } } }) };
+    mockState.bizHits = [];
+    const r10c = await call(relay, { model: A19, messages: FRESH }, { count: true });
+    t.eq([r10c.status, mockState.bizHits.length], [401, 1], '19b-C-10b count_tokens 即使有多把 key 也至多发送一次');
+  } finally { if (proc19) { await proc19.stop(); proc19 = null; } }
 
   console.log(`PASS=${t.n} FAIL=0`);
 } finally {

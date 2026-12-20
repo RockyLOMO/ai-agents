@@ -238,7 +238,7 @@ import { GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './co
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-19a';
+const BUILD = '2026-12-19b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -489,7 +489,12 @@ function applyConfig(next, reg, { first = false } = {}) {
   tele.recentMax = next.RECENT_MAX; RECENT_MAX = next.RECENT_MAX; RECENT_USER = next.RECENT_USER; RECENT_HASH = next.RECENT_HASH; REFRESH_S = next.REFRESH_S;
   if (RECENT.length > RECENT_MAX) RECENT.splice(0, RECENT.length - RECENT_MAX);
   store.sweep();                                          // 上限调小了：多出来的会话马上淘汰（最久没活动的先走；强制了模型的最后走）
-  if (next.PERSIST.file !== PERSIST.file) { PERSIST.file = next.PERSIST.file; PERSIST.savedAt = 0; PERSIST.dirty = RECENT.length > 0 || sessions.size > 0 || notes.size > 0 || seenNames.size > 0 || tele.touched; }   // 手里有数据才要写；空着起步的不写空文件   // 刚打开或换了文件：新文件里还没有手里的数据，下一秒就写过去（不受"离上次保存的间隔"限制）；关掉就不再写（文件留着）
+  if (next.PERSIST.file !== PERSIST.file) {
+    PERSIST.file = next.PERSIST.file; PERSIST.savedAt = 0; PERSIST.dirty = RECENT.length > 0 || sessions.size > 0 || notes.size > 0 || seenNames.size > 0 || tele.touched;
+    const goBase = PERSIST.file ? path.dirname(PERSIST.file) : path.dirname(cfgPath);
+    const goDir = path.join(goBase, `go-free-${PORT}`);
+    if (goFreePool && goFreePool.stateDir !== goDir) goFreePool.setStateDir(goDir);
+  }   // 手里有数据才要写；空着起步的不写空文件   // 刚打开或换了文件：新文件里还没有手里的数据，下一秒就写过去（不受"离上次保存的间隔"限制）；关掉就不再写（文件留着）
   PERSIST.everyMs = next.PERSIST.everyMs;
   for (const w of next.warnings) if (!warned.has(w)) { warned.add(w); log('提示：' + w); }
   if (goFreePool) goFreePool.onConfigChange(next.goFree);
@@ -861,11 +866,13 @@ async function handle(clientReq, clientRes, rawBody) {
   let live = rawBody instanceof StreamBody ? rawBody : null;      // 还没收完的请求体：第一次发的时候边收边压边发
   let [src, requestedRaw] = anthropic ? bodyModel(live ? await live.head() : rawBody, canon) : ['', ''];   // src = 请求的模型（归一）；requestedRaw = 上游那边的写法
   if (live && isMsg && !src) { rawBody = await live.full(); live = null; [src, requestedRaw] = bodyModel(rawBody, canon); }   // model 不在开头：等整份请求体再找，按老路发
+  const clientModelRaw = requestedRaw;                     // 客户端请求体里的原文（rewrite / 校验用）
   const goClass = anthropic && goFreePool ? goFreePool.classifyRequest(requestedRaw, src) : { kind: 'normal', requested: src, requestedRaw };
   const isGoDirect = goClass.kind === 'pool', isGoPinned = goClass.kind === 'pinned', isGoSpecial = isGoDirect || isGoPinned;
-  if (goClass.kind === 'invalid' || goClass.kind === 'unknown-prefixed' || goClass.kind === 'collision') {
+  if (goClass.kind === 'invalid' || goClass.kind === 'unknown-prefixed' || goClass.kind === 'collision' || goClass.kind === 'blocked') {
     if (!clientKeyAllowed(clientReq)) return replyJson(clientRes, 401, errorBody('authentication_error', 'Invalid relay credential'));
-    return replyJson(clientRes, goClass.status, errorBody(goClass.status === 400 ? 'invalid_request_error' : goClass.status === 404 ? 'not_found_error' : 'permission_error', goClass.message), { 'x-relay-proxy-reject': goClass.code });
+    const errType = goClass.status === 400 ? 'invalid_request_error' : goClass.status === 404 ? 'not_found_error' : goClass.status === 403 ? 'permission_error' : 'api_error';
+    return replyJson(clientRes, goClass.status, errorBody(errType, goClass.message), { 'x-relay-proxy-reject': goClass.code });
   }
   if (goClass.strippedPrefix) { src = goClass.requested; requestedRaw = goClass.requestedRaw; }
   const requested = isGoSpecial ? goClass.requested : src, allowed = anthropic && clientKeyAllowed(clientReq), dedicated = anthropic && (isGoSpecial || registry.dedicated(requested));
@@ -896,7 +903,7 @@ async function handle(clientReq, clientRes, rawBody) {
   const loadHistory = async () => { if (!parsed) parsed = parseRequest(await whole()); return parsed; };   // 只在要跨模型 / 判断安全点 / 是不是新会话时才解析请求体
   if (isGoSpecial) {
     const fullObj = await loadHistory();
-    if (!fullObj || typeof fullObj.model !== 'string' || !fullObj.model.trim() || fullObj.model.trim() !== requestedRaw) {
+    if (!fullObj || typeof fullObj.model !== 'string' || !fullObj.model.trim() || fullObj.model.trim() !== clientModelRaw) {
       return replyJson(clientRes, 400, errorBody('invalid_request_error', 'Invalid or inconsistent model field in request body.'), { 'x-relay-proxy-reject': 'go-free-bad-request' });
     }
     if (!count && !Array.isArray(fullObj.messages)) {
@@ -924,6 +931,7 @@ async function handle(clientReq, clientRes, rawBody) {
     if (entryNow && isMsg && tracked) { if (d.deferred) entryNow.deferred = { rule: d.deferred.ruleId, reason: d.deferred.reason, at: t0 }; else delete entryNow.deferred; }   // 跨模型的意图这次让步了（工具循环中没验证过…）：会话列表里看得到"在等安全点"，到安全点自动切
     if (d.deferred) tr.reason = (({ 'manual-force': '强制', 'weekday-peak': '分流' }[d.deferred.ruleId] || '切回') + '等安全点：' + d.deferred.reason).slice(0, 60);
     tr.requested = d.recordRequested;                     // 夜间规则改发、会话又强制了别的模型时，记录里"要的是哪个"写强制的那个
+    if (goClass.strippedPrefix) tr.requested = String(clientModelRaw).trim().slice(0, 60);   // 保留原请求名用于审计
     tr.night = d.night;                                   // 1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM（页面"调用"tab 的说明里写）
     tr.forced = d.night || d.intentRuleId === 'manual-force' ? d.forced : '';
     tr.model = isMsg ? d.intentModel : ''; tr.cross = d.crossModel;
@@ -939,7 +947,7 @@ async function handle(clientReq, clientRes, rawBody) {
       ? (goFreePool?.snapshot.byModel.get(fm)?.caps || goFreePool?.snapshot.unavailable.find(u => u.id === fm)?.caps || registry.caps(fm, fromProv))
       : registry.caps(fm, fromProv);
     const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: fromCaps }, policy: snap.policy, forced: decision.forcedByDeadline,
-      midLoop: isMsg && !!h && !h.safe, estimate: h ? estimateContext(h, st) || 0 : 0, maxTokens: count ? 0 : (h?.maxTokens || 0), needs: count ? {} : (h ? historyNeeds(h) : {}), toolChoice: count ? '' : (h?.toolChoice || '') });
+      midLoop: isMsg && !!h && !h.safe, estimate: h ? estimateContext(h, st) || 0 : 0, maxTokens: count ? 0 : (h?.maxTokens || 0), needs: count ? {} : (h ? historyNeeds(h) : {}), toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     if (!v.ok) { lastCheck = (v.code + '：' + v.reason).slice(0, 160); log(`跨模型校验没有通过：${fm} → ${to.logicalModel}@${to.providerId}（${v.code}）${v.reason} ${clientReq.url}`); }
     return v;
   };
@@ -961,13 +969,19 @@ async function handle(clientReq, clientRes, rawBody) {
   let visitedSegments = null;                             // 已展开过的 go-free 逻辑段（一次请求最多展开一次；惰性创建）
   let attemptedFreeIds = null;                            // 本次请求已实际尝试过的免费模型 ID（惰性创建）
   let freePathSteps = null;                               // 审计路径：['go-free', 'alpha-free', ...]（惰性创建）
+  let routeSteps = null;                                  // 完整路径（含外层与 go-free 段），仅在有 go-free 参与的请求上惰性创建
   let goFreeEntered = false, goFreeSucceeded = false, goFreeExhausted = false, goFreeSubUsed = false;
-  let goFreeSegmentMeta = null;                           // { unverifiedExists, allModelTransientOr429, sawAccountStop, sawTerminalClient, hadRealSend, lastReject, cooling, skipped }
+  let goFreeSegmentMeta = null;                           // 免费段状态（见 makeFreeMeta）
   let outerExhausted = false, outerConcurrent = false;
   const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
   const shunned = new Set();                              // 发送前发现已经不可用 / 被删掉的 key 的稳定 ID：这个请求里不再选它（2026-12-17e）。每被拒一次就少一把可选的，所以"本地重新选 key"的次数是有限的
                                                           // 正常选 key、额度错误后的 key 轮换、half-open 回探都带着它（KeyPool 的 candidates / earliestKey / tryProbe 的 skip，2026-12-17f）
-  let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null, goFreeKeyRetried = null;
+  let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
+  const freeKeyRetried = new Set();                       // 已为某个真实 ID 用过一次 401 换 key 机会
+  let keyRetryPermit = null;                              // { model, keyId }：本次创建只允许该组合越过去重，创建请求时消费
+  let outerAttemptedAfterFree = false;                    // 离开免费段后是否真的发过外层目标
+  let fatalFreeReject = null;                             // 嵌套段全组认证拒绝时终止整条请求
+  const halfOpenTokens = new Set();                       // 本请求持有的半开冷却令牌（finish 幂等释放）
   let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '';   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403（它不能原样交回客户端）
   const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
   const crossCheckNow = async to => { const o = parseRequest(await whole()); return crossCheck(to, o ? inspectHistory(o) : inspectHistory(null)); };
@@ -983,6 +997,70 @@ async function handle(clientReq, clientRes, rawBody) {
     tr.rejectCode = reject?.code || 'go-free-empty';
     tr.reason = (reject?.code || 'go-free-empty').slice(0, 60);
     return replyJson(clientRes, code, errorBody(code === 400 ? 'invalid_request_error' : code === 429 ? 'rate_limit_error' : code === 404 ? 'not_found_error' : code === 403 ? 'permission_error' : 'api_error', reject?.message || 'No eligible OpenCode Go free model is available.'), hdr);
+  };
+  const addRouteStep = step => {
+    if (!routeSteps) routeSteps = [];
+    if (!step) return;
+    if (routeSteps.length && routeSteps[routeSteps.length - 1] === step) { tr.routePath = routeSteps.join(' → '); return; }
+    if (routeSteps.length >= 100) return;
+    routeSteps.push(step);
+    tr.routePath = routeSteps.join(' → ');
+  };
+  const makeFreeMeta = (seg, { direct, entry, parentIntent }) => ({
+    segmentId: seg?.segmentId || '',
+    direct, entry, parentIntent: parentIntent || '',
+    entered: false, settled: false, outcome: '',
+    hadRealSend: false,
+    unverifiedExists: !!seg?.unverifiedExists,
+    allModelTransientOr429: true,
+    sawAccountStop: false, sawTerminalClient: false, nonRateTerminal: false,
+    lastReject: seg?.reject || null,
+    cooling: [...(seg?.cooling || [])],
+    skipped: { ...(seg?.skipped || {}) },
+    attempted: new Map(), // modelId -> { kind, coolUntil }
+    budgetExhausted: false,
+  });
+  const settleFreeSegment = outcome => {
+    const meta = goFreeSegmentMeta;
+    if (!meta || meta.settled) return;
+    meta.settled = true; meta.outcome = outcome;
+    if (isGoPinned) return;                               // 点名不增加逻辑池成功 / 耗尽计数
+    if (outcome === 'succeeded') { goFreeSucceeded = true; tr.goFreeSucceeded = true; }
+    else if (outcome === 'exhausted') { goFreeExhausted = true; tr.goFreeExhausted = true; }
+    try {
+      goFreePool?.recordTrace({ at: Date.now(), requested: tr.requested || requested, entry: isGoDirect ? 'direct' : 'fallback', path: routeSteps?.length ? routeSteps.join(' → ') : GO_FREE_ALIAS, result: outcome, sends, skipped: meta.skipped || {} });
+    } catch { /* ignore */ }
+  };
+  const leaveFreeOutcome = meta => {
+    if (!meta) return 'skipped';
+    if (!meta.hadRealSend) return 'skipped';
+    if (meta.budgetExhausted) return 'budget';
+    if (meta.sawAccountStop || meta.sawTerminalClient || meta.nonRateTerminal) return 'blocked';
+    return 'exhausted';
+  };
+  const freeRateLimitInfo = (meta, now) => {
+    if (!meta || meta.budgetExhausted || meta.sawAccountStop || meta.sawTerminalClient || meta.nonRateTerminal) return { ok: false };
+    const attempts = [...meta.attempted.entries()];
+    const cooling = meta.cooling || [];
+    if (!attempts.length && !cooling.length) return { ok: false };
+    const deadlines = [];
+    for (const [, info] of attempts) {
+      if (info.kind !== 'rate-limit') return { ok: false };
+      if (Number.isFinite(info.coolUntil)) deadlines.push(info.coolUntil);
+    }
+    for (const c of cooling) {
+      if (c.coolKind !== 'rate-limit') return { ok: false };
+      if (Number.isFinite(c.coolUntil)) deadlines.push(c.coolUntil);
+    }
+    if (!deadlines.length) return { ok: false };
+    const earliest = Math.min(...deadlines);
+    return { ok: true, earliest, retryAfterS: Math.max(1, Math.ceil((earliest - now) / 1000)) };
+  };
+  const noteFreeFailure = (modelId, kind, coolUntil) => {
+    const meta = goFreeSegmentMeta;
+    if (!meta || isGoPinned) return;
+    meta.attempted.set(modelId, { kind, coolUntil });
+    if (kind !== 'rate-limit' && kind !== 'transient') meta.allModelTransientOr429 = false;
   };
   // §6 直调 go-free 套餐末级严格评估：任一证据不齐即拒发，默认 subscription_fallback=null
   const trySubscriptionFallback = async () => {
@@ -1009,6 +1087,7 @@ async function handle(clientReq, clientRes, rawBody) {
     const v = validateSwitch({
       to: target, from: target, policy: snap.policy, forced: false, midLoop: false,
       estimate: estimateContext(decision.history, entryNow?.stats), maxTokens: decision.history.maxTokens || 0, needs: historyNeeds(decision.history),
+      toolChoice: decision.history.toolChoice || '', imageMimes: decision.history.imageMimes || [],
     });
     if (!v.ok) return { ok: false };
     const reqBuf = swapModel(await whole(), target.wireModel);
@@ -1055,16 +1134,21 @@ async function handle(clientReq, clientRes, rawBody) {
         fromCaps: binding?.model ? goFreePool.snapshot.byModel.get(binding.model)?.caps || null : null,
         attemptedFreeIds, now, count,
       });
-      goFreeEntered = isGoDirect;
-      goFreeSegmentMeta = { unverifiedExists: seg.unverifiedExists, allModelTransientOr429: true, sawAccountStop: false, sawTerminalClient: false, hadRealSend: false, lastReject: seg.reject, cooling: seg.cooling, skipped: seg.skipped };
       if (!seg.units.length) {
         tr.viaNode = isGoDirect ? GO_FREE_ALIAS : '';
         tr.routePath = isGoDirect ? `${GO_FREE_ALIAS} -> none` : `${goClass.pinnedId} -> none`;
-        if (isGoDirect) goFreeExhausted = true;
         buildGoReply(seg.reject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
         return false;
       }
-      levels = [{ model: isGoDirect ? GO_FREE_ALIAS : goClass.pinnedId, kind: isGoDirect ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], targets: seg.units.map(u => ({ logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: u.halfOpen, halfOpenKeyObj: u.halfOpenKeyObj })) }];
+      goFreeEntered = isGoDirect;
+      goFreeSegmentMeta = makeFreeMeta(seg, { direct: isGoDirect, entry: 'direct', parentIntent: decision.intentModel });
+      goFreeSegmentMeta.entered = true;
+      if (!isGoPinned) {
+        tr.goFreeEntered = true;
+        if (isGoDirect) { routeSteps ||= []; addRouteStep(GO_FREE_ALIAS); }
+      }
+      tr.viaNode = isGoDirect ? GO_FREE_ALIAS : '';
+      levels = [{ model: isGoDirect ? GO_FREE_ALIAS : goClass.pinnedId, kind: isGoDirect ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], targets: seg.units.map(u => ({ logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: u.halfOpen, halfOpenKeyObj: u.halfOpenKeyObj, compat: u.compat })) }];
       units = levels[0].targets.map(t => ({ lv: levels[0], t, fails: 0, failMs: 0, done: false }));
       fbOn = isMsg && isGoDirect;
       quotaGaveUp.clear();
@@ -1078,17 +1162,27 @@ async function handle(clientReq, clientRes, rawBody) {
         mode: 'pool', entry: 'fallback', history: decision.history, calib: entryNow?.stats,
         policy: snap.policy, binding: nb.binding, fromCaps: nb.entry.caps, attemptedFreeIds, now, count,
       });
-      goFreeEntered = true;
-      goFreeSegmentMeta = { unverifiedExists: seg.unverifiedExists, allModelTransientOr429: true, sawAccountStop: false, sawTerminalClient: false, hadRealSend: false, lastReject: seg.reject, cooling: seg.cooling, skipped: seg.skipped };
       if (!seg.units.length) {
+        if (seg.stop) { buildGoReply(seg.reject); return false; }
         buildGoReply(seg.reject || { status: 400, code: 'history', message: 'Cannot continue nested go-free tool loop.' });
         return false;
       }
-      levels = [{ model: GO_FREE_ALIAS, kind: 'pool', isGoFree: true, checked: true, ruleId: 'existing-binding', kinds: ['any'], entry: 'fallback', targets: seg.units.map(u => ({ logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: false, halfOpenKeyObj: null })) }];
+      goFreeEntered = true;
+      goFreeSegmentMeta = makeFreeMeta(seg, { direct: false, entry: 'fallback', parentIntent: nb.parentIntent || decision.intentModel });
+      goFreeSegmentMeta.entered = true;
+      tr.goFreeEntered = true;
+      routeSteps ||= []; addRouteStep(GO_FREE_ALIAS);
+      tr.viaNode = GO_FREE_ALIAS;
+      levels = [{ model: GO_FREE_ALIAS, kind: 'pool', isGoFree: true, checked: true, ruleId: 'existing-binding', kinds: ['any'], entry: 'fallback', targets: seg.units.map(u => ({ logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: false, halfOpenKeyObj: null, compat: u.compat })) }];
       units = levels[0].targets.map(t => ({ lv: levels[0], t, fails: 0, failMs: 0, done: false }));
       fbOn = isMsg;
       quotaGaveUp.clear();
       return true;
+    }
+    if (decision.nestedFreeRevoked?.catalogBlocked) {
+      tr.rejectCode = 'go-free-catalog'; tr.reason = 'go-free-catalog';
+      replyJson(clientRes, 503, errorBody('api_error', 'OpenCode Go catalog authorization was rejected for all keys.'), { 'x-relay-proxy-reject': 'go-free-catalog', 'retry-after': String(snap.retry.finalRetryAfterS) });
+      return false;
     }
     if (decision.nestedFreeRevoked && decision.midLoop) {
       tr.rejectCode = 'history';
@@ -1102,6 +1196,7 @@ async function handle(clientReq, clientRes, rawBody) {
     }
     levels = providerRouter.levels(decision, { binding, preferRegistry: !binding || decision.history?.safe === true, wireHints });
     if (!levels.length) { deny({ code: 'unknown', reason: `没有能发 ${decision.intentModel} 的 provider（${decision.allowedProviders ? '夜间只允许 ' + decision.allowedProviders.join('、') : '没有配置'}）` }); return false; }
+    if (levels.some(l => l.isGoFree) || decision.fallbacks?.some(f => f.model === GO_FREE_ALIAS)) routeSteps ||= [];
     if (levels.length > 1 && snap.fallbackForce.has(decision.intentModel)) { levels.shift(); log(`联调（fallback_force）：${decision.intentModel} 的请求直接从兜底模型 ${levels[0].model} 开始发 ${clientReq.url}`); }   // 仅供联调：强制从第 1 级兜底模型开始发（同 16h 的 --fallback-force），跨模型的硬校验照做
     if (levels[0].isGoFree) { deny({ code: 'unknown', reason: 'go-free 不能作为外层首层' }); return false; }
     if (decision.crossModel || levels[0].targets[0].logicalModel !== decision.fromModel) {
@@ -1165,19 +1260,23 @@ async function handle(clientReq, clientRes, rawBody) {
         policy: snap.policy, binding: binding?.via === GO_FREE_ALIAS ? binding : null,
         fromCaps: registry.caps(fm, fromProv), attemptedFreeIds, now: Date.now(), count,
       });
-      goFreeSegmentMeta = { unverifiedExists: seg.unverifiedExists, allModelTransientOr429: true, sawAccountStop: false, sawTerminalClient: false, hadRealSend: false, lastReject: seg.reject, cooling: seg.cooling, skipped: seg.skipped };
       const idx = units.findIndex(x => x.lv === l);
       if (idx >= 0) {
         if (!seg.units.length) {
           units[idx].done = true;
-          goFreeExhausted = true;
+          if (seg.stop) { fatalFreeReject = seg.reject || { status: 503, code: 'go-free-catalog', message: 'OpenCode Go catalog authorization was rejected for all keys.' }; return false; }
           log(`${GO_FREE_ALIAS} 嵌套段无可用免费模型（${seg.reject?.code || 'empty'}），继续外层 ${clientReq.url}`);
           return false;
         }
-        const expanded = seg.units.map(u => ({ lv: l, t: { logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: u.halfOpen, halfOpenKeyObj: u.halfOpenKeyObj }, fails: 0, failMs: 0, done: false }));
+        goFreeEntered = true;
+        goFreeSegmentMeta = makeFreeMeta(seg, { direct: false, entry: 'fallback', parentIntent: decision.intentModel });
+        goFreeSegmentMeta.entered = true;
+        tr.goFreeEntered = true;
+        tr.viaNode = GO_FREE_ALIAS;
+        routeSteps ||= []; addRouteStep(GO_FREE_ALIAS);
+        const expanded = seg.units.map(u => ({ lv: l, t: { logicalModel: u.actualId, wireModel: u.wireModel, providerId: u.providerId, adapterId: u.adapterId, keyPoolRef: u.keyPoolRef, caps: u.caps, eligibleKeyIds: u.eligibleKeyIds, isGoFree: true, generation: u.generation, segmentId: u.segmentId, innerIndex: u.innerIndex, halfOpen: u.halfOpen, halfOpenKeyObj: u.halfOpenKeyObj, compat: u.compat }, fails: 0, failMs: 0, done: false }));
         l.targets = expanded.map(e => e.t);
         units.splice(idx, 1, ...expanded);
-        tr.viaNode = GO_FREE_ALIAS;
         return true;
       }
       return false;
@@ -1216,23 +1315,35 @@ async function handle(clientReq, clientRes, rawBody) {
   const tag = () => ` [${ui < units.length ? units[ui].t.providerId : PRIMARY}]${via ? ` [模型 ${decision.intentModel}→${via}]` : ` [模型 ${decision.intentModel}]`}${tr.forced ? ' [会话强制]' : ''}${tr.night ? ' [夜间规则]' : ''}${kLabel()}`;
   const giveUp = async (why, noReroute = false) => {       // 链走完 / 预算用完 / 一个能发的都没有。返回 true = 已经给客户端回了（调用方直接结束）；false = 没回 —— 候选按当前时刻重算过了，调用方从头再走
     if (goFreeEntered && !isGoPinned) {
-      goFreeExhausted = true;
-      tr.goFreeExhausted = true;
+      const meta = goFreeSegmentMeta;
+      const hadSend = !!meta?.hadRealSend;
       if (isGoDirect) {
-        const sub = await trySubscriptionFallback();
-        if (sub.ok) return true;
-        if (sub.reject) { buildGoReply(sub.reject); return true; }
+        settleFreeSegment(leaveFreeOutcome(meta));
+        if (hadSend) {
+          const sub = await trySubscriptionFallback();
+          if (sub.ok) return true;
+          if (sub.reject) { buildGoReply(sub.reject); return true; }
+        }
       }
-      goFreePool?.recordTrace({ at: Date.now(), requested: tr.requested || requested, entry: isGoDirect ? 'direct' : 'fallback', path: freePathSteps?.join(' → ') || GO_FREE_ALIAS, result: 'exhausted', sends, skipped: goFreeSegmentMeta?.skipped || {} });
-      if (!goFreeSegmentMeta?.hadRealSend && isGoDirect) {
-        buildGoReply(goFreeSegmentMeta?.lastReject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
-        return true;
-      }
-      if (isGoDirect && goFreeSegmentMeta?.hadRealSend && goFreeSegmentMeta.allModelTransientOr429 && !goFreeSegmentMeta.sawAccountStop && !goFreeSegmentMeta.sawTerminalClient) {
-        const any429 = lastErr?.status === 429;
-        const ra = lastErr ? Math.max(1, Math.ceil((parseRetryAfterMs(lastErr.headers, errTextOf(lastErr), Date.now()) || 60000) / 1000)) : snap.retry.finalRetryAfterS;
-        buildGoReply({ status: any429 ? 429 : 503, code: any429 ? 'go-free-rate-limited' : 'go-free-exhausted', retryAfterS: ra, message: any429 ? 'All eligible OpenCode Go free models are rate limited.' : 'All eligible OpenCode Go free models are temporarily unavailable.' });
-        return true;
+      if (!hadSend) {
+        if (isGoDirect) {
+          buildGoReply(meta?.lastReject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
+          return true;
+        }
+        settleFreeSegment(leaveFreeOutcome(meta));
+      } else {
+        if (!meta.settled) settleFreeSegment(leaveFreeOutcome(meta));
+        if (!outerAttemptedAfterFree) {
+          const rl = freeRateLimitInfo(meta, Date.now());
+          if (rl.ok) {
+            buildGoReply({ status: 429, code: 'go-free-rate-limited', retryAfterS: rl.retryAfterS, message: 'All eligible OpenCode Go free models are rate limited.' });
+            return true;
+          }
+          if (isGoDirect || meta.allModelTransientOr429) {
+            buildGoReply({ status: 503, code: 'go-free-exhausted', message: 'All eligible OpenCode Go free models are temporarily unavailable.' });
+            return true;
+          }
+        }
       }
     }
     // 夜间硬规则：整条链上此刻没有任何一个 provider 允许发 → 标准夜间错误（Retry-After = 距离窗口结束），不能把截止前那次上游错误原样带回（403 会被 Claude Code 当成鉴权失败）。
@@ -1275,6 +1386,7 @@ async function handle(clientReq, clientRes, rawBody) {
   };
   if (!(await plan(t0, decision))) return;                // 第一次：意图 → 候选（夜间截止后排队 / 退避里的重算见 reroute）
   const budgetOut = async () => {                          // 次数 / 总时长用完：不再发（零新增上游请求），按现有方式收尾（夜间规则 503 / 并发 429 / 最后一次真实的上游错误 / 结构化 503 + Retry-After）
+    if (goFreeSegmentMeta) { goFreeSegmentMeta.budgetExhausted = true; goFreeSegmentMeta.nonRateTerminal = true; }
     log(`${sends >= snap.retry.maxAttempts ? `重试次数用完（${snap.retry.maxAttempts} 次）` : `重试预算用完（${snap.retry.budgetMs}ms）`}，不再重试 ${clientReq.url}${tag()}`);
     return giveUp(sends ? '候选都用完了' : '重试预算用完', true);
   };
@@ -1291,8 +1403,15 @@ async function handle(clientReq, clientRes, rawBody) {
     if (!haveKey) {
       let found = false, again = false;
       while (ui < units.length && !found) {
-        const u = units[ui], model = u.t.logicalModel, now = Date.now();
-        if (!(await activate(u.lv))) { ui++; continue; }              // 第一次走到这一层（兜底模型）：激活条件 / 跨模型的硬校验过不了 → 整层跳过（也不回探），见 activate
+        let u = units[ui];
+        let model = u.t.logicalModel, now = Date.now();
+        if (!(await activate(u.lv))) {
+          if (fatalFreeReject) { buildGoReply(fatalFreeReject); return; }
+          ui++; continue;
+        }              // 第一次走到这一层（兜底模型）：激活条件 / 跨模型的硬校验过不了 → 整层跳过（也不回探），见 activate
+        u = units[ui]; model = u.t.logicalModel; now = Date.now();
+        if (u.t.isGoFreePoolNode) { ui++; continue; }
+        if (!u.t.isGoFree && goFreeEntered && !isGoPinned && goFreeSegmentMeta && !goFreeSegmentMeta.settled) settleFreeSegment(leaveFreeOutcome(goFreeSegmentMeta));
         if (!providerRouter.checkAdmission({ providerId: u.t.providerId, logicalModel: model }, graceBinding(), now).ok) {
           const r = await reroute();                      // 夜间截止落在了这个请求中间（退避 / 换 key 之后过了截止）：按当前时刻重算意图，改发夜间规则允许的候选
           if (r === 'again') { again = true; break; }
@@ -1302,8 +1421,19 @@ async function handle(clientReq, clientRes, rawBody) {
         const pool = poolOf(u.t.providerId), pooled = pooledFor(u);
         const onlyKeys = u.t.isGoFree ? u.t.eligibleKeyIds : null;
         if (u.t.isGoFree) {
-          if (attemptedFreeIds?.has(model) && !goFreeKeyRetried?.has(model)) { u.done = true; ui++; continue; }
+          const permit = keyRetryPermit && keyRetryPermit.model === model ? keyRetryPermit : null;
+          if (attemptedFreeIds?.has(model) && !permit) { u.done = true; ui++; continue; }
           const availGo = u.done ? [] : pool.candidates(model, pooled, now, lv(model), shunned, onlyKeys);
+          if (permit) {
+            const pi = pool.indexOf(permit.keyId);
+            if (pi >= 0 && availGo.includes(pi) && !shunned.has(permit.keyId)) {
+              keyIdx = pi; key = pool.KEYS[pi]; found = true; break;
+            }
+            keyRetryPermit = null;
+            if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+            settleFreeSegment('blocked');
+            return lastErr ? passError(clientRes, lastErr, tr) : buildGoReply({ status: 503, code: 'go-free-revoked', message: 'Replacement key is no longer eligible.' });
+          }
           if (availGo.length) {
             keyIdx = pool.choose(model, availGo, binding && binding.model === model && binding.providerId === u.t.providerId ? binding : null, now);
             key = keyIdx !== null && keyIdx >= 0 ? pool.KEYS[keyIdx] : null;
@@ -1336,18 +1466,8 @@ async function handle(clientReq, clientRes, rawBody) {
     const u = units[ui], model = u.t.logicalModel, providerId = u.t.providerId, dest = transport.endpoint(providerId), home = poolOf(providerId), pooled = pooledFor(u);
     const isGoUnit = !!u.t.isGoFree;
     if (probeChain) { probeChain = false; probing = true; }   // 回探失败后换下一把 key 接着探（同一条回探链）：这一次仍然算回探，不受"它还在熔断"的限制
-    via = u.lv === levels[0] && !isGoDirect ? '' : (isGoDirect ? model : model);                 // via 非空 = 本次请求已改用兜底模型
+    via = u.lv === levels[0] && !isGoDirect ? '' : model;                 // via 非空 = 本次请求已改用兜底模型
     if (isGoUnit && u.lv === levels[0] && !isGoDirect) via = '';
-    if (isGoUnit && (isGoDirect || u.lv.entry === 'fallback')) {
-      tr.viaNode = GO_FREE_ALIAS;
-      tr.billing = 'free';
-      freePathSteps ||= [];
-      if (!freePathSteps.includes(model)) freePathSteps.push(model);
-      tr.routePath = `${isGoDirect ? GO_FREE_ALIAS : decision.intentModel + ' → ' + GO_FREE_ALIAS} → ${freePathSteps.join(' → ')}@${providerId}`;
-    } else if (isGoPinned) {
-      tr.billing = 'free';
-      tr.routePath = `${goClass.pinnedId}@${providerId}`;
-    }
     tr.upstream = providerId;                              // 这条记录算在哪个上游头上（没等到 2xx 就被换掉的尝试也要有：页面的色条、统计都按它）
     let pool = home;                                       // pool = 读 / 记这把 key 状态用的"此刻的那一份池子"（key 池可能在这个请求排队 / 等请求体 / 压缩的期间热加载过 → 每次 await 之后 resync()）；home = 选 key、登记回探时的那一份
     // 2026-12-17e：key 的状态一律按稳定 ID 到"此刻的那一份池子"里重新找，不认发请求那一刻的实例和下标。返回这把 key 在当前池里的下标；
@@ -1355,19 +1475,31 @@ async function handle(clientReq, clientRes, rawBody) {
     const resync = () => { pool = poolOf(providerId); return key ? pool.indexOf(key.id) : pooled ? -1 : NO_KEY; };
     const gone = () => pooled && !!key && keyIdx < 0;      // 这把 key 已经不在当前池里：冷却 / 限额这些不往池子里写（下标是 -1，写了也没人读）
     let prevSentOnce = false, prevAttempted = false, prevSentAt;   // 这一次发送之前的几个状态（发送前被准入拒绝时要原样退回去）
-    let released = false, slot = false, claimedHalfOpen = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
-    const finish = () => { if (!released) { released = true; active.delete(tr); if (probing) home.probeDone(model); if (claimedHalfOpen) { claimedHalfOpen = false; goFreePool?.releaseHalfOpen(model, key); } if (slot) transport.release(dest); } };
+    let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
+    let sendCounted = false, pendingFreeReject = null, admittedToken = null, admittedCoolGen = 0, attemptHolder = null;
+    let attemptToken = null, attemptCoolGen = 0;
+    const finish = () => {
+      if (released) return;
+      released = true; active.delete(tr);
+      if (probing) home.probeDone(model);
+      for (const tok of halfOpenTokens) { try { goFreePool?.releaseHalfOpen(tok.model, tok.keyObj, tok); } catch { /* ignore */ } }
+      if (slot) transport.release(dest);
+    };
     try {
-      if (isGoUnit && !count && goFreePool) {
-        const claim = goFreePool.claimCooling(model, key, Date.now());
-        if (!claim.ok) {
+      // 预选和排队前只读：冷却命中不抢半开名额（半开所有权在最终准入里取得）
+      if (isGoUnit && goFreePool) {
+        const peek = goFreePool.peekCooling(model, key, Date.now());
+        if (!peek.ok) {
           if (isGoPinned) {
-            buildGoReply({ status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil((claim.waitMs || 60000) / 1000)), message: `Model ${model} is cooling down.` });
+            buildGoReply({ status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil((peek.waitMs || 1000) / 1000)), message: `Model ${model} is cooling down.` });
             return;
+          }
+          if (goFreeSegmentMeta) {
+            const h = goFreePool._getHealth(model, key);
+            if (!goFreeSegmentMeta.cooling.some(c => c.id === model && c.keyId === (key?.id || ''))) goFreeSegmentMeta.cooling.push({ id: model, keyId: key?.id || '', coolUntil: h.coolUntil || Date.now() + 1000, coolKind: h.coolKind || '' });
           }
           u.done = true; ui++; haveKey = false; continue;
         }
-        claimedHalfOpen = !!claim.halfOpen;
       }
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
       slot = true;
@@ -1383,17 +1515,13 @@ async function handle(clientReq, clientRes, rawBody) {
       if (pooled && key && (keyIdx < 0 || (!probing && !pool.usable(keyIdx, model, Date.now())))) {   // 排队期间它被删掉 / 停用了，或者别的请求把它熔断了：不再用它发，重新选（回探本来就用熔断中的 key，只看它还在不在；2026-12-17e）
         finish(); shunned.add(key.id); log(`key ${key.label} ${keyIdx < 0 ? '已经不在 key 池里' : '排队期间被熔断'}，不再用它发送，重新选 ${clientReq.url}`); continue;
       }
-      if (isGoUnit && !isGoPinned && goFreePool) {
-        const gfCheck = goFreePool.checkFinalAdmission(u.t, key?.id || '', Date.now(), { pinnedId: '', directFree: isGoDirect, attemptedFreeIds: goFreeKeyRetried?.has(model) ? null : attemptedFreeIds });
-        if (gfCheck) { finish(); u.done = true; ui++; continue; }
-      }
       const sentAt = Date.now();
       tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.keyRaw = key?.key || ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : ''; tr.caps = u.t.caps;   // 这次发往上游用的是哪个 key 和它在中转的分组（页面要显示；key 池随时可能热加载，所以记字符串；keyRaw 只在内存里用来结束时补查 keyInfo，绝不进 RECENT / 日志）
       if (!tr.sentAt) tr.sentAt = sentAt;
       if (body !== null && bodyFor !== u.t.wireModel) body = null;   // 换到另一种写法了（兜底模型 / 别的 provider）：请求体按这一层的 model 重新准备（whole() 给的始终是没改过的原文）
       if (!body) {                                        // 请求体留到发送前才准备（可能是还没收完的 StreamBody）
         bodyFor = u.t.wireModel;
-        if (u.t.wireModel !== requestedRaw) {
+        if (u.t.wireModel !== clientModelRaw) {
           if (!swapped.has(u.t.wireModel)) {
             const out = swapModel(await whole(), u.t.wireModel);
             if (tr.budget && !tr.budget.add(out.length)) throw new TransportError('budget', 'buffer budget exceeded', { status: 503 });
@@ -1409,9 +1537,25 @@ async function handle(clientReq, clientRes, rawBody) {
       sentOnce = true;                                    // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
       const headers = transport.filterRequestHeaders(clientReq.headers);
       getAdapter(u.t.adapterId).authHeaders(u.t.adapterId, dest === primary, headers, key ? key.key : null);
-      if (u.t.wireModel !== requestedRaw) clientRes.setHeader('x-relay-proxy-model', model);
+      if (u.t.wireModel !== clientModelRaw) clientRes.setHeader('x-relay-proxy-model', model);
       clientRes.setHeader('x-relay-proxy-upstream', providerId);
-      attempted = true; sends++;                           // 这次发送先记上（同 16h：排队之后就算"打过上游"）：连不上 / 被对端掐断也是一次真实的尝试（attempts、日志里的"含重试 N 次"都算它）
+      // 免费分支的 sends / 实际 ID 在 onCreated 里登记（最终准入通过、创建真实请求、写正文之前）；普通分支保持原语义
+      if (!isGoUnit) { attempted = true; sends++; sendCounted = true; }
+      const onCreated = () => {
+        if (isGoUnit) {
+          if (!sendCounted) { sendCounted = true; sends++; attempted = true; tr.attempts = sends; }
+          attemptedFreeIds ||= new Set(); attemptedFreeIds.add(model);
+          if (goFreeSegmentMeta) goFreeSegmentMeta.hadRealSend = true;
+          if (keyRetryPermit && keyRetryPermit.model === model && keyRetryPermit.keyId === (key?.id || '')) keyRetryPermit = null;
+          tr.billing = 'free';
+          if (isGoPinned) tr.routePath = `${goClass.pinnedId}@${providerId}`;
+          else addRouteStep(model);
+        } else {
+          tr.billing = '';
+          if (goFreeEntered) outerAttemptedAfterFree = true;
+          if (routeSteps) addRouteStep(model);
+        }
+      };
       // 统一最终准入（2026-12-17e）：Transport.send 在所有异步准备（排队之后的请求体、异步 gzip）都完成、真正创建 request 之前同步调用，每个 await 之后都来一遍。
       // 返回 '' = 可以发；否则是原因：client（客户端已经取消）/ night（最新的夜间硬约束不准发）/ key（这把 key 已经不可用或被删）/ attempts（真实尝试次数用完）/ budget（重试总时长用完）
       const admitted = () => {
@@ -1419,20 +1563,22 @@ async function handle(clientReq, clientRes, rawBody) {
         if (!providerRouter.checkAdmission({ providerId, logicalModel: model }, graceBinding(), Date.now()).ok) return 'night';
         if (pooled && key) { const p = poolOf(providerId), i = p.indexOf(key.id); if (i < 0 || (!probing && !p.usable(i, model, Date.now()))) return 'key'; }   // 每次真正发送前都查最新的那一份 key 池
         if (isGoUnit && goFreePool) {
-          const gfWhy = goFreePool.checkFinalAdmission(u.t, key?.id || '', Date.now(), { pinnedId: isGoPinned ? goClass.pinnedId : '', directFree: isGoDirect, attemptedFreeIds: goFreeKeyRetried?.has(model) ? null : attemptedFreeIds });
-          if (gfWhy) return gfWhy;
+          const allowAttempt = !!(keyRetryPermit && keyRetryPermit.model === model && keyRetryPermit.keyId === (key?.id || ''));
+          const adm = goFreePool.admitAttempt(u.t, key?.id || '', key, Date.now(), {
+            pinnedId: isGoPinned ? goClass.pinnedId : '', directFree: isGoDirect,
+            attemptedFreeIds: allowAttempt ? null : attemptedFreeIds, allowAttempt, count, holder: attemptHolder,
+          });
+          if (!adm.ok) { pendingFreeReject = adm; return adm.reason || 'go-free-admission'; }
+          pendingFreeReject = null;
+          if (adm.token) { attemptHolder = adm.token; admittedToken = adm.token; halfOpenTokens.add(adm.token); }
+          admittedCoolGen = adm.coolGen;
         }
-        if (sends > snap.retry.maxAttempts) return 'attempts';          // 这时 sends 已经把这一次算进去了
+        if (isGoUnit ? (sends + 1 > snap.retry.maxAttempts) : (sends > snap.retry.maxAttempts)) return 'attempts';          // free 分支 sends 在 onCreated 才加；普通分支 sends 已经把这一次算进去了
         if (round > 0 && Date.now() - t0 > snap.retry.budgetMs) return 'budget';   // 第一次正常发送不受总预算限制（上传 / 排队各有自己的超时，同 17d）；成功流的生成时间不受限（这里只在创建 request 之前）
         return '';
       };
-      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr).catch(e => { if (e instanceof TransportError && e.code === 'budget') sends--; throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
-      if (isGoUnit) {
-        attemptedFreeIds ||= new Set();
-        attemptedFreeIds.add(model);
-        if (goFreeSegmentMeta) goFreeSegmentMeta.hadRealSend = true;
-        goFreeKeyRetried?.delete(model);
-      }
+      const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted, onCreated }, tr).catch(e => { if (sendCounted && e instanceof TransportError && e.code === 'budget') { sends--; sendCounted = false; } throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
+      attemptToken = admittedToken; attemptCoolGen = admittedCoolGen;
       keyIdx = resync();                                    // 发送期间（异步 gzip）key 池可能又热加载过：结果要记到当前池里的同一把 key 上
       attempted = true; tr.attempts = sends;
       if (!tr.firstHead) tr.firstHead = Date.now();
@@ -1440,12 +1586,12 @@ async function handle(clientReq, clientRes, rawBody) {
       const needBody = isGoUnit
         ? (status >= 400 && status !== 200) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415))
         : (status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415)));
+      const confirmFreeSuccess = () => {
+        goFreePool?.recordSample(model, key, true, Math.max(0, (tr.headAt || Date.now()) - sentAt), 0, { token: attemptToken, coolGen: attemptCoolGen });
+        if (goFreeEntered && !isGoPinned) settleFreeSegment('succeeded');
+      };
       const bind = tracked ? () => {                        // 确实拿到有效应答才确认会话绑定（非流式 = HTTP 完整结束；SSE = 完整有效的 message_start 事件，见 passThrough）；恢复提交也走这里（generation / CAS）
-        if (isGoUnit) {
-          goFreePool?.recordSample(model, key, true, Math.max(0, (tr.headAt || Date.now()) - sentAt), 0);
-          if (u.t.halfOpen) goFreePool?.releaseHalfOpen(model, key);
-          if (goFreeEntered) goFreeSucceeded = true;
-        }
+        if (isGoUnit) confirmFreeSuccess();
         const isNestedFree = isGoUnit && u.lv.entry === 'fallback';
         const keepTarget = decision.restore && decision.restoreTarget && decision.intentRuleId === 'existing-binding' && decision.intentModel === decision.restoreTarget.model ? decision.restoreTarget : null;
         const keep = decision.intentRuleId === 'existing-binding' ? (keepTarget || binding) : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
@@ -1455,14 +1601,10 @@ async function handle(clientReq, clientRes, rawBody) {
         if (store.confirm(sKey, requested, { model, providerId, keyId: key?.id || '', keyTail: key ? tail4(key.label) : '', group: key?.group || '', by: keep?.by || decision.intentRuleId, ...(want && want !== model ? { want } : {}), ...(clearRestore ? { clearRestore: true } : {}), ...extraBind }, binding?.gen || 0, Date.now(), decision.nightRestore || null) && (decision.crossModel ? model === decision.intentModel : model !== decision.fromModel)) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
-      } : isGoUnit ? () => {
-        goFreePool?.recordSample(model, key, true, Math.max(0, (tr.headAt || Date.now()) - sentAt), 0);
-        if (u.t.halfOpen) goFreePool?.releaseHalfOpen(model, key);
-        if (goFreeEntered) goFreeSucceeded = true;
-      } : null;
+      } : isGoUnit ? () => { confirmFreeSuccess(); } : null;
       if (!needBody) return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, probing, live: () => { const p = poolOf(providerId); return { pool: p, keyIdx: key ? p.indexOf(key.id) : pooled ? -1 : NO_KEY }; }, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）；回探成功 / 清限额证据 / 确认绑定都在它拿到有效应答的时候做（live() = 那一刻的池子和这把 key 的下标）
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: true });   // 错误应答：有界读完再分类
-      finish();                                           // 错误响应已收完，并发槽放掉
+      if (!isGoUnit) finish();                            // 普通错误响应已收完，并发槽放掉；free 分支先写冷却/健康再释放槽（T-05）
       keyIdx = resync();                                    // 读错误应答的这段时间里 key 池也可能热加载过
       const dec = transport.decodeBody(res.headers, raw), errText = dec.body.toString('utf8');
       lastErr = { status, headers: res.headers, body: dec.body, decoded: dec.decoded }; lastErrConcurrent = false;
@@ -1470,28 +1612,43 @@ async function handle(clientReq, clientRes, rawBody) {
         const gf = classifyGoFailure({ status, headers: res.headers, body: errText, now: at, consecFails: goFreePool?._getHealth(model, key)?.consecFails || 0 });
         tr.failures[gf.kind] = (tr.failures[gf.kind] || 0) + 1;
         tr.reason = gf.reason;
-        if (u.t.halfOpen) goFreePool?.releaseHalfOpen(model, key);
-        if (gf.healthSample) goFreePool?.recordSample(model, key, false, 0, gf.coolMs);
+        if (gf.healthSample) {
+          goFreePool?.recordSample(model, key, false, 0, gf.coolMs, { token: attemptToken, coolGen: attemptCoolGen, kind: gf.kind === 'model-rate-limit' ? 'rate-limit' : 'transient' });
+          const h = goFreePool?._getHealth(model, key);
+          noteFreeFailure(model, gf.kind === 'model-rate-limit' ? 'rate-limit' : 'transient', h?.coolUntil || at + gf.coolMs);
+        }
+        finish();
         if (gf.kind === 'key-invalid') {
           if (!gone()) pool.keyCool.set(keyIdx, at + gf.coolMs);
           if (key) { goFreePool?.clearKeyEligibility(key.id); shunned.add(key.id); }
-          if (!goFreeKeyRetried?.has(model) && u.t.eligibleKeyIds) {
-            const alt = pool.candidates(model, true, at, lv(model), shunned, u.t.eligibleKeyIds);
-            if (alt.length) {
-              goFreeKeyRetried ||= new Set();
-              goFreeKeyRetried.add(model);
-              keyIdx = alt[0]; key = pool.KEYS[keyIdx]; haveKey = true; tr.switches++;
-              continue;
+          const canRetry = !count && !freeKeyRetried.has(model) && !keyRetryPermit && sends < snap.retry.maxAttempts && !(Date.now() - t0 > snap.retry.budgetMs) && !clientRes.destroyed && !clientReq.uploadFailed;
+          let altKey = null;
+          if (canRetry && u.t.eligibleKeyIds && key) {
+            const cand = pool.candidates(model, true, at, lv(model), shunned, u.t.eligibleKeyIds);
+            const valid = cand.filter(i => {
+              const kk = pool.KEYS[i];
+              return kk && kk.id !== key.id && !shunned.has(kk.id) && goFreePool?.keyUsableForTarget(u.t, kk, at);
+            });
+            if (valid.length) {
+              const chosen = pool.choose(model, valid, binding && binding.model === model && binding.providerId === u.t.providerId ? binding : null, at);
+              altKey = chosen !== null && chosen !== undefined ? chosen : valid[0];
             }
           }
-          if (goFreeSegmentMeta) { goFreeSegmentMeta.sawAccountStop = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
-          return passError(clientRes, lastErr, tr);
+          if (altKey !== null) {
+            freeKeyRetried.add(model);
+            keyRetryPermit = { model, keyId: pool.KEYS[altKey].id };
+            keyIdx = altKey; key = pool.KEYS[altKey]; haveKey = true; tr.switches++;
+            continue;
+          }
+          if (goFreeSegmentMeta) { goFreeSegmentMeta.sawAccountStop = true; goFreeSegmentMeta.nonRateTerminal = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
+          settleFreeSegment('blocked');
+          return lastErr ? passError(clientRes, lastErr, tr) : replyJson(clientRes, 401, errorBody('authentication_error', 'Invalid upstream credential'));
         }
         if (gf.kind === 'model-retired' || gf.kind === 'model-forbidden') {
           goFreePool?.revokeModel(model, key?.id || '', gf.kind);
           void goFreePool?.refreshCatalog({ reason: gf.kind }).catch(() => {});
-          if (isGoPinned) return passError(clientRes, lastErr, tr);
-          if (goFreeSegmentMeta) goFreeSegmentMeta.allModelTransientOr429 = false;
+          if (goFreeSegmentMeta) { goFreeSegmentMeta.nonRateTerminal = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
+          if (isGoPinned) { settleFreeSegment('blocked'); return passError(clientRes, lastErr, tr); }
           u.done = true; ui++; continue;
         }
         if (gf.kind === 'model-rate-limit' || gf.kind === 'model-transient') {
@@ -1502,11 +1659,15 @@ async function handle(clientReq, clientRes, rawBody) {
           if (goFreeSegmentMeta) {
             if (gf.kind === 'account-rate-limit' || gf.kind === 'account-forbidden') goFreeSegmentMeta.sawAccountStop = true;
             else goFreeSegmentMeta.sawTerminalClient = true;
+            goFreeSegmentMeta.nonRateTerminal = true;
             goFreeSegmentMeta.allModelTransientOr429 = false;
           }
+          settleFreeSegment('blocked');
           const ra = gf.retryAfterMs ? { 'retry-after': String(Math.max(1, Math.ceil(gf.retryAfterMs / 1000))) } : null;
           return passError(clientRes, lastErr, tr, ra);
         }
+        if (goFreeSegmentMeta) { goFreeSegmentMeta.nonRateTerminal = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
+        settleFreeSegment('blocked');
         return passError(clientRes, lastErr, tr);
       }
       pool.rememberError(model, status, res.headers, dec.body);
@@ -1618,6 +1779,123 @@ async function handle(clientReq, clientRes, rawBody) {
       log(`${status}-其他(透传) ${clientReq.method} ${clientReq.url}${tag()} ${logError(errText, redact)}`);
       return passError(clientRes, lastErr, tr);           // 其余（真鉴权 403、非额度 429、400…）原样交回客户端
     } catch (e) {
+      if (isGoUnit) {
+        if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || e?.name === 'AbortError' || clientReq.relaySignal?.aborted || clientRes.destroyed || clientReq.uploadFailed) {
+          finish(); settleFreeSegment('cancelled');
+          return;
+        }
+        if (e instanceof TransportError && e.code === 'admission-denied') {
+          finish();
+          if (sendCounted) { sends--; sendCounted = false; }
+          sentOnce = prevSentOnce; attempted = prevAttempted; tr.sentAt = prevSentAt;
+          clientRes.removeHeader('x-relay-proxy-model'); clientRes.removeHeader('x-relay-proxy-upstream');
+          if (e.reason === 'client') return;
+          if (e.reason === 'key') { shunned.add(key.id); log(`发送前复核：key ${key.label} 此刻不可用，不用它发，重新选 ${clientReq.url}`); haveKey = false; continue; }
+          if (e.reason === 'attempts' || e.reason === 'budget') { if (await budgetOut()) return; continue; }
+          if (typeof e.reason === 'string' && e.reason.startsWith('go-free-')) {
+            const adm = pendingFreeReject || { reason: e.reason, status: e.reason === 'go-free-disabled' ? 503 : 403, code: e.reason, message: `Model ${model} is no longer eligible (${e.reason}).` };
+            pendingFreeReject = null;
+            if (keyRetryPermit && keyRetryPermit.model === model) {
+              keyRetryPermit = null;
+              if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+              settleFreeSegment('blocked');
+              return lastErr ? passError(clientRes, lastErr, tr) : buildGoReply(adm);
+            }
+            if (e.reason === 'go-free-cooling') {
+              if (isGoPinned) return buildGoReply({ status: 429, code: 'go-free-cooling', retryAfterS: adm.retryAfterS || 60, message: `Model ${model} is cooling down.` });
+              if (goFreeSegmentMeta) {
+                const h = goFreePool?._getHealth(model, key);
+                if (!goFreeSegmentMeta.cooling.some(c => c.id === model && c.keyId === (key?.id || ''))) goFreeSegmentMeta.cooling.push({ id: model, keyId: key?.id || '', coolUntil: h?.coolUntil || Date.now() + 1000, coolKind: h?.coolKind || '' });
+              }
+              u.done = true; ui++; haveKey = false; continue;
+            }
+            if (isGoPinned) {
+              if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+              settleFreeSegment('blocked');
+              return buildGoReply(adm);
+            }
+            if (adm.catalogBlocked) {
+              if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+              settleFreeSegment('blocked');
+              buildGoReply(adm);
+              return;
+            }
+            if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+            u.done = true; ui++; haveKey = false; continue;
+          }
+          const r = await reroute();                        // 夜间硬约束：客户端还没收到任何内容 → 按当前时刻重算一次意图（最多一次）
+          if (r === 'again') {
+            if (Date.now() - t0 > snap.retry.budgetMs) {
+              tr.reason = '重试预算用完';
+              log(`重试预算用完（${snap.retry.budgetMs}ms），准入拒绝后不再重算发送 ${clientReq.url}${tag()}`);
+              return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: retry budget exhausted (${snap.retry.budgetMs}ms) before reroute`), { 'retry-after': String(snap.retry.finalRetryAfterS) });
+            }
+            continue;
+          }
+          if (r === 'replied') return;
+          if (clientRes.headersSent || clientRes.destroyed || clientReq.uploadFailed) return;
+          const now = Date.now(), end = providerRouter.windowEnd(now), left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
+          if (nightActive(now)) {
+            tr.reason = (`夜间规则生效中（${nightLabel()}）`).slice(0, 60);
+            log(`夜间规则：发送前准入复核不通过（${providerId} ${model}），按夜间规则回 503 ${clientReq.url}${tag()}`);
+            return replyJson(clientRes, 503, errorBody('api_error', `relay-retry-proxy: 此刻没有可用的上游渠道（夜间规则生效中（${nightLabel()}），这段时间不调用 New API）`), { 'retry-after': String(left) });
+          }
+          tr.reason = '发送前准入复核不通过';
+          log(`发送前准入复核不通过（${providerId} ${model}），回 503 ${clientReq.url}${tag()}`);
+          return replyJson(clientRes, 503, errorBody('api_error', 'relay-retry-proxy: upstream admission denied'), { 'retry-after': String(snap.retry.finalRetryAfterS) });
+        }
+        if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {
+          finish();
+          if (e.code === 'budget' && goFreeSegmentMeta) { goFreeSegmentMeta.budgetExhausted = true; goFreeSegmentMeta.nonRateTerminal = true; }
+          settleFreeSegment(e.code === 'budget' ? 'budget' : 'failed');
+          tr.reason = (e.code === 'budget' ? '缓冲预算已满' : e.code === 'queue-full' ? '上游排队已满' : '排队超时').slice(0, 60);
+          log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);
+          return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
+        }
+        if (e?.code === 'upstream-aborted' || e?.code === 'upstream-too-large') {
+          finish();
+          if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+          settleFreeSegment('failed');
+          if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
+          tr.reason = ('上游错误响应不完整 ' + (e.code || e.message)).slice(0, 60);
+          return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream response aborted`));
+        }
+        const st = e?.sendState;
+        const created = !!(st && st.created);
+        if (created && !st.connected && !st.responseReceived && !clientRes.headersSent) {
+          // 已创建且有确证未接通：记录模型故障并只按序尝试下一个免费 ID（点名直接 502）
+          if (key && goFreePool) {
+            goFreePool.recordSample(model, key, false, 0, 0, { token: attemptToken, coolGen: attemptCoolGen, kind: 'transient' });
+            const h = goFreePool._getHealth(model, key);
+            noteFreeFailure(model, 'transient', h.coolUntil);
+          }
+          finish();
+          if (isGoPinned) {
+            tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
+            tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+            log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
+            return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+          }
+          u.done = true; ui++; haveKey = false; continue;
+        }
+        if (created) {
+          // 写后断开 / 超时 / 送达状态不明：不重放，不转外层或套餐；未提交则本地 502，已提交则关流
+          finish();
+          if (goFreeSegmentMeta) goFreeSegmentMeta.nonRateTerminal = true;
+          settleFreeSegment('failed');
+          if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
+          tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
+          tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+          log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
+          return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+        }
+        finish();
+        settleFreeSegment('failed');
+        tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
+        tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+        log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
+        return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+      }
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端在发请求体的途中 / 排队 / 等重试时就断了，或上传中途出了问题（入口已经应答了）：没什么可重发的
       if (e instanceof TransportError && e.code === 'admission-denied') {   // 统一最终准入没有通过（2026-12-17e）：最后一个 await 之后、真正创建 request 之前被拒 —— 这次一个字节都没发，不占真实尝试次数
@@ -1629,7 +1907,6 @@ async function handle(clientReq, clientRes, rawBody) {
         }
         if (e.reason === 'attempts' || e.reason === 'budget') { if (await budgetOut()) return; continue; }   // 真实尝试次数 / 重试总时长用完（压缩这段时间里过了预算也算）：不再发，按现有方式收尾
         if (typeof e.reason === 'string' && e.reason.startsWith('go-free-')) {
-          if (u.t.halfOpen) goFreePool?.releaseHalfOpen(model, key);
           if (isGoPinned) return buildGoReply({ status: e.reason === 'go-free-disabled' ? 503 : 403, code: e.reason, message: `Model ${model} is no longer eligible (${e.reason}).` });
           u.done = true; ui++; continue;
         }
@@ -1660,10 +1937,6 @@ async function handle(clientReq, clientRes, rawBody) {
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
       }
       if (e?.code === 'upstream-aborted' || e?.code === 'upstream-too-large') { if (lastErr) return passError(clientRes, lastErr, tr); if (await giveUp('上游的应答不完整')) return; continue; }
-      if (isGoUnit && (e?.code === 'ECONNREFUSED' || e?.code === 'ENOTFOUND' || e?.code === 'EAI_AGAIN')) {
-        goFreePool?.recordSample(model, key, false, 0, 0);
-        if (!isGoPinned) { u.done = true; ui++; continue; }
-      }
       if (waits < snap.WAITS.length && (NET_RETRYABLE.has(e.code) || /idle timeout/.test(e.message))) {   // 网络错误：没给客户端回任何内容之前可以有限地重试（上游可能已经处理 / 计费，记在日志里）
         log(`网络错误 ${e.code || e.message} ${clientReq.url} → 休眠 ${snap.WAITS[waits]}ms 后重试`);
         if (!(await transport.sleep(snap.WAITS[waits++], clientReq.relaySignal)) || clientRes.destroyed) return;
@@ -1785,7 +2058,7 @@ function noteRecent(tr, clientRes) {
     const ent = tr.session ? store.peek(tr.session) : null, afterSwitch = !!(ok && ent?.switchPending && !tr.cross);
     if (afterSwitch) delete ent.switchPending;            // 跨模型切换后的第一条成功请求：记一次"缓存有没有命中"
     tele.noteRequest(rec);
-    tele.noteAttempt({ attempts: tr.attempts, failures: tr.failures, switched: (tr.switches || 0) > 0, outcome: tr.outcome, protocolError: !!tr.rejectCode, afterSwitch, cacheHit: !!(tokens && tokens.read > 0), goFreeEntered: !!tr.viaNode, goFreeSucceeded: ok && !!tr.viaNode && tr.billing === 'free', goFreeExhausted: !!tr.goFreeExhausted, goFreeSubscription: tr.billing === 'subscription' });
+    tele.noteAttempt({ attempts: tr.attempts, failures: tr.failures, switched: (tr.switches || 0) > 0, outcome: tr.outcome, protocolError: !!tr.rejectCode, afterSwitch, cacheHit: !!(tokens && tokens.read > 0), goFreeEntered: !!tr.goFreeEntered, goFreeSucceeded: tr.goFreeSucceeded === true, goFreeExhausted: tr.goFreeExhausted === true, goFreeSubscription: tr.billing === 'subscription' });
   } catch { /* ignore */ }
 }
 const isNum = x => typeof x === 'number' && Number.isFinite(x);
