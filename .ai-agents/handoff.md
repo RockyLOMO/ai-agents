@@ -7,6 +7,8 @@
 
 按 [19d 计划](../docs/2026-12-20-relay-hub-go-free-19d-fix-plan.md) 修复计数、价格、身份保护、工作区和失败分类。用户另授权推送、部署、开启免费池。编码与聊天两个入口、增量分类、智谱末位和看板设置见 [README](../relay-hub/README.md)。小凡只调用 go-free-chat，Apollo 单项由用户发布。详细结果见[测试](relay-hub/测试套件.md)和[部署](relay-hub/部署与回滚.md)。
 
+已推送 `f40cfa1`，AnZhi 15:12:42 上线 19d。已开启免费池和 60 分钟增量分类。排除 beam-contributor 后两池 ready。线上 CLI 工具回合、聊天 SSE、脚本无变更零探针及完整公网验收已过。预发和生产发现普通 minimax-m4 不在 New API 授权清单，未改其规则。小凡代码提交在独立仓库，Apollo 发布由用户操作。
+
 ## 历史状态（2026-12-20 12:34，19c 已上线）
 - **线上 & 开发母本（`2026-12-19c`）**：按 `docs\2026-12-20-relay-hub-go-free-19c-fix-plan.md` 完成 R-01～R-08 / T-01～T-08 及热路径分配精简；本地提交 `69bb658`（未 `git push`）。2026-12-20 12:33–12:34 通过 `deploy_anzhi.ps1` 部署至 AnZhi-PC `D:\relay-dashboard`（备份 `D:\relay-dashboard\backup-20261220-pre17g\`，`rollback-to-2026-12-17g.ps1`；6026 彩排通过；`SWITCH_END ok`、`GUARD ok: 2026-12-19c is up`、`entryHash16=5E32C1DEBE5ED165`、`coreCount=9`、`persistErr=""`、`keyCount=10`、`go_free.enabled` 默认 `false`）。线上 `test_live.mjs` **8/8 PASS**；`verify_page.mjs` 仅 `minimax-m4` 在 `forceModels` 中暂缺（`m4Chain=?`，重启后上游未广告该模型）。
   - **快照**：`.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-19c\`（10 个源码文件 + `manifest.json`；入口 `363,388` 字节，SHA-256 前 16 位 `5E32C1DEBE5ED165`；历史 `17g` / `19a` / `19b` 快照未改）。
