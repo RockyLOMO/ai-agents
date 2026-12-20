@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ADMIN_AUTH, adminConfig, call, fakeClock, freePort, health, readBody, sandbox, serve, sid, startProxy, waitUntil, tally, FRESH, LOOP_OPEN, LOOP_DONE, IMAGE, text } from './lib/relay-test-kit.mjs';
 import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_Q, GF_V, GF_GLM, GF_KIMI, GF_FLASH } from './lib/go-free-19b-kit.mjs';
+import { testNestedCount } from './lib/go-free-19d.mjs';
 
 const sb = sandbox('relay-model-switch');
 const clock = fakeClock(sb.write);
@@ -446,6 +447,7 @@ try {
   { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s11 });
     eq([r.status, r.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model], [200, 'new-api', GLM], 'C11e 恢复成功后实际绑定已是 glm@new-api：后续请求留在主站 glm'); }
   await proc.stop(); proc = null;
+  await testNestedCount(eq);
   // ================= 19b C-02：目录能力证据 / 探针 / 每 key 兼容集合 / 不兼容 400 / 未验证计数 501 =================
   console.log('=== 19b C-02 能力证据与兼容集合 ===');
   {

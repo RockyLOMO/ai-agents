@@ -11,6 +11,8 @@ import {
   FRESH, LOOP_OPEN, LOOP_DONE, IMAGE, TOOL_USE, TOOL_RESULT, SSE_DONE,
 } from './lib/relay-test-kit.mjs';
 import { BUILD_DIR, ENTRY, copyBuild } from './lib/relay-build.mjs';
+import { runGoChatCandidates } from './lib/go-chat-candidates.mjs';
+import { testFreeChat } from './lib/go-free-chat-tests.mjs';
 
 function makeSandbox(name, { from = BUILD_DIR, entryName = 'proxy.mjs', patch } = {}) {
   const dir = tempRoot(name), write = writer(dir), script = copyBuild(dir, { from, entryName, patch });
@@ -165,6 +167,40 @@ if (IS_CORE_UNIT) {
   t.eq(GF.normalizeModel({ id: 'no-price-free', type: 'chat', limit: { context: 1000, output: 100 }, go: { monthly_usage: null } }, { now }).reason, 'price-missing', 'U4i 缺价格拒绝');
   t.eq(GF.normalizeModel(makeCatalogItem('cache-paid-free', { cacheReadPrice: 0.01 }), { now }).reason, 'paid', 'U4j 缓存收费拒绝');
 
+  // 19d-C-03 金额叶子不能当容器处理，显式否定优先于后缀、官方表和评分。
+  for (const [label, branch] of [
+    ['empty', {}], ['empty-array', []], ['metadata-only', { threshold: 100 }],
+    ['empty-tiers', { tiers: [] }], ['blank-tier', { tiers: [{ threshold: 5 }] }],
+    ['unknown', { read: { other: 0 } }], ['deep', { read: { cache: { read: { cache: { read: 0 } } } } }],
+    ...[null, -1, false, '0', {}, [], [0], { price: 0 }, Infinity].map((price, i) => ['leaf-' + i, { read: { price } }]),
+  ]) {
+    const item = makeCatalogItem(GO_A);
+    item.cost.text.input.cache = branch;
+    const nm = GF.normalizeModel(item, { now });
+    t.eq([nm.ok, nm.reason], [false, 'unverified-price'], '19d-C-03 非法价格 ' + label);
+  }
+  {
+    const item = makeCatalogItem(GO_A);
+    item.cost.text.input.cache = { read: 0, write: { price: 0 } };
+    item.cost.tiers = [{ threshold: 50000, input: { price: 0 }, output: { price: 0 } }];
+    t.ok(GF.normalizeModel(item, { now }).ok, '19d-C-03 合法缓存简写、阶梯零价、缺可选 free');
+    for (const [id, flag, reason, protectedId] of [
+      ['beam-contributor', false, 'explicit-not-free', true], [GO_A, false, 'explicit-not-free', true],
+      [GO_A, 'false', 'unverified-free', true], ['demo-plain', false, 'explicit-not-free', false],
+      ['demo-plain', 'true', 'unverified-free', false],
+    ]) {
+      item.id = id;
+      item.go.free = flag;
+      const nm = GF.normalizeModel(item, { now });
+      t.eq([nm.ok, nm.reason, nm.protectedIdentity], [false, reason, protectedId], '19d-C-03 标记 ' + id + ' ' + JSON.stringify(flag));
+    }
+    item.go.free = true;
+    for (const id of ['opencode_go/opencode-go/demo', 'opencode_go/go-free', 'bad/id']) {
+      const nm = GF.normalizeModel({ ...item, id }, { now });
+      t.eq([nm.ok, !!nm.protectedIdentity], [false, false], '19d-C-02 无效 ID 或保留字不加入历史 ' + id);
+    }
+  }
+
   // A-09 探针 SSE 解析
   const parseSse = (txt) => { const p = GF.createProbeStreamParser(1000, () => 1250); p.push(Buffer.from(txt)); return p.finish(); };
   t.eq(parseSse(makeProbeSse({ value: 5, split: true })).ok, true, 'U5 分片合法 SSE 通过');
@@ -173,6 +209,11 @@ if (IS_CORE_UNIT) {
   t.eq(parseSse(makeProbeSse({ name: 'other' })).reason, 'wrong-tool-name', 'U5d 错误工具名失败');
   t.eq(parseSse(makeProbeSse({ extraTool: true })).reason, 'wrong-tool-count', 'U5e 重复工具失败');
   t.eq(parseSse(makeProbeSse({ omitStop: true })).reason, 'missing-message-stop', 'U5f 缺 message_stop 失败');
+
+  for (const allowance of [0, 1]) {
+    const bill = JSON.stringify({ type: 'message_delta', usage: { cost: 0, opencode: { list_cost: 0, allowance } } });
+    t.eq(parseSse('event: message_delta\ndata: ' + bill + '\n\n' + makeProbeSse({ value: 5 })).ok, allowance === 0, '19d-A32 探针核对实际用量 ' + allowance);
+  }
 
   // A-10 §4.2 算例精确复算
   const sampleRec = (id, tier, ctx) => ({ id, wireId: id, probeOk: true, probeExpiresAt: now + 3600e3, caps: { context_window: ctx, structured_output: true, reasoning_supported: true } });
@@ -1153,6 +1194,115 @@ try {
     }
   }
 
+  // 19d-C-02 保护身份先于价格证明。普通目录成员仍保留各自的普通渠道。
+  {
+    const fx = await createGoFreeFixture('19d-identity');
+    try {
+      fx.setClock('12:00:00');
+      const id = 'demo-nosuffix', bad = 'bad-usage';
+      const missing = ci19c('OPENCODE_GO/' + id.toUpperCase(), { go: { free: true } });
+      delete missing.cost;
+      const mixed = [G19c, K19c, F19c, M19c].map((name, i) => ci19c(name, { price: i % 2, go: { free: i % 2 ? false : 'true' } }));
+      fx.setCatalog([missing, ci19c(bad, { go: { free: true, monthly_usage: { go: 10 } } }), ...mixed, pf19c(B19c)]);
+      await fx.boot({ waitEligible: 1 });
+      t.ok(/^[a-f0-9-]{36}$/.test(fx.probeHits[0]?.probeSession), '19d-A32 探针使用独立的 Go 会话头');
+      for (const [name, reason] of [[id, 'price-missing'], ['opencode-go/' + id.toUpperCase(), 'price-missing'], ['OPENCODE_GO/' + bad, 'unverified-usage']]) {
+        for (const count of [false, true]) {
+          const r = await fx.ask(name, { count });
+          t.eq([r.status, r.headers.get('x-relay-proxy-reject'), fx.seq(), fx.probeHits.map(p => p.model)], [403, reason, [], [B19c]], '19d-C-02 首次见到 ' + name + ' count=' + count);
+        }
+      }
+      for (const { id: ord } of mixed) {
+        fx.resetHits();
+        t.eq([(await fx.ask(ord)).status, fx.seq()], [200, [(ord === F19c ? 'go/' : 'main/') + ord]], '19d-C-02 普通目录成员 ' + ord);
+      }
+      fx.resetHits();
+      fx.setCatalog([ci19c(id, { go: { free: true } }), { ...missing, id: G19c }, pf19c(B19c)]);
+      await fx.refresh();
+      t.eq([(await fx.ask(G19c)).status, fx.seq(), fx.probeHits.map(p => p.model)], [403, [], [id]], '19d-C-02 缺价且静态冲突只隔离该 ID');
+      t.eq([(await fx.ask(id)).status, fx.seq()], [200, ['go/' + id]], '19d-C-02 恢复零价与 null 用量后仅发 Go');
+      fx.resetHits();
+      fx.setClock('12:02:00');
+      fx.setCatalog([ci19c(id, { price: 1 }), pf19c(B19c)]);
+      await fx.refresh();
+      t.eq([(await fx.ask(id)).status, fx.seq(), fx.probeHits.length], [403, [], 0], '19d-C-02 热改价且撤免费标记，仍拒绝回落主站');
+    } finally { await fx.close(); }
+  }
+
+  // 19d-C-03 已排队的 A 也要按新目录复核。B 始终可服务。
+  {
+    const fx = await createGoFreeFixture('19d-eligibility');
+    const badPrice = pf19c(A19c), denied = pf19c(A19c);
+    badPrice.cost.text.input.cache = { read: { price: {} } };
+    denied.go.free = false;
+    const hold = Promise.withResolvers();
+    try {
+      fx.setClock('12:00:00');
+      for (const item of [denied, badPrice]) {
+        fx.setCatalog([item, pf19c(B19c)]);
+        await fx.boot({ waitEligible: 1 });
+        t.eq([(await fx.ask(A19c)).status, (await fx.ask(V19c)).status, fx.seq(), fx.probeHits.map(p => p.model)],
+          [403, 200, ['go/' + B19c], [B19c]], '19d-C-03 仅探测并发送 B，拒绝 ' + (item === denied ? 'free=false' : '空对象金额'));
+      }
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ over: { model_upstreams: { opencode: { max_concurrent: 1 } } }, waitEligible: 2 });
+      fx.resetHits();
+      fx.on(h => h.model === B19c ? hold.promise : undefined);
+      const first = fx.ask(B19c);
+      t.ok(await waitUntil(() => fx.hits.length === 1), '19d-C-03 B 占槽');
+      const queued = fx.ask(A19c);
+      t.ok(await waitUntil(async () => (await fx.health()).resources.queued === 1), '19d-C-03 A 已排队');
+      fx.setCatalog([badPrice, pf19c(B19c)]);
+      await fx.refresh();
+      hold.resolve();
+      t.eq([(await first).status, (await queued).status >= 400, fx.seq(), fx.probeHits.length], [200, true, ['go/' + B19c], 0], '19d-C-03 排队后价格失效不得发送');
+      fx.setClock('12:02:00');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.refresh();
+      t.eq([fx.probeHits.map(p => p.model), (await fx.ask(A19c)).status], [[A19c], 200], '19d-C-03 恢复必须重新探测 A');
+
+      const go = ['go-k-19d-1', 'go-k-19d-2'].map((key, i) => ({ key, account: 'ws' + i, group: 'a' }));
+      fx.setKeys({ go });
+      await fx.boot({ waitEligible: 2 });
+      fx.resetHits();
+      fx.setCatalogByAuth({ ['Bearer ' + go[1].key]: { data: [denied, pf19c(B19c)] } });
+      await fx.refresh();
+      t.eq([(await fx.ask(A19c)).status, (await fx.ask(V19c)).status, fx.seq(), fx.probeHits.some(p => p.model === A19c)], [403, 200, ['go/' + B19c], false], '19d-C-03 跨 key 显式否定冲突隔离 A');
+      fx.setClock('12:04:00');
+      fx.setCatalogByAuth(null);
+      await fx.refresh();
+      t.ok(fx.probeHits.some(p => p.model === A19c), '19d-C-03 跨 key 冲突解除后不能复用旧探针');
+    } finally { hold.resolve(); await fx.close(); }
+  }
+
+  {
+    const fx = await createGoFreeFixture('19d-stale-probe');
+    const hold = Promise.withResolvers();
+    try {
+      fx.setClock('12:00:00');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      fx.probeBehavior = p => p.model === A19c ? { status: 400 } : undefined;
+      await fx.boot({ waitEligible: 1 });
+      fx.resetHits();
+      fx.probeBehavior = p => p.model === A19c ? hold.promise : undefined;
+      t.eq((await fx.ask(A19c)).status, 503, '19d-C-03 未通过探针的 A 暂停服务');
+      t.ok(await waitUntil(() => fx.probeHits.length === 1), '19d-C-03 挂起 A 的点名探针');
+      fx.setCatalog([ci19c(A19c, { go: { free: false } }), pf19c(B19c)]);
+      await fx.refresh();
+      const gen = (await fx.health()).routing.goFree.generation;
+      hold.resolve();
+      t.ok(await waitUntil(async () => (await fx.health()).routing.goFree.generation > gen), '19d-C-03 等待旧探针返回并重新发布');
+      t.eq([(await fx.ask(A19c)).status, fx.seq(), fx.probeHits.map(p => p.model)], [403, [], [A19c]], '19d-C-03 旧探针不得恢复资格或新增发送');
+      fx.resetHits();
+      fx.setClock('12:02:00');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.refresh();
+      t.eq([fx.probeHits.map(p => p.model), (await fx.ask(A19c)).status], [[A19c], 200], '19d-C-03 旧探针返回后仍需新目录新探针');
+    } finally { hold.resolve(); await fx.close(); }
+  }
+
+  await runGoChatCandidates(t);
+  await testFreeChat(t);
   console.log(`PASS=${t.n} FAIL=0`);
 } finally {
   await mock.close();

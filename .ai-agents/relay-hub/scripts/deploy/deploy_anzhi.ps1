@@ -263,6 +263,7 @@ function Step-Switch([pscustomobject]$Live, [string]$BkDirWin) {
 function Step-PostSync {
     Write-Host "=== [PostSync] Updating Install-RelayProxyTask.ps1 and README.md on AnZhi-PC ==="
     Copy-ToAnzhi (Join-Path $relayHubDir 'Install-RelayProxyTask.ps1') "$liveDirScp/Install-RelayProxyTask.ps1"
+    Copy-ToAnzhi (Join-Path $scriptsDir 'classify_go_free.mjs') "$liveDirScp/classify_go_free.mjs"
     Copy-ToAnzhi (Join-Path $relayHubDir 'README.md') "$liveDirScp/README.md"
     $qOut = Invoke-AnzhiPs "& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$liveDirWin\Install-RelayProxyTask.ps1' -Action Query"
     Write-Host ($qOut.Trim())

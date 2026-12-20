@@ -1,7 +1,7 @@
 // mirror_local.mjs — 在本地搭一个"和线上同形"的环境，把上线后要跑的两个检查脚本对它完整跑一遍（2026-12-17a 起）：
 //   verify_page.mjs 全套经一个改写 Host 的小转发访问 —— 模拟 frp 入口：代理看到的不是本机直连，管理端点统一口令（401、GET save=1 的 405）都测得到；
 //   test_live.mjs 的副本（8 项，带 live 标记时）—— 无头 Edge 经这个"入口"打开页面。两个脚本都只改开头两行（口令、网址），其余一字不动。
-// 线上池子的样子照搬、内容全是假的：9 把假 key 分在 a(5) / b(2) / c(1) / e(1)、组权重 a:2 b:4 c:4 e:4、组备注、停用的 d；opencode 模型上游（假令牌）；
+// 线上池子的样子照搬、内容全是假的：10 把假 key 分在 a(5) / b(2) / c(1) / d(1) / e(1)，另有 opencode 和 zhipu（假令牌）；
 // 口令（假的）、落盘、会话分流、兜底链都照线上的配置。先打一轮请求（几个会话、几种模型、一条额度报错、一个强制模型、两条备注），等探测和官方额度回来，再跑检查。
 // 改了 verify_page.mjs / test_live.mjs 的断言、或者换了母本，先在这里跑一遍 —— 不然脚本自己的错要到线上切换完才发现（2026-12-16h：test_live 里一个变量重名就是这么查出来的）。
 // 用法（在 scripts 下）: node mirror_local.mjs <dev 母本目录> <工作目录> <off|default|pending|active> [persist] [live] [shots]   （母本目录 = 入口 + core\）
@@ -108,7 +108,10 @@ const cfg = {
   fallback_error_pattern: '2056|Token Plan|使用上限|公平使用', fallback_cooldown_ms: 300000, fallback_probe_ms: 30000,
   recent_page_count: 30, recent_page_user: USER, recent_page_pass_sha256: sha(USER + ':' + PW),
   key_pool_file: poolFile, key_probes_per_level: 6, key_probe_budget_ms: 8000, key_pick: 'sticky', key_hold_seconds: 300,
-  model_upstreams: { opencode: { base_url: base + '/inference/go/anthropic', models: [flash], token_file: write('opencode.token', 'fake-opencode-token-0000') } },
+  model_upstreams: {
+    opencode: { base_url: base + '/inference/go/anthropic', models: [flash], token_file: write('opencode.token', 'fake-opencode-token-0000') },
+    zhipu: { base_url: base + '/api/anthropic', models: ['glm-4-flash'], max_concurrent: 1, token_file: write('zhipu.token', 'fake-zhipu-token-9900') },
+  },
   claude_session_routing: true, claude_session_idle_minutes: 10,
 };
 if (variant === 'off') cfg.night_opencode_enabled = false;

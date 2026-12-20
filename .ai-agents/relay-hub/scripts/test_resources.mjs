@@ -31,6 +31,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ADMIN_AUTH, adminConfig, call, freePort, gcHook, health, readBody, sandbox, serve, startProxy, waitUntil, FRESH, sid } from './lib/relay-test-kit.mjs';
 import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_V } from './lib/go-free-19b-kit.mjs';
+import { testFreeResources } from './lib/go-free-19d.mjs';
 
 const sb = sandbox('relay-resources', { entryName: 'proxy.mjs' });
 const port = await freePort(), relay = 'http://127.0.0.1:' + port;
@@ -697,6 +698,7 @@ try {
     const end = await untilSettled();
     eq([hits.length, end.rejected.budget, settled(end), await overloadLines(mark)], [12, 0, true, 0], 'H03c 上游只收到这 12 个请求（每个一次，没有重试）；没有多出 Buffer 拒绝、没有"过载"日志；结束后并发槽 / 队列 / Buffer 归零');
   }
+  await testFreeResources(eq);
   // ================= 19b C-03 / C-04 / C-05 资源与撤权回归 =================
   console.log('=== 19b C-03 目录拒绝撤权 / C-04 取消无重放 / C-05 半开资源 ===');
   {

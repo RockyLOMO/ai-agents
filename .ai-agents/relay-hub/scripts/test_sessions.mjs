@@ -12,6 +12,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FRESH, LOOP_OPEN, ADMIN_AUTH, adminConfig, fakeClock, freePort, health, readBody, sandbox, serve, withAdminAuth } from './lib/relay-test-kit.mjs';   // 共用夹具
 import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_V, GF_GLM, GF_KIMI } from './lib/go-free-19b-kit.mjs';
+import { testCountBindings } from './lib/go-free-19d.mjs';
 withAdminAuth();                                            // 这一套里零散的 fetch(...)：管理路径自动带上口令（2026-12-17 起管理端点一律要口令）
 
 const sb = sandbox('relay-sessions', { entryName: 'proxy.mjs' });
@@ -220,6 +221,7 @@ try {
   assert.ok((await sessionsPage()).includes('共 3 个（上限 10000'), '上限恢复成默认 10000 以后标题跟着变');
   await call(oldest, flash, { messages: old });                                      // 被淘汰的会话再来：绑定没了，带历史的请求不算新会话（工具循环中也不会被切走）→ 走 Flash
   await call(oldest, flash, { messages: done });                                     // 到了安全点也不切：没有绑定的会话只在"新会话"时才分到 GLM
+  await testCountBindings(assert.deepEqual);
   // ================= 19b C-03 / C-06 / C-07：每模型过期、撤权续接、会话绑定隔离 =================
   console.log('=== 19b C-03/C-06/C-07 会话与过期 ===');
   {

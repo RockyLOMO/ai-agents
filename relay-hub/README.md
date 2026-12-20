@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；**2026-12-20 12:34 已提交 `69bb658` 并上线 AnZhi-PC，当前线上 = `2026-12-19c`**；`go_free.enabled` 默认仍 `false`，A-32 真实账号核验未执行）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-19d`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,9 +16,28 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-19c：OpenCode Go 免费路由 19b 复查阻断修复（候选，本地验证完成，未提交 / 未发布；线上仍为 `17g`）
+## 2026-12-19d 免费编码和聊天
 
-> 按 `docs/2026-12-20-relay-hub-go-free-19c-fix-plan.md` 完成 R-01～R-08 / T-01～T-08 修复与 C-01～C-08 回归。保留 `go_free.enabled` 默认 `false`、`subscription_fallback = null` 与 B-02 余额门禁。**未执行 A-32 真实账号核验与 AnZhi-PC 发布**；线上仍为 `2026-12-17g`。
+用 Anthropic Messages 客户端向 `https://cloud.f-li.cn:6015/v1/messages` 发送请求，凭据仍使用 relay 客户端 key。
+
+| 模型名 | 用途 | 选取规则 |
+|---|---|---|
+| `go-free` | Claude Code 等编码代理 | 仅选已通过工具名、参数、结束事件和零计费检查的 OpenCode Go 模型 |
+| `go-free-chat` | 小凡、普通文字聊天 | 包含编码池及通过纯聊天验证的模型，按能力和健康评分排列。最后可用独立的智谱 `glm-4-flash`，并发固定为 1 |
+
+携带工具或工具历史、图像等内容时只走编码候选。工作区限制、政策拒绝或送达状态不明即停。聊天入口不接套餐。两池共用探测预算。未开启时返回 503，计数能力未经验证时返回 501。计数只读已确认的目标，不能触发探测。界面的免费标记表示路由选择，实际扣费以供应商用量为准。
+
+右上角设置按 OpenCode、New API、通用和高级分组。在 OpenCode 开启免费池，周期填 60 分钟并勾选增量探测。高级路由 JSON 对应 `go_free.enabled=true`、`refresh_minutes=60`、`probe_on_change=true`、`probe_daily_limit=24`、`subscription_fallback=null`。程序缺省关闭免费池。允许训练模型时应遵守数据使用约定，可设 `allow_training=false` 排除训练状态为真或未知的模型。
+
+服务启动后定时读取认证目录。增量模式下按凭据、模型和能力签名比较，顺序变化、跨天或无变化不触发生成。下架和价格异常立即撤权。新模型或能力变化先验证工具，声明无工具的直接验证聊天，工具语义不符可再验证聊天。达到预算或用户占满并发时未发送的候选留待下次。已发送失败的候选等手动刷新或目录变化。进程重启、重新启用或凭据变化需重新建立资格。目录本身仍会过期，读取失败按退避策略重试。
+
+在 AnZhi 的 `D:\relay-dashboard` 执行 `node classify_go_free.mjs` 查看两池名单和下次刷新时间。加 `--refresh` 与看板“同步并分类”共用服务端逻辑，手动刷新间隔 60 秒。脚本只连接回环地址，可用 `RELAY_PORT` 和 `RELAY_ADMIN_FILE` 指定端口及管理凭据文件。服务内已有定时器，无需另建计划任务。
+
+智谱配置放在 `model_upstreams.zhipu`。指定官方 Anthropic 根地址 `https://open.bigmodel.cn/api/anthropic`、`models=["glm-4-flash"]`、`max_concurrent=1` 和独立的 `token_file`。更换上游配置后重启。现有普通模型的兜底链保持不变。
+
+## 2026-12-19c：OpenCode Go 免费路由 19b 复查阻断修复（2026-12-20 12:34 已发布 `69bb658`）
+
+> 按 `docs/2026-12-20-relay-hub-go-free-19c-fix-plan.md` 完成 R-01～R-08 / T-01～T-08 修复与 C-01～C-08 回归。保留 `go_free.enabled` 默认 `false`、`subscription_fallback = null` 与 B-02 余额门禁。该版上线时免费池保持关闭。
 
 1. **严格定价与用量准入（T-01）**（`core/go-free-pool.mjs`）：`inspectPricing` 递归检查所有价格分支，未知嵌套对象 / `null` 金额叶子 / 深度超限保守拒绝（`paid` / `unverified-price`），仅白名单元数据键（`threshold`/`min_tokens`/`max_tokens` 等）跳过；`inspectMonthlyUsage` 要求 `go.monthly_usage` 显式存在且 `=== null` 才允许自动免费准入（正数 → `subscription-usage`，其他不明形状 → `unverified-usage`，`∞` → `infinity-unverified`）。新目录使候选失效时立即清探针缓存、待探队列并重新发布，`_liveProbeRec` / `_probeOne` / `admitAttempt` 复核实时 `keyState`、`metaSig`、`eligGen`。
 2. **先识别受保护身份，再执行 `deny`（T-02）**（`core/go-free-pool.mjs`）：`normalizeModel` 先提取价格 / 用量 / 免费证据再查 `denySet`；缓存 `_denyIdsSet(cfg)`，冷启动对明确 `deny` 且未注册为普通模型的 ID 本地拦截 `403 go-free-forbidden`（不误伤 `glm-5.4` / `kimi-k3` / `deepseek-v4.1-flash` / `minimax-m4`）；热加载新增 `deny` 立即撤候选与待探任务。

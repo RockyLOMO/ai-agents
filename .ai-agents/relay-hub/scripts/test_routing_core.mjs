@@ -972,7 +972,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19c', '2026-12-19c'], 'J2b buildOf 从入口读出当前版本号（2026-12-19c）');
+  eq([buildOf(), buildIdEntry], ['2026-12-19d', '2026-12-19d'], 'J2b buildOf 从入口读出当前版本号（2026-12-19d）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1142,7 +1142,7 @@ try {
         if (r.error) return { error: r.error };
         return { status: r.status ?? 200, text: JSON.stringify({ object: 'list', data: r.data || [] }), headers: r.headers || {} };
       },
-      async send() { const req = { destroy() {} }; const res = Readable.from([Buffer.from(probeSse19)]); res.statusCode = 200; return { req, res }; },
+      async send(go, o) { const req = { destroy() {} }; assert.ok(o.admitted()); o.onCreated?.(req); const res = Readable.from([Buffer.from(probeSse19)]); res.statusCode = 200; return { req, res }; },
       async sleep() { return true; },
     });
     const makePool19 = ({ keys, cfgRef, nowRef, transport, stateDir }) => {
@@ -1352,6 +1352,54 @@ try {
     eq(PA.classifyGoFailure({ status: 503, body: '{"error":{"code":"model_busy","message":"busy"}}', now: t19 }).kind, 'model-transient', '19c-C-03d 精确 model_busy 503 允许逻辑池切换');
     eq(PA.classifyGoFailure({ status: 503, body: '{"error":{"message":"model busy"}}', now: t19 }).kind, 'model-transient', '19c-C-03e 独立消息 model busy 允许逻辑池切换');
     eq(PA.classifyGoFailure({ status: 429, headers: { 'x-ratelimit-scope': 'model' }, body: '{"error":{"message":"model rate limit"}}', now: t19, truncated: true }).kind, 'delivery-unknown', '19c-C-03f 截断错误体强制 delivery-unknown');
+
+    // 19d-C-05 分类允许重试与是否收紧权限是独立结论。
+    const classify19d = (status, error, headers = {}, truncated = false) => PA.classifyGoFailure({
+      status, headers, body: typeof error === 'string' ? error : JSON.stringify({ error }), truncated, now: t19,
+    });
+    const model19d = { 'x-error-scope': 'model' };
+    const global19d = { ...model19d, 'x-ratelimit-scope': 'global', 'retry-after': '90' };
+    for (const [label, r, kind, ws = '', cool = 0] of [
+      ['模型码与工作区配额冲突', classify19d(503, { code: 'model_busy', message: 'workspace quota exhausted' }), 'delivery-unknown'],
+      ['模型码与账号类型冲突', classify19d(503, { type: 'account_limit', code: 'model_busy' }), 'delivery-unknown'],
+      ['模型码与全局范围冲突', classify19d(503, { type: 'model_busy', scope: 'global' }), 'delivery-unknown'],
+      ['模型码与送达不明冲突', classify19d(503, { code: 'model_busy', message: 'gateway timeout' }), 'delivery-unknown'],
+      ['模糊 429', classify19d(429, 'Too many requests. Please retry the model later.'), 'account-rate-limit', 'workspace', 60000],
+      ['零秒至少等一秒', classify19d(429, 'slow down', { 'retry-after': '0' }), 'account-rate-limit', 'workspace', 1000],
+      ['已到期 HTTP 日期至少等一秒', classify19d(429, 'slow down', { 'retry-after': new Date(t19 - 5000).toUTCString() }), 'account-rate-limit', 'workspace', 1000],
+      ['未核验限流码', classify19d(429, { code: 'model_limit' }), 'account-rate-limit', 'workspace', 60000],
+      ['模型头与工作区拒绝冲突', classify19d(403, { message: 'workspace access denied' }, model19d), 'account-forbidden', 'workspace'],
+      ['模型头与账号码冲突', classify19d(403, { code: 'account_disabled' }, model19d), 'account-forbidden', 'workspace'],
+      ['全局头与模型头冲突', classify19d(429, { code: 'model_rate_limit' }, global19d), 'account-rate-limit', 'global', 90000],
+      ['全局错误字段', classify19d(429, { type: 'model_rate_limit', scope: 'global' }, model19d), 'account-rate-limit', 'global', 60000],
+      ['政策拒绝', classify19d(429, 'model blocked by policy', model19d), 'terminal-client'],
+      ['政策码与模型码冲突', classify19d(503, { type: 'content_policy_violation', code: 'model_busy' }), 'terminal-client'],
+      ['政策拒绝仍记明确全局限流', classify19d(429, 'model blocked by policy', global19d), 'terminal-client', 'global', 90000],
+      ['政策拒绝仍记明确全局撤权', classify19d(403, 'safety', global19d), 'terminal-client', 'global'],
+      ['截断不重试仍记明确全局限流', classify19d(429, 'model rate limit', global19d, true), 'delivery-unknown', 'global', 90000],
+      ['截断不重试仍记明确全局撤权', classify19d(403, '', global19d, true), 'delivery-unknown', 'global'],
+      ['端点不存在', classify19d(404, 'endpoint not found', model19d), 'terminal-client'],
+      ['普通路由不存在', classify19d(404, { code: 'model_not_found', message: 'route not found' }), 'terminal-client'],
+      ['空白 404', classify19d(404, ''), 'terminal-client'],
+      ['含糊 401', classify19d(401, 'unauthorized'), 'terminal-client'],
+      ['HTML', classify19d(503, '<html>model busy</html>'), 'delivery-unknown'],
+      ['HTML 不允许模型头触发重试', classify19d(429, '<p>model rate limit</p>', model19d), 'account-rate-limit', 'workspace', 60000],
+      ['请求回显', classify19d(429, { request: { message: 'model rate limit', type: 'model_rate_limit' } }), 'account-rate-limit', 'workspace', 60000],
+      ['非标字段类型', classify19d(503, { code: ['model_busy'], message: { value: 'model busy' } }), 'delivery-unknown'],
+      ['504 不重放', classify19d(504, { code: 'model_busy' }), 'delivery-unknown'],
+    ]) eq([r.kind, r.stopChain, r.retryModel, r.retryKey, r.healthSample, r.revoke, r.wideScope, r.coolMs],
+      [kind, true, false, false, false, false, ws, cool], '19d-C-05 停链 ' + label);
+    for (const [r, kind, revoke, sample] of [
+      [classify19d(404, { code: 'model_not_found' }), 'model-retired', true, false],
+      [classify19d(404, 'model not found'), 'model-retired', true, false],
+      [classify19d(403, 'region not available', model19d), 'model-forbidden', true, false],
+      [classify19d(429, { type: 'model_rate_limit' }), 'model-rate-limit', false, true],
+      [classify19d(429, 'model rate limit exceeded'), 'model-rate-limit', false, true],
+      [classify19d(503, 'model busy'), 'model-transient', false, true],
+    ]) eq([r.kind, r.stopChain, r.retryModel, r.retryKey, r.revoke, r.healthSample, r.wideScope],
+      [kind, false, true, false, revoke, sample, ''], '19d-C-05 可恢复 ' + kind);
+    const key19d = classify19d(401, { code: 'invalid_api_key' }, { 'x-error-scope': 'key' });
+    eq([key19d.kind, key19d.retryKey, key19d.retryModel, key19d.revoke], ['key-invalid', true, false, true], '19d-C-05 明确无效凭证只允许换 key');
   }
 } catch (e) {
   failed = true;

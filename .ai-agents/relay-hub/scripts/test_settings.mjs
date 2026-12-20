@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19c', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-19d', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -144,8 +144,8 @@ try {
   check('1a 健康检查：build 2026-12-17f；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 10000, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-hub 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-hub 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-hub 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
-  const ids = ['s_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
-  check('1d tab 栏在 .bar 里、右边是「设置」按钮；设置对话框（<dialog>）和它的 19 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
+  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
+  check('1d tab 栏在 .bar 里、页头右上角有「设置」按钮；设置对话框（<dialog>）和它的 20 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
   check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
@@ -459,6 +459,45 @@ try {
     await openDlg();
     const d9o = JSON.parse(await dlgState()), g9 = await getSettings(), d9x = await ev(`JSON.stringify({ nm: document.getElementById('s_nm').textContent, nstat: document.getElementById('s_nstat').textContent, route: document.getElementById('s_route').checked, force: document.getElementById('s_force').checked, idle: document.getElementById('s_idle').value, json: document.getElementById('s_json').value, modal: document.getElementById('dlg').matches(':modal'), gw: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + i.value + '/' + i.placeholder; }), off: (document.getElementById('s_groups').textContent.match(/已停用的组：d/) || [''])[0] })`), d9y = JSON.parse(d9x);
     check('9a 点「设置」：对话框打开（模态），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框（先列配了权重的 a=2、c=4，再列没配的 b —— 留空）和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'session-sticky' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
+    for (const width of [1366, 390, 320]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 760, deviceScaleFactor: 1, mobile: width < 500 });
+      const view = await ev(`(() => {
+        const box = s => document.querySelector(s).getBoundingClientRect(), gear = box('#gear'), toggle = box('#s_free'), footer = box('.df');
+        return { right:innerWidth - gear.right, top:gear.top, visible:toggle.top > 0 && toggle.bottom < footer.top && footer.bottom <= innerHeight,
+          overflow: Array.from(document.querySelectorAll('#head,.bar,.db,.ds,.grp,.df')).some(n => n.scrollWidth > n.clientWidth+1) };
+      })()`);
+      check('19d-UI ' + width + ' 设置右上角、开关和保存操作可见，无横向溢出',
+        view.right >= 0 && view.right < 30 && view.top >= 0 && view.top < 12 && view.visible && !view.overflow, json(view));
+    }
+    await send('Emulation.clearDeviceMetricsOverride');
+    const prefs = await ev(`(() => {
+      const form = document.querySelector('.db');
+      const order = Array.from(form.querySelectorAll('h3')).map(h => h.textContent);
+      const menu = form.querySelector('.set-nav');
+      menu.querySelector('[data-section=set_api]').click();
+      const pos = form.scrollTop;
+      menu.querySelector('[data-section=set_go]').click();
+      document.getElementById('s_delta').click();
+      const interval = document.getElementById('s_interval');
+      interval.value='120'; interval.dispatchEvent(new Event('change'));
+      const config = JSON.parse(document.getElementById('s_json').value).go_free;
+      document.getElementById('dreset').click();
+      return { order, moved: pos > form.scrollTop, config: config, reset: interval.value };
+    })()`);
+    check('19d-UI 按功能跳转并同步目录周期与增量探测', eq(prefs.order, ['OpenCode','New API','通用','高级']) &&
+      prefs.moved && prefs.config.probe_on_change && prefs.config.refresh_minutes === 120 && prefs.reset === '60', json(prefs));
+    const draft = await ev(`(() => {
+      const field = document.getElementById('s_json'), toggle = document.getElementById('s_free');
+      const data = JSON.parse(field.value);
+      data.go_free = { enabled: true, probe_top: 2, deny: ['demo-free'] };
+      field.value = JSON.stringify(data); field.dispatchEvent(new Event('input'));
+      const active = toggle.checked;
+      toggle.click(); const edited = JSON.parse(field.value);
+      document.getElementById('dreset').click();
+      return { active, edited, reset: toggle.checked };
+    })()`);
+    check('19d-UI 开关与高级 JSON 同步，保留原选项，还原撤销草稿',
+      draft.active && !draft.reset && eq(draft.edited.go_free, { enabled: false, probe_top: 2, deny: ['demo-free'] }) && eq(draft.edited.fallbacks, g9.j.routing.fallbacks), '');
     await saveDlg(`document.getElementById('s_refresh').value = '20';`);
     const d9b = JSON.parse(await dlgState());
     check('9b 把间隔改成 20、点「保存」：底栏写「已保存：recent_refresh_s」（绿色）；代理那边是 20；对话框没关', d9b.msg === '已保存：recent_refresh_s' && d9b.cls === 'dmsg ok' && d9b.refresh === '20' && d9b.open === true && (await health()).refreshS === 20, json(d9b));

@@ -76,10 +76,12 @@ export function parseRetryAfterMs(headers = {}, body = '', now = Date.now()) {
   const ra = headers?.['retry-after'];
   if (ra !== undefined && ra !== null && String(ra).trim() !== '') {
     const s = String(ra).trim();
-    if (/^\d+(?:\.\d+)?$/.test(s)) ms = Math.max(ms, Math.round(Number(s) * 1000));
-    else {
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const delay = Number(s) * 1000;
+      if (Number.isFinite(delay)) ms = Math.max(1000, Math.round(delay));
+    } else {
       const t = Date.parse(s);
-      if (Number.isFinite(t)) ms = Math.max(ms, t - now);
+      if (Number.isFinite(t)) ms = Math.max(1000, t - now);
     }
   }
   const resetHdr = headers?.['x-ratelimit-reset'] || headers?.['anthropic-ratelimit-requests-reset'];
@@ -107,78 +109,104 @@ export function parseRetryAfterMs(headers = {}, body = '', now = Date.now()) {
   }
   return ms > 0 ? Math.max(1000, ms) : 0;
 }
-const GO_ACCOUNT_429_RE = /\b(account|workspace|organization|org|subscription|monthly|weekly|rolling|balance|billing|spending|credit|quota)\b|账号|工作区|余额|月度|周度|套餐/i;
-const GO_MODEL_429_RE = /\b(model|per[- ]model|model[-_ ]?(?:busy|overloaded|capacity|rate[-_ ]?limit|throttl))\b|模型(?:级|繁忙|过载|限流)/i;
-const GO_MODEL_403_RE = /\b(region|geo|country|location|not available in|model.*(?:permission|access|forbidden|restricted|disabled|unavailable)|unavailable.*model)\b|地区|模型.*(?:无权|不可用|受限)/i;
-const GO_POLICY_RE = /\b(safety|content[-_ ]?policy|moderation|policy violation|blocked by policy)\b|合规|安全策略/i;
+const GO_ACCOUNT_RE = /\b(account|workspace|organization|org|global|tenant|team|subscription|monthly|weekly|rolling|balance|billing|spending|credit|quota)\b|账号|工作区|余额|月度|周度|套餐|配额/i;
+const GO_MODEL_429_RE = /^(?:(?:per[- ]?)?model[-_ ](?:busy|overloaded|capacity|rate[-_ ]?limit(?:ed)?|throttl(?:ed|ing)|limit)(?: exceeded)?|rate limit exceeded for (?:this )?model|模型(?:级)?(?:繁忙|过载|限流))[.!。]?$/i;
+const GO_MODEL_403_RE = /^(?:model (?:access denied|forbidden|restricted|disabled|(?:is )?(?:unavailable|not available)(?: in .+)?|permission denied)|no access to (?:this )?model|模型(?:无权访问|不可用|受限))[.!。]?$/i;
+const GO_MODEL_404_RE = /^(?:model(?: [a-z0-9_.:/-]+)? (?:not found|(?:has been |is )?retired|does not exist)|模型(?:不存在|已退役))[.!。]?$/i;
+const GO_CREDENTIAL_RE = /^(?:(?:invalid|expired|revoked) (?:api[- ]?)?(?:key|token|credential)s?|(?:api[- ]?)?(?:key|token|credential)s? (?:is |has been )?(?:invalid|expired|revoked))[.!]?$/i;
+const GO_POLICY_RE = /\b(safety|polic(?:y|ies)|moderation|content[- ]?filter(?:ed)?)\b|合规|安全策略|内容审核/i;
 const GO_WIDE_SCOPES = new Set(['workspace', 'account', 'organization', 'org', 'global', 'tenant', 'team', 'user', 'billing']);
 const GO_MODEL_SCOPES = new Set(['model', 'per-model', 'per_model']);
 const GO_EXACT_503_CODES = new Set(['model_busy', 'model_overloaded', 'model_capacity']);
 const GO_EXACT_503_MSG_RE = /^(?:model busy|overloaded|model overloaded|model_busy|model_overloaded|model_capacity)\.?$/i;
 const GO_DELIVERY_UNKNOWN_HINT_RE = /\b(timed?\s*out|timeout|after request|bad gateway|gateway|upstream closed|generated|partial)\b/i;
-export function classifyGoFailure({ status, headers = {}, body = '', now = Date.now(), consecFails = 0, truncated = false } = {}) {
-  if (truncated) {
-    return { kind: 'delivery-unknown', scope: 'request', wideScope: '', evidenceSource: 'truncated', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'delivery-unknown' };
-  }
-  const text = typeof body === 'string' ? body : String(body ?? '');
-  let codeStr = '', typeStr = '', msgStr = text;
+const GO_ENDPOINT_RE = /\b(endpoint|route|path|url)\b/i;
+
+// 只认错误信封中的字符串字段。禁止把回显的请求、HTML、数组或对象拼成模型重试许可。
+function goErrorFields(text, headers) {
+  const codes = [], messages = [], scopes = [];
+  const add = (list, value) => { if (typeof value === 'string' && value.trim()) list.push(value.trim().toLowerCase()); };
+  const html = /text\/html/i.test(headers?.['content-type']) || /<\s*(?:!doctype|[a-z][\w-]*(?:\s|>))/i.test(text);
+  if (html) return { codes, messages, scopes, invalid: true };
   try {
     const j = JSON.parse(text);
-    codeStr = String(j?.error?.code || j?.code || '').trim();
-    typeStr = String(j?.error?.type || j?.type || '').trim();
-    msgStr = String(j?.error?.message || j?.message || text);
-  } catch { /* non-JSON */ }
-  const rlScope = String(headers?.['x-ratelimit-scope'] ?? '').trim().toLowerCase();
-  const errScope = String(headers?.['x-error-scope'] ?? '').trim().toLowerCase();
-  const hasWideHeader = GO_WIDE_SCOPES.has(rlScope) || GO_WIDE_SCOPES.has(errScope);
-  const hasModelHeader = GO_MODEL_SCOPES.has(rlScope) || GO_MODEL_SCOPES.has(errScope);
-  const hasUnknownScopeHeader = (!!rlScope && !GO_WIDE_SCOPES.has(rlScope) && !GO_MODEL_SCOPES.has(rlScope)) || (!!errScope && !GO_WIDE_SCOPES.has(errScope) && !GO_MODEL_SCOPES.has(errScope));
-  const wideScope = (rlScope === 'global' || errScope === 'global') ? 'global' : 'workspace';
-  const evidenceSource = (hasWideHeader && hasModelHeader) ? 'header-conflict' : hasWideHeader ? 'header-wide' : hasModelHeader ? 'header-model' : hasUnknownScopeHeader ? 'header-unknown' : 'body-or-status';
-  const raMs = parseRetryAfterMs(headers, text, now);
-  const combined = `${codeStr} ${typeStr} ${msgStr}`.trim();
-  const expCoolMs = Math.min(300000, 15000 * (2 ** Math.max(0, consecFails)));
-  if (status === 401) return { kind: 'key-invalid', scope: 'key', wideScope: '', evidenceSource: 'status-default', retryModel: false, retryKey: true, stopChain: false, healthSample: false, revoke: true, coolMs: KEY_INVALID_MS, retryAfterMs: 0, reason: 'go-key-invalid' };
-  if (status === 404) return { kind: 'model-retired', scope: 'model', wideScope: '', evidenceSource: 'status-default', retryModel: true, retryKey: false, stopChain: false, healthSample: false, revoke: true, coolMs: 0, retryAfterMs: 0, reason: 'go-model-404' };
+    for (const part of [j?.error, j]) {
+      add(codes, part?.code);
+      add(codes, part?.type);
+      add(messages, part?.message);
+      add(scopes, part?.scope);
+    }
+    add(messages, j?.error);
+  } catch {
+    if (/^\s*[{\["]/.test(text)) return { codes, messages, scopes, invalid: true };
+    add(messages, text);
+  }
+  return { codes, messages, scopes, invalid: false };
+}
+
+export function classifyGoFailure({ status, headers = {}, body = '', now = Date.now(), consecFails = 0, truncated = false } = {}) {
+  // 收头时可用 truncated=true 预判宽范围限制。截断 / 政策拒绝一律停链，仍保留可信头上的限制。
+  const headerScopes = [headers?.['x-ratelimit-scope'], headers?.['x-error-scope']]
+    .flatMap(s => String(s ?? '').toLowerCase().split(',')).map(s => s.trim()).filter(Boolean);
+  const wideHeader = headerScopes.some(s => GO_WIDE_SCOPES.has(s));
+  const modelHeader = headerScopes.some(s => GO_MODEL_SCOPES.has(s));
+  const text = truncated ? '' : String(body ?? '');
+  const raMs = status === 429 || status === 503 ? parseRetryAfterMs(headers, text, now) : 0;
+  const waitMs = status === 429 ? raMs || 60000 : 0;
+  const result = { kind: 'terminal-client', scope: 'request', wideScope: '', evidenceSource: 'status-default', retryModel: false, retryKey: false,
+    stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: `go-client-${status}` };
+  if (wideHeader && (status === 429 || status === 403)) {
+    result.wideScope = headerScopes.includes('global') ? 'global' : 'workspace';
+    result.coolMs = result.retryAfterMs = waitMs;
+  }
+  if (truncated) return { ...result, kind: 'delivery-unknown', reason: 'delivery-unknown', evidenceSource: 'truncated' };
+
+  const { codes, messages, scopes, invalid } = goErrorFields(text, headers);
+  const signals = [...codes, ...messages].map(s => s.replaceAll('_', ' '));
+  if (signals.some(s => GO_POLICY_RE.test(s))) return { ...result, evidenceSource: 'body-policy', reason: `go-policy-${status}` };
+  const allScopes = [...headerScopes, ...scopes];
+  const wide = allScopes.some(s => GO_WIDE_SCOPES.has(s)) || signals.some(s => GO_ACCOUNT_RE.test(s));
+  const model = allScopes.some(s => GO_MODEL_SCOPES.has(s));
+  const unknown = allScopes.some(s => !GO_WIDE_SCOPES.has(s) && !GO_MODEL_SCOPES.has(s) && !(status === 401 && (s === 'key' || s === 'credential')));
+  const ambiguous = invalid || signals.some(s => GO_DELIVERY_UNKNOWN_HINT_RE.test(s) || GO_ENDPOINT_RE.test(s));
+  const allowModel = !wide && !unknown && !ambiguous;
+  const evidenceSource = wideHeader ? (modelHeader ? 'header-conflict' : 'header-wide') : wide ? 'body-account'
+    : unknown ? 'scope-unknown' : modelHeader ? 'header-model' : 'body-model';
+  const retry = { ...result, scope: 'model', evidenceSource, stopChain: false, retryModel: true };
+
+  if (status === 401 && !wide && !unknown && !model && !ambiguous && signals.some(s => GO_CREDENTIAL_RE.test(s))) {
+    return { ...result, kind: 'key-invalid', scope: 'key', evidenceSource: 'body-key', retryKey: true, stopChain: false, revoke: true, coolMs: KEY_INVALID_MS, reason: 'go-key-invalid' };
+  }
+  if (status === 404 && allowModel && signals.some(s => GO_MODEL_404_RE.test(s))) {
+    return { ...retry, kind: 'model-retired', revoke: true, reason: 'go-model-404' };
+  }
   if (status === 403) {
-    if (GO_POLICY_RE.test(combined)) {
-      return { kind: 'terminal-client', scope: 'request', wideScope: '', evidenceSource: 'body-policy', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'go-policy-403' };
+    const identity = signals.some(s => /\b(client|user[- ]?agent|invalid api key|authentication error)\b/i.test(s));
+    if (allowModel && !identity && (model || signals.some(s => GO_MODEL_403_RE.test(s)))) {
+      return { ...retry, kind: 'model-forbidden', revoke: true, reason: 'go-model-403' };
     }
-    if (hasWideHeader) {
-      return { kind: 'account-forbidden', scope: 'account', wideScope, evidenceSource, retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'go-account-403' };
-    }
-    if (!hasUnknownScopeHeader && (hasModelHeader || (GO_MODEL_403_RE.test(combined) && !/^(invalid_api_key|authentication_error|permission_error)$/i.test(codeStr) && !/^(invalid_api_key|authentication_error|permission_error)$/i.test(typeStr) && !/\b(client|user[-_ ]?agent|account|workspace|organization|org|billing|subscription|balance|monthly|quota)\b/i.test(combined)))) {
-      return { kind: 'model-forbidden', scope: 'model', wideScope: '', evidenceSource: hasModelHeader ? 'header-model' : 'body-model', retryModel: true, retryKey: false, stopChain: false, healthSample: false, revoke: true, coolMs: 0, retryAfterMs: 0, reason: 'go-model-403' };
-    }
-    return { kind: 'account-forbidden', scope: 'account', wideScope: 'workspace', evidenceSource: hasUnknownScopeHeader ? 'header-unknown' : 'body-account', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'go-account-403' };
+    if (!wide && ambiguous) return result;
+    return { ...result, kind: 'account-forbidden', scope: 'account', wideScope: allScopes.includes('global') ? 'global' : 'workspace',
+      evidenceSource: wide || unknown ? evidenceSource : 'status-default', reason: 'go-account-403' };
   }
   if (status === 429) {
-    const coolMs = Math.max(1000, raMs || 60000);
-    if (hasWideHeader || hasUnknownScopeHeader || GO_ACCOUNT_429_RE.test(combined)) {
-      return { kind: 'account-rate-limit', scope: 'account', wideScope, evidenceSource: (hasWideHeader || hasUnknownScopeHeader) ? evidenceSource : 'body-account', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs, retryAfterMs: coolMs, reason: 'go-account-429' };
+    const modelCode = codes.some(s => s === 'model_rate_limit' || GO_EXACT_503_CODES.has(s));
+    if (allowModel && (model || modelCode || messages.some(s => GO_MODEL_429_RE.test(s)))) {
+      return { ...retry, kind: 'model-rate-limit', healthSample: true, coolMs: waitMs, retryAfterMs: waitMs, reason: 'go-model-429' };
     }
-    if (hasModelHeader || /^model_(?:rate_limit|busy|overloaded|capacity)$/i.test(codeStr) || /^model_(?:rate_limit|busy|overloaded|capacity)$/i.test(typeStr) || GO_MODEL_429_RE.test(combined)) {
-      return { kind: 'model-rate-limit', scope: 'model', wideScope: '', evidenceSource: hasModelHeader ? 'header-model' : 'body-model', retryModel: true, retryKey: false, stopChain: false, healthSample: true, revoke: false, coolMs, retryAfterMs: coolMs, reason: 'go-model-429' };
+    return { ...result, kind: 'account-rate-limit', scope: 'account', wideScope: allScopes.includes('global') ? 'global' : 'workspace',
+      evidenceSource: wide || unknown ? evidenceSource : 'status-default', coolMs: waitMs, retryAfterMs: waitMs, reason: 'go-account-429' };
+  }
+  if (status === 503 && allowModel) {
+    const exactCode = codes.some(s => GO_EXACT_503_CODES.has(s));
+    if (exactCode || messages.some(s => GO_EXACT_503_MSG_RE.test(s))) {
+      const expCoolMs = Math.min(300000, 15000 * (2 ** Math.max(0, consecFails)));
+      return { ...retry, kind: 'model-transient', evidenceSource: exactCode ? 'body-model-code' : 'body-model-msg', healthSample: true,
+        coolMs: Math.max(raMs, expCoolMs), retryAfterMs: raMs || expCoolMs, reason: 'go-model-503' };
     }
-    return { kind: 'account-rate-limit', scope: 'account', wideScope: 'workspace', evidenceSource: 'status-default', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs, retryAfterMs: coolMs, reason: 'go-account-429' };
   }
-  if (status === 503) {
-    const isHtml = /<html|<!doctype/i.test(text);
-    const hasExactCode = GO_EXACT_503_CODES.has(codeStr.toLowerCase()) || GO_EXACT_503_CODES.has(typeStr.toLowerCase());
-    const hasExactMsg = GO_EXACT_503_MSG_RE.test(msgStr.trim());
-    if (!hasWideHeader && !hasUnknownScopeHeader && !isHtml && !GO_POLICY_RE.test(combined) && !GO_DELIVERY_UNKNOWN_HINT_RE.test(combined) && (hasExactCode || hasExactMsg)) {
-      const coolMs = Math.max(raMs, expCoolMs);
-      return { kind: 'model-transient', scope: 'model', wideScope: '', evidenceSource: hasExactCode ? 'body-model-code' : 'body-model-msg', retryModel: true, retryKey: false, stopChain: false, healthSample: true, revoke: false, coolMs, retryAfterMs: raMs || Math.ceil(expCoolMs / 1000) * 1000, reason: 'go-model-503' };
-    }
-    return { kind: 'delivery-unknown', scope: 'request', wideScope: '', evidenceSource: 'status-default', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'delivery-unknown' };
-  }
-  if (status === 500 || status === 502 || status === 504) {
-    return { kind: 'delivery-unknown', scope: 'request', wideScope: '', evidenceSource: 'status-default', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: 'delivery-unknown' };
-  }
-  if (status === 400 || status === 413 || status === 422 || GO_POLICY_RE.test(combined)) {
-    return { kind: 'terminal-client', scope: 'request', wideScope: '', evidenceSource: GO_POLICY_RE.test(combined) ? 'body-policy' : 'status-default', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: `go-client-${status}` };
-  }
-  return { kind: 'terminal-client', scope: 'request', wideScope: '', evidenceSource: 'status-default', retryModel: false, retryKey: false, stopChain: true, healthSample: false, revoke: false, coolMs: 0, retryAfterMs: 0, reason: `go-other-${status}` };
+  if (status >= 500) return { ...result, kind: 'delivery-unknown', reason: 'delivery-unknown', evidenceSource: wide || unknown ? evidenceSource : 'status-default' };
+  return result;
 }
 export const KEY_INVALID_MS = 60 * 60e3, KEY_BANNED_MS = 30 * 60e3, KEY_NOMODEL_MS = 30 * 60e3;
 // 一次上游应答 → 结论。o = { status, body（已读完的报错原文，字符串）, pooled（是不是池子出的 key）, primary（是不是主站）, fbOn（这个请求能不能兜底 / 换 key）,

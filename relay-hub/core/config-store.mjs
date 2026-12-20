@@ -21,11 +21,14 @@ export const DEFAULTS = Object.freeze({
   persist_interval_s: 300,                                       // 有变化时最多隔多少秒写一次状态文件
 });
 export const GO_FREE_ALIAS = 'go-free';
+export const GO_CHAT_ALIAS = 'go-free-chat';
+export const isFreeAlias = id => id === GO_FREE_ALIAS || id === GO_CHAT_ALIAS;
 export const GO_SUBSCRIPTION_FALLBACKS = Object.freeze(['deepseek-v4.1-flash', 'glm-5.3-flash']);
 export const GO_FREE_DEFAULTS = Object.freeze({
   enabled: false,
   allow_training: true,
-  refresh_minutes: 360,
+  refresh_minutes: 60,
+  probe_on_change: false,
   probe_top: 3,
   probe_daily_limit: 24,
   tiers: Object.freeze({}),
@@ -39,7 +42,8 @@ export function validateGoFreeConfig(raw) {
   const cloneDefault = () => ({
     enabled: false,
     allow_training: true,
-    refresh_minutes: 360,
+    refresh_minutes: 60,
+    probe_on_change: false,
     probe_top: 3,
     probe_daily_limit: 24,
     tiers: {},
@@ -59,7 +63,8 @@ export function validateGoFreeConfig(raw) {
   };
   bool('enabled', false);
   bool('allow_training', true);
-  int('refresh_minutes', 360, 15, 720);
+  bool('probe_on_change', false);
+  int('refresh_minutes', 60, 15, 720);
   int('probe_top', 3, 1, 10);
   int('probe_daily_limit', 24, 0, 100);
   if (raw.tiers !== undefined && raw.tiers !== null) {
@@ -70,7 +75,7 @@ export function validateGoFreeConfig(raw) {
     for (const [id, v] of entries) {
       if (!GO_FREE_ID_RE.test(id)) throw Error('invalid go_free.tiers.' + id + '（ID 格式非法）');
       const lc = id.toLowerCase();
-      if (lc === GO_FREE_ALIAS) throw Error('invalid go_free.tiers.' + id + '（不能配置保留别名 go-free）');
+      if (isFreeAlias(lc)) throw Error('invalid go_free.tiers.' + id + '（不能配置保留别名 go-free）');
       if (seen.has(lc)) throw Error('invalid go_free.tiers.' + id + '（归一后重名）');
       if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) throw Error('invalid go_free.tiers.' + id + '（必须是 0–100 的整数）');
       seen.add(lc); out.tiers[id] = v;
@@ -85,7 +90,7 @@ export function validateGoFreeConfig(raw) {
       const id = raw[k][i];
       if (typeof id !== 'string' || !GO_FREE_ID_RE.test(id)) throw Error(`invalid go_free.${k}[${i}]（必须是 1–120 字符合法 ID）`);
       const lc = id.toLowerCase();
-      if (lc === GO_FREE_ALIAS) throw Error(`invalid go_free.${k}[${i}]（不能包含保留别名 go-free）`);
+      if (isFreeAlias(lc)) throw Error(`invalid go_free.${k}[${i}]（不能包含保留别名 go-free）`);
       if (seen.has(lc)) throw Error(`invalid go_free.${k}[${i}]（重复或大小写冲突 ID：${id}）`);
       seen.add(lc); arr.push(id);
     }
@@ -165,7 +170,7 @@ export function validateConfig(c) {
   int('night_switch_grace_seconds', DEFAULTS.night_switch_grace_seconds, 0, 600);
   const nightModel = String(c.night_model ?? DEFAULTS.night_model).trim();
   if (!nightModel || /[\s"\\\x00-\x1f\x7f]/.test(nightModel) || nightModel.length > 120) throw Error('invalid night_model（要是一个模型名）');
-  if (nightModel.toLowerCase().replace(/\[[^\]]*\]$/, '') === GO_FREE_ALIAS) throw Error('invalid night_model（不能把 go-free 作为夜间模型）');
+  if (isFreeAlias(nightModel.toLowerCase().replace(/\[[^\]]*\]$/, ''))) throw Error('invalid night_model（不能把 go-free 作为夜间模型）');
   n.night_model = nightModel;
   const providers = c.night_providers === undefined || c.night_providers === null ? ['opencode'] : c.night_providers;
   if (!Array.isArray(providers) || !providers.length || providers.some(p => typeof p !== 'string' || !/^[a-z0-9_-]+$/i.test(p))) throw Error('invalid night_providers（要是由 provider 名组成的非空数组，如 ["opencode"]）');
@@ -200,7 +205,8 @@ export function validateConfig(c) {
     const chain = Array.isArray(v) ? v : [v];
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
     const src = fbName(k), seen = new Set();
-    if (src === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能作为兜底链起点）');
+    if (chain.some(x => fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
+    if (isFreeAlias(src)) throw Error('invalid fallbacks.' + k + '（go-free 不能作为兜底链起点）');
     for (const x of chain) {
       const m = fbName(x);
       if (/^(opencode_go|opencode-go)\//i.test(x.trim()) && fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');
@@ -211,7 +217,7 @@ export function validateConfig(c) {
     n.fallbacks[k.trim().toLowerCase()] = chain.map(x => x.trim());
   }
   n.fallback_force = c.fallback_force === undefined || c.fallback_force === null ? [] : (Array.isArray(c.fallback_force) ? c.fallback_force : [c.fallback_force]).map(x => String(x).trim().toLowerCase());
-  if (n.fallback_force.some(x => !x || x === GO_FREE_ALIAS)) throw Error('invalid fallback_force');
+  if (n.fallback_force.some(x => !x || isFreeAlias(x))) throw Error('invalid fallback_force');
   n.go_free = validateGoFreeConfig(c.go_free);
   // ---- 查询页面 / 落盘 ----
   int('recent_refresh_s', DEFAULTS.recent_refresh_s, 3, 300, '3 ~ 300 的整数');

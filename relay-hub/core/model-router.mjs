@@ -327,6 +327,8 @@ export function compileRules(builtins, overrides, registry) {
       else { m[k] = list(v, where + '.' + k); if (m[k].some(x => typeof x !== 'string')) throw Error(where + '：' + k + ' 要是由名字组成的数组'); m[k] = m[k].map(x => k === 'logicalModels' ? canon(x) : x); }
     }
     const models = (a.models === undefined ? [] : list(a.models, where + '.action.models')).map(canon);
+    if (models.includes('go-free-chat') || (m.logicalModels || []).includes('go-free-chat') || canon(a.model || '') === 'go-free-chat')
+      throw Error(where + '：go-free-chat 只允许直接调用');
     if (models.includes('go-free')) {
       if (r.phase !== 'fallback' || a.type !== 'appendFallback') throw Error(where + '：go-free 只能出现在 fallback 阶段的 appendFallback.models 里');
       if (a.chain || a.sameModel) throw Error(where + '：appendFallback 包含 go-free 时不能同时写 chain 或 sameModel');
@@ -436,7 +438,7 @@ export class ModelRouter {
       requested: ctx.requested,
       requestedRaw: ctx.requestedRaw || '',
       policy: snap.policy,
-      intentModel: ctx.mode === 'pool' ? 'go-free' : ctx.pinnedId,
+      intentModel: ctx.mode === 'pool' ? ctx.requested : ctx.pinnedId,
       currentModel: ctx.binding?.model || ctx.requested,
       fromModel: ctx.binding?.model || ctx.requested,
       orderedModels: [],
@@ -499,7 +501,7 @@ export class ModelRouter {
       }
       return false;
     };
-    if (isNestedFreeActual && !h) d.needHistory = true;
+    if (isNestedFreeActual && !ctx.count && !h) d.needHistory = true;
     const idleMs = s && !s.active && s.lastCompleted ? Math.max(0, now - s.lastCompleted) : null, idleMin = idleMs === null ? null : Math.floor(idleMs / MIN);   // 空闲 = 最后一次请求结束到现在（在途的不算）。够不够按每条规则自己的 switch.idleMinutes 算，见 matches
     const night = this.nightActive(now);
     const st = new Set();
@@ -543,6 +545,17 @@ export class ModelRouter {
       if (r.switch.forceAfterSeconds > 0 && start !== null) deadline = deadline ? Math.min(deadline, start + r.switch.forceAfterSeconds * 1000) : start + r.switch.forceAfterSeconds * 1000;
     }
     d.allowedProviders = allowed; d.deadline = deadline;
+
+    // 已确认经免费段应答的会话，计数只读该目标。失效也保留来源，绝不按未知模型走普通上游。
+    if (isNestedFreeActual && ctx.count) {
+      d.intentRuleId = 'existing-binding';
+      d.fromModel = d.intentModel = actualBinding.model;
+      d.providerAllowed = !allowed || allowed.includes('opencode');
+      d.nestedFreeCount = { binding: actualBinding, parentIntent: outerParent, actualId: actualBinding.model,
+        valid: !!(actualBinding.trusted && actualBinding.parentIntent && actualBinding.model &&
+          actualBinding.providerId === 'opencode' && outerHasGoFree()) };
+      return d;
+    }
 
     // ---- intent：取最高优先级的那条有效意图。"和约束配套的"规则（带宽限 / whenUnavailable）排在最前面，优先级也必须最高 ----
     const rules = snap.rules.intent, linked = r => r.switch.forceAfterSeconds > 0 || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）

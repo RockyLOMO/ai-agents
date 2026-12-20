@@ -464,6 +464,47 @@ try {
       } finally { await fx6.close(); }
     } finally { await fx.close(); }
   }
+  // 19d-C-02 第一次见到就缺价的无后缀 ID：写失败仍保护，重试后同端口关闭重启仍保护。
+  {
+    const fx = await createGoFreeFixture('19d-identity-persist');
+    try {
+      fx.setClock('12:00:00');
+      const id = 'first-no-price', item = publicFree(id);
+      item.go.free = true;
+      delete item.cost;
+      const dir = path.join(path.dirname(fx.persistFile), 'go-free-' + fx.port);
+      const file = path.join(dir, 'go-free-state.v1.json');
+      const blocker = path.join(dir, '.syncthing.go-free-state.v1.json.tmp');
+      fs.mkdirSync(blocker, { recursive: true });
+      const healthy = 'valid-after-write';
+      fx.setCatalog([item, { ...publicFree(healthy), go: { free: true, monthly_usage: null } }]);
+      await fx.boot();
+      const settled = async () => waitUntil(async () => fx.catalogHits.length > 0 && !(await fx.health()).routing.goFree.refreshing);
+      eq([!!await settled(), (await fx.ask(id)).status, fx.seq(), fx.probeHits.length, fs.existsSync(file)], [true, 403, [], 0, false], '19d-C-02 缺价并且写失败，仍本地拦截');
+      fs.rmdirSync(blocker);
+      fx.catalogStatus = 500;
+      await fx.refresh();
+      const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const retry = await fx.ask(healthy);
+      eq([state.version, state.knownFreeIds, retry.status, retry.headers.get('x-relay-proxy-reject'), fx.probeHits.length],
+        [1, [id, healthy], 503, 'go-free-state-write-failed', 0], '19d-C-02 重试保存缺价身份，目录失败时仍不能复用旧资格');
+      fx.catalogStatus = 200;
+      fx.setClock('12:02:00');
+      await fx.refresh();
+      eq([fx.probeHits.map(p => p.model), (await fx.ask(healthy)).status, fx.seq()], [[healthy], 200, ['go/' + healthy]], '19d-C-02 新目录新探针恢复资格');
+      await fx.boot({ over: { go_free: { enabled: false } } });
+      eq([(await fx.ask(id)).status, fx.seq(), fx.probeHits.length, fx.catalogHits.length], [503, [], 0, 0], '19d-C-02 关闭重启仍保护从未取得调用资格的 ID');
+      await fx.stop();
+      const ids = Array.from({ length: 4096 }, (_, i) => 'known-' + i);
+      fs.writeFileSync(file, JSON.stringify({ ...state, knownFreeIds: ids }));
+      fx.setCatalog([{ ...publicFree(id), go: { free: true, monthly_usage: null } }]);
+      await fx.boot();
+      eq([!!await settled(), (await fx.ask(id)).status, fx.seq(), fx.probeHits.length,
+        JSON.parse(fs.readFileSync(file, 'utf8')).knownFreeIds.join() === ids.join()], [true, 503, [], 0, true], '19d-C-02 历史满 4096，拒绝新增且不驱逐旧身份');
+      await fx.boot({ over: { go_free: { enabled: false } } });
+      eq([(await fx.ask(id)).status, (await fx.ask(GF_GLM)).status, fx.seq()], [503, 200, ['main/' + GF_GLM]], '19d-C-02 超限关闭重启保护未知身份，静态普通模型仍服务');
+    } finally { await fx.close(); }
+  }
 } catch (e) {
   console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 14).join('\n') : e));
   process.exitCode = 1;

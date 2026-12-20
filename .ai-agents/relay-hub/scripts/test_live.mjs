@@ -25,7 +25,17 @@ try {
   const ws = new WebSocket(wsUrl), pending = new Map(), events = [];
   await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
   let seq = 0;
-  const send = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    if (ws.readyState !== WebSocket.OPEN) return rej(new Error('CDP disconnected: ' + method));
+    const id = ++seq;
+    pending.set(id, { res, rej });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  ws.addEventListener('close', () => {
+    // Edge 可能在返回 Browser.close 的确认前退出。
+    for (const p of pending.values()) p.rej(new Error('CDP disconnected'));
+    pending.clear();
+  });
   ws.addEventListener('message', ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); (m.error ? p.rej(new Error(m.error.message)) : p.res(m.result)); } else if (m.method) events.push(m); });
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error('page script error: ' + ((r.exceptionDetails.exception || {}).description || r.exceptionDetails.text)); return r.result.value; };
   cdp = { send };
@@ -35,7 +45,7 @@ try {
   await sleep(800);
   const s0 = await ev(`({ title: document.title, svg: !!document.querySelector('#pane svg'), on: (document.querySelector('#tabs a.on') || {}).getAttribute('href'), head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, mark: (window.__mark = 2468), ri: window.__ri, gear: !!document.getElementById('gear'), dlg: !!document.getElementById('dlg'), night: ((document.getElementById('head').textContent.match(/夜间规则[^刷]*/) || [''])[0]) })`);
   check('L1 经入口带口令打开：是查询页面（2026-12-17g 起叫 relay-hub 中转看板），默认用量 tab，有走势图，没有报错', s0.title === 'relay-hub 中转看板' && s0.svg && s0.on === '?tab=usage' && s0.err === '', redact(JSON.stringify(s0)));
-  check('L1b 页面改名和"设置"按钮（2026-12-16h）：tab 栏右边有「设置」按钮和对话框；页头写「每 N 秒自动刷新」（N = 配置里的刷新间隔，引导脚本里也带着它）；页头有「夜间规则」那一行', s0.gear && s0.dlg && Number.isInteger(s0.ri) && s0.ri >= 3 && s0.head.includes(`（每 ${s0.ri} 秒自动刷新）`) && /夜间规则(关|未到时段|生效中|全天)/.test(s0.night), `ri=${s0.ri} night=${s0.night}`);
+  check('L1b 页面改名和"设置"按钮（2026-12-16h）：页头右上角有「设置」按钮和对话框；页头写「每 N 秒自动刷新」（N = 配置里的刷新间隔，引导脚本里也带着它）；页头有「夜间规则」那一行', s0.gear && s0.dlg && Number.isInteger(s0.ri) && s0.ri >= 3 && s0.head.includes(`（每 ${s0.ri} 秒自动刷新）`) && /夜间规则(关|未到时段|生效中|全天)/.test(s0.night), `ri=${s0.ri} night=${s0.night}`);
   await sleep(11500);
   const s2 = await ev(`({ mark: window.__mark, head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, ajax: performance.getEntriesByType('resource').filter(e => e.name.includes('ajax=1')).length, now: performance.now(), dcl: ((performance.getEntriesByType('navigation')[0]) || {}).domContentLoadedEventEnd || 0 })`);
   const navs = events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.indexOf('/__relay_proxy_recent') > 0).length;

@@ -67,7 +67,8 @@ export const publicFree = (id, { context = 4194304, output = 131072, image = fal
   return o;
 };
 
-const isProbeBody = b => !!(b && b.stream === true && Array.isArray(b.tools) && b.tools.length === 1 && b.tools[0]?.name === 'report_sum');
+const isProbeBody = b => !!(b && b.stream === true && ((!b.tools && b.messages?.[0]?.content === 'Reply with OK.') ||
+  (Array.isArray(b.tools) && b.tools.length === 1 && b.tools[0]?.name === 'report_sum')));
 
 export async function createGoFreeFixture(name = 'go-free-19b', { patchBuild = null } = {}) {
   const fx = { hits: [], probeHits: [], catalogHits: [], held: [], catalogStatus: 200, catalog: [], catalogByAuth: null, catalogDelayMs: 0,
@@ -78,7 +79,7 @@ export async function createGoFreeFixture(name = 'go-free-19b', { patchBuild = n
       const auth = String(req.headers.authorization || '');
       fx.catalogHits.push({ auth, at: Date.now() });
       if (fx.catalogDelayMs) await delay(fx.catalogDelayMs);
-      const per = fx.catalogByAuth && (typeof fx.catalogByAuth === 'function' ? fx.catalogByAuth(auth) : fx.catalogByAuth[auth]);
+      const per = fx.catalogByAuth && (typeof fx.catalogByAuth === 'function' ? await fx.catalogByAuth(auth) : fx.catalogByAuth[auth]);
       const status = per && per.status !== undefined ? per.status : fx.catalogStatus;
       const data = per && per.data !== undefined ? per.data : fx.catalog;
       if (status !== 200) { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(per?.body ?? { error: { message: 'catalog error' } })); return; }
@@ -99,19 +100,19 @@ export async function createGoFreeFixture(name = 'go-free-19b', { patchBuild = n
     const model = String(body.model || '');
     const auth = String(req.headers.authorization || '');
     if (isGo && isProbeBody(body)) {
-      const ph = { auth, model, body, url: req.url, at: Date.now() };
+      const ph = { auth, model, body, probeSession: req.headers['x-opencode-session'], url: req.url, at: Date.now() };
       fx.probeHits.push(ph);
       if (!fx.probeBehavior) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.end(probeSse());
+        res.end(body.tools ? probeSse() : okSse(model));
         return;
       }
       const r = await fx.probeBehavior(ph, { req, res });
       if (r === null) return;
       const status = r?.status ?? 200;
       if (r?.hang) { fx.held.push({ kind: 'probe', res, ...(r.release ? r : {}) }); return; }
-      res.writeHead(status, { 'content-type': status === 200 ? 'text/event-stream' : 'application/json' });
-      res.end(status === 200 ? (r?.sse ?? probeSse()) : JSON.stringify(r?.body ?? { error: { message: 'probe failed' } }));
+      res.writeHead(status, { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...r?.headers });
+      res.end(status === 200 ? (r?.sse ?? (body.tools ? probeSse() : okSse(model))) : JSON.stringify(r?.body ?? { error: { message: 'probe failed' } }));
       return;
     }
     const hit = { site: isGo ? 'go' : 'main', model, auth, api: String(req.headers['x-api-key'] || ''), url: req.url, body, at: Date.now() };

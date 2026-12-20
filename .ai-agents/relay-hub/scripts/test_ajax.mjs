@@ -54,7 +54,17 @@ try {
   const ws = new WebSocket(wsUrl), pending = new Map(), events = [];
   await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
   let seq = 0;
-  const send = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    if (ws.readyState !== WebSocket.OPEN) return rej(new Error('CDP disconnected: ' + method));
+    const id = ++seq;
+    pending.set(id, { res, rej });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  ws.addEventListener('close', () => {
+    // Edge 可能在返回 Browser.close 的确认前退出。
+    for (const p of pending.values()) p.rej(new Error('CDP disconnected'));
+    pending.clear();
+  });
   ws.addEventListener('message', ev2 => { const m = JSON.parse(ev2.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); (m.error ? p.rej(new Error(m.error.message)) : p.res(m.result)); } else if (m.method) events.push(m); });
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error('page script error: ' + ((r.exceptionDetails.exception || {}).description || r.exceptionDetails.text)); return r.result.value; };
   const navsAll = () => events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.includes('__relay_proxy_recent')).length;

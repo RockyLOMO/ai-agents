@@ -3,7 +3,11 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
-## 当前状态（2026-12-20：**`2026-12-19c` 已提交 `69bb658` 并上线 AnZhi-PC**；未 `git push`）
+## 19d 免费路由与小凡
+
+按 [19d 计划](../docs/2026-12-20-relay-hub-go-free-19d-fix-plan.md) 修复计数、价格、身份保护、工作区和失败分类。用户另授权推送、部署、开启免费池。编码与聊天两个入口、增量分类、智谱末位和看板设置见 [README](../relay-hub/README.md)。小凡只调用 go-free-chat，Apollo 单项由用户发布。详细结果见[测试](relay-hub/测试套件.md)和[部署](relay-hub/部署与回滚.md)。
+
+## 历史状态（2026-12-20 12:34，19c 已上线）
 - **线上 & 开发母本（`2026-12-19c`）**：按 `docs\2026-12-20-relay-hub-go-free-19c-fix-plan.md` 完成 R-01～R-08 / T-01～T-08 及热路径分配精简；本地提交 `69bb658`（未 `git push`）。2026-12-20 12:33–12:34 通过 `deploy_anzhi.ps1` 部署至 AnZhi-PC `D:\relay-dashboard`（备份 `D:\relay-dashboard\backup-20261220-pre17g\`，`rollback-to-2026-12-17g.ps1`；6026 彩排通过；`SWITCH_END ok`、`GUARD ok: 2026-12-19c is up`、`entryHash16=5E32C1DEBE5ED165`、`coreCount=9`、`persistErr=""`、`keyCount=10`、`go_free.enabled` 默认 `false`）。线上 `test_live.mjs` **8/8 PASS**；`verify_page.mjs` 仅 `minimax-m4` 在 `forceModels` 中暂缺（`m4Chain=?`，重启后上游未广告该模型）。
   - **快照**：`.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-19c\`（10 个源码文件 + `manifest.json`；入口 `363,388` 字节，SHA-256 前 16 位 `5E32C1DEBE5ED165`；历史 `17g` / `19a` / `19b` 快照未改）。
   - **本机验证**（`YOUFAN-PC`，Node `v24.22.0` / `pwsh 7.6.7` / Chrome `159`，本地假上游）：`19c` 附录复现 **5/17 → 17/17 PASS**（`socket=1 connect=0 secureConnect=0`），`19b` 附录复现 **19/19 PASS**，均 0 警告；`full-16.log` 16/16 一次全过，热路径精简冻结后 `full-16-final.log` 14/16 一次过、`test_ajax`（`J2c` 跨 10 分钟桶）与 `test_model_switch`（偶发 502）串行重跑通过（`test_go_free` **143**、`test_routing_core` **582** 含 J9、`test_release_routing` **389**、`test_resources` **159**、`test_model_switch` **131**、`test_ajax` **49** 等），**0 `MaxListenersExceededWarning`**；`tplcheck.mjs` **26/26**（`SYNC script=5E32C1DEBE5ED165 ok=True build=2026-12-19c core=9`）；`guardtest.mjs` **40/40**；`mirror_local.mjs` 四变体各 `exit=0`；A-31 六场交错压测三轮中位数全部通过（`2-19c-off` P95 `+0.69ms` / CPU `+0.95%` / 堆 `+0.70MiB`；`3-19c-on-unused` P95 `-0.17ms` / CPU `+0.92%` / 堆 `+0.87MiB`；`sync=0/0`、`sockMax=(c=0,s=0)`；场景 4/5/6 **9/9 PASS**）。

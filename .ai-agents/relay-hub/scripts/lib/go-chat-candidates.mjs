@@ -1,0 +1,99 @@
+// go-free-chat：独立状态目录与内存假上游，共用实际的目录、探针预算和发送前准入。
+import fs from 'node:fs';
+import { Readable } from 'node:stream';
+import { tempRoot, FRESH } from './relay-test-kit.mjs';
+import { publicFree, okSse, probeSse } from './go-free-19b-kit.mjs';
+import { GoFreePool, GO_FREE_DEFAULTS, createProbeStreamParser } from '../../../../relay-hub/core/go-free-pool.mjs';
+import { inspectHistory } from '../../../../relay-hub/core/model-router.mjs';
+
+export async function runGoChatCandidates(t) {
+  const chat = 'text-only-free', code = 'coding-free';
+  const parse = (s, chatOnly = true) => {
+    const p = createProbeStreamParser(0, () => 1, chatOnly);
+    for (let i = 0; i < s.length; i += 7) p.push(Buffer.from(s.slice(i, i + 7)));
+    return p.finish();
+  };
+  t.ok(parse(okSse(chat)).ok, 'chat 分片纯文本 SSE 通过');
+  t.eq(parse(okSse(chat), false).ok, false, 'chat 纯文本响应不得证明工具能力');
+  for (const [label, s] of [
+    ['空白', okSse(chat, ' ')], ['缺 message_stop', okSse(chat).split('event: message_stop')[0]],
+    ['工具', probeSse()], ['截断', okSse(chat).replace('end_turn', 'max_tokens')],
+    ['正价', okSse(chat).replace('"input_tokens":10', '"input_tokens":10,"cost":1')],
+    ['用量异常', okSse(chat).replace('"output_tokens":3', '"opencode":{"allowance":"0"}')],
+    ['单价异常', okSse(chat).replace('"output_tokens":3', '"opencode":{"list_cost":null}')],
+  ]) t.eq(parse(s).ok, false, 'chat 探针拒绝 ' + label);
+
+  let now = Date.UTC(2026, 11, 20, 4);
+  const stateDir = tempRoot('go-chat-candidates');
+  const key = { id: 'k', key: 'local-test', group: 'a', account: 'ws' };
+  const cfg = { ...GO_FREE_DEFAULTS, enabled: true, probe_top: 4, probe_daily_limit: 3, tiers: { [chat]: 100, [code]: 10 } };
+  const text = publicFree(chat, { tool: false });
+  const paid = publicFree('paid-free', { tool: false });
+  paid.cost.text.input.price = 1;
+  const denied = publicFree('denied-free', { tool: false });
+  denied.go.free = false;
+  const charged = publicFree('charged-free', { tool: false });
+  let data = [text, publicFree(code), paid, denied, charged];
+  const probes = [];
+  const pool = new GoFreePool({
+    getGoEndpoint: () => ({ url: new URL('https://mock.invalid') }), getPool: () => ({ KEYS: [key], groupWeight: () => 1 }),
+    getConfig: () => cfg, stateDir, now: () => now, probeSpacingMs: 0,
+    transport: {
+      async requestSmall() { return { status: 200, text: JSON.stringify({ object: 'list', data }) }; },
+      async send(go, opts) {
+        if (!opts.admitted()) throw Error('unexpected probe rejection');
+        opts.onCreated();
+        const body = JSON.parse(opts.body);
+        probes.push([body.model, !!body.tools, !!body.tool_choice, body.messages.length]);
+        const s = body.tools && body.model !== 'weak-free' ? probeSse() : body.model === charged.id
+          ? okSse(body.model).replace('"output_tokens":3', '"opencode":{"list_cost":1}') : okSse(body.model);
+        return { res: Object.assign(Readable.from([Buffer.from(s)]), { statusCode: 200 }) };
+      },
+    },
+  });
+  const plan = opts => pool.buildFreeSegment(opts);
+  const ids = opts => plan(opts).units.map(u => u.actualId);
+  const binding = { model: chat, providerId: 'opencode', trusted: true };
+  try {
+    pool.started = true;
+    await pool.refreshCatalog();
+    t.eq(probes.sort(), [[chat, false, false, 1], [code, true, true, 1], [charged.id, false, false, 1]].sort(), 'chat 两类共用单次探针，付费、显式否定不探测');
+    const summary = pool.summary({ detail: true });
+    t.eq([summary.eligibleCount, summary.chatEligibleCount, summary.probeUsed, summary.candidates.find(c => c.id === chat)?.chatOnly],
+      [1, 2, 3, true], 'chat 计费冲突无资格，统计独立且探针共用预算');
+    t.eq(ids({}), [code], 'chat 纯聊天模型不得进入编码池');
+    t.eq(ids({ chat: true }), [chat, code], 'chat 按分数复用已验证编码模型，不重复探测');
+    const history = inspectHistory({ messages: FRESH, tools: [{ name: 'add', input_schema: { type: 'object' } }] });
+    t.eq(ids({ chat: true, history }), [code], 'chat 有工具需求时只选工具能力已验证的模型');
+    t.eq(ids({ chat: true, count: true, binding }), [chat], 'chat 绑定计数固定原模型');
+    t.eq(ids({ count: true, binding }), [], 'chat 编码计数不能冒用纯聊天资格');
+    const unit = plan({ chat: true }).units[0];
+    const target = { ...unit, logicalModel: unit.actualId };
+    const admit = t => pool.admitAttempt(t, key.id, key, now, { count: true });
+    t.eq([admit(target).ok, admit({ ...target, chat: false }).ok], [true, false], 'chat 最终准入阻止纯聊天资格用于编码');
+    data = [text, publicFree(code), publicFree('later-free', { tool: false })];
+    await pool.refreshCatalog();
+    t.eq([probes.length, ids({ chat: true })], [3, [chat, code]], 'chat 同日预算已满不再发，仍复用有效探针');
+    data = [publicFree(code)];
+    await pool.refreshCatalog();
+    t.eq([admit(target).ok, ids({ chat: true, count: true, binding })], [false, []], 'chat 撤权拒绝旧排队目标，绑定计数不切换');
+    Object.assign(cfg, { probe_on_change: true, probe_daily_limit: 20, refresh_minutes: 60 });
+    now += 26 * 3600e3;
+    await pool.refreshCatalog();
+    t.eq([probes.length, ids({})], [3, [code]], 'delta 跨天目录无变化不探测');
+    data.push(publicFree('weak-free'), text, charged);
+    await pool.refreshCatalog();
+    t.eq(probes.slice(3).map(p => p.slice(0, 2)), [['weak-free', true], ['weak-free', false], [chat, false], [charged.id, false]], 'delta 只探新增，工具语义失败单独验证聊天');
+    t.eq([ids({}), ids({chat:true}).sort()], [[code], [code, chat, 'weak-free'].sort()], 'delta 能聊天的弱工具模型不入编码池');
+    data.reverse();
+    now += 3600e3;
+    await pool.refreshCatalog();
+    t.eq(probes.length, 7, 'delta 重排与失败项不触发自动重试');
+    data = [publicFree(code, {tool:false}), paid];
+    await pool.refreshCatalog();
+    t.eq([probes.length, ids({}),ids({chat:true})], [8, [], [code]], 'delta 下架、改价和工具能力变更');
+  } finally {
+    pool.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}

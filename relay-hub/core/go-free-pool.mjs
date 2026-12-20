@@ -2,10 +2,11 @@
 // 边界：只依赖 Node 内置模块和 core/{config-store,model-router,provider-adapter}.mjs（单向无环，零第三方依赖）。
 // 所有时间均为 UTC epoch 毫秒；UI 展示时由调用方转成北京时间。不保存密钥、账单、响应原文或提示词。
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { writeFileAtomic, GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig } from './config-store.mjs';
+import { writeFileAtomic, isFreeAlias, GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig } from './config-store.mjs';
 import { canon, validateSwitch, estimateContext, historyNeeds } from './model-router.mjs';
-import { sseDecoder } from './provider-adapter.mjs';
+import { sseDecoder, classifyGoFailure } from './provider-adapter.mjs';
 
 export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
 export const GO_PROVIDER = 'opencode';
@@ -46,6 +47,12 @@ const OFFICIAL_FREE_IDS = new Set(Object.keys(OFFICIAL_FREE_EVIDENCE));
 const BENCH_PRIORITY = ['SWE-bench Verified', 'LiveCodeBench', 'Aider'];
 const BENCH_MAX_AGE_MS = 90 * DAY_MS;
 
+const CHAT_PROBE_BODY = {
+  max_tokens: 32,
+  stream: true,
+  messages: [{ role: 'user', content: 'Reply with OK.' }],
+};
+
 const PROBE_BODY_TEMPLATE = {
   max_tokens: 256,
   stream: true,
@@ -83,9 +90,9 @@ export function classifyGoRequest(raw, { knownFreeIds = null, catalogIds = null,
   const hasPrefix = !!pm;
   const inner = hasPrefix ? pm[2].trim() : trimmed;
   const id = canon(inner);
-  if (id === GO_FREE_ALIAS) {
+  if (isFreeAlias(id)) {
     if (hasPrefix) return { kind: 'invalid', status: 400, code: 'go-free-invalid', message: 'go-free cannot use a provider prefix.' };
-    return { kind: 'pool', requested: GO_FREE_ALIAS, requestedRaw: trimmed };
+    return { kind: 'pool', requested: id, requestedRaw: trimmed };
   }
   const inSet = s => !!(s && s.has(id));
   const isProtected = inSet(knownFreeIds) || inSet(pinnedIds) || inSet(catalogIds) || inSet(protectedIds) || inSet(collisionIds) || /-free$/i.test(id) || OFFICIAL_FREE_IDS.has(id);
@@ -119,88 +126,43 @@ function hasPositivePrice(val, depth = 0) {
   return false;
 }
 
-// 严格检查 cost 下所有分支：text.input/output 必须为有限数字 0；已知分支内叶子为正即 paid，负数/null/字符串/未知嵌套结构/深度超限保守拒绝
+// 只允许已知计价分支。每个显式容器都必须含有效金额，元数据本身不证明零价。
 function inspectPricing(cost) {
-  if (!isObj(cost) || !isObj(cost.text)) return { ok: false, state: 'missing-price', reason: 'price-missing' };
-  const inp = cost.text.input, out = cost.text.output;
-  if (!isObj(inp) || !isObj(out) || typeof inp.price !== 'number' || typeof out.price !== 'number' || !Number.isFinite(inp.price) || !Number.isFinite(out.price)) {
+  const inp = cost?.text?.input, out = cost?.text?.output;
+  if (!isObj(cost) || !isObj(cost.text) || !isObj(inp) || !isObj(out) || !Object.hasOwn(inp, 'price') || !Object.hasOwn(out, 'price')) {
     return { ok: false, state: 'missing-price', reason: 'price-missing' };
   }
-  if (inp.price < 0 || out.price < 0) return { ok: false, state: 'unverified-price', reason: 'price-invalid' };
-  if (inp.price > 0 || out.price > 0) return { ok: false, state: 'paid', reason: 'paid' };
-  const pickWorst = (a, b) => {
-    if (!a.ok && a.state === 'paid') return a;
-    if (!b.ok && b.state === 'paid') return b;
-    return a.ok ? b : a;
+  const checkNode = (key, val, depth) => {
+    if (depth > 7) return 'unverified-price';
+    if (typeof val === 'number' && key !== 'tiers') {
+      if (!Number.isFinite(val) || val < 0) return 'unverified-price';
+      return val === 0 ? 'zero' : 'paid';
+    }
+    if (key === 'price') return 'unverified-price';
+    if (key === 'tiers') {
+      if (!Array.isArray(val) || !val.length) return 'unverified-price';
+      let state = 'zero';
+      for (const tier of val) {
+        const r = isObj(tier) ? checkNode('tier', tier, depth + 1) : 'unverified-price';
+        if (r === 'paid') return r;
+        if (r !== 'zero') state = r;
+      }
+      return state;
+    }
+    if (!isObj(val)) return 'unverified-price';
+    const meta = depth ? PRICE_META_KEYS : TOP_PRICE_META_KEYS;
+    let state = '';
+    for (const [k, v] of Object.entries(val)) {
+      if (meta.has(k) && isScalar(v)) continue;
+      const r = KNOWN_PRICE_KEYS.has(k) ? checkNode(k, v, depth + 1)
+        : hasPositivePrice(v, depth + 1) ? 'paid' : 'unverified-price';
+      if (r === 'paid') return r;
+      if (!state || r !== 'zero') state = r;
+    }
+    return state || 'unverified-price';
   };
-  const checkNode = (val, depth = 0) => {
-    if (val === undefined) return { ok: true };
-    if (val === null) return { ok: false, state: 'unverified-price', reason: 'unverified-price' };
-    if (depth > 4) return { ok: false, state: 'unverified-price', reason: 'unverified-price' };
-    if (typeof val === 'number') {
-      if (!Number.isFinite(val) || val < 0) return { ok: false, state: 'unverified-price', reason: 'price-invalid' };
-      return val === 0 ? { ok: true } : { ok: false, state: 'paid', reason: 'paid' };
-    }
-    if (Array.isArray(val)) {
-      let worst = { ok: true };
-      for (const it of val) {
-        worst = pickWorst(worst, checkNode(it, depth + 1));
-        if (!worst.ok && worst.state === 'paid') return worst;
-      }
-      return worst;
-    }
-    if (isObj(val)) {
-      let worst = { ok: true };
-      for (const [k, v] of Object.entries(val)) {
-        if (PRICE_META_KEYS.has(k) && isScalar(v)) continue;
-        if (KNOWN_PRICE_KEYS.has(k)) {
-          worst = pickWorst(worst, checkNode(v, depth + 1));
-        } else if (hasPositivePrice(v, depth + 1)) {
-          return { ok: false, state: 'paid', reason: 'paid' };
-        } else {
-          worst = pickWorst(worst, { ok: false, state: 'unverified-price', reason: 'unverified-price' });
-        }
-        if (!worst.ok && worst.state === 'paid') return worst;
-      }
-      return worst;
-    }
-    return { ok: false, state: 'unverified-price', reason: 'unverified-price' };
-  };
-  let worst = { ok: true };
-  for (const [k, v] of Object.entries(cost)) {
-    if (TOP_PRICE_META_KEYS.has(k) && isScalar(v)) continue;
-    if (k === 'text') {
-      for (const [tk, tv] of Object.entries(v)) {
-        if (tk === 'input' || tk === 'output') {
-          for (const [pk, pv] of Object.entries(tv)) {
-            if (pk === 'price') continue;
-            if (PRICE_META_KEYS.has(pk) && isScalar(pv)) continue;
-            if (KNOWN_PRICE_KEYS.has(pk)) worst = pickWorst(worst, checkNode(pv, 1));
-            else if (hasPositivePrice(pv, 1)) return { ok: false, state: 'paid', reason: 'paid' };
-            else worst = pickWorst(worst, { ok: false, state: 'unverified-price', reason: 'unverified-price' });
-            if (!worst.ok && worst.state === 'paid') return worst;
-          }
-        } else if (PRICE_META_KEYS.has(tk) && isScalar(tv)) {
-          continue;
-        } else if (KNOWN_PRICE_KEYS.has(tk)) {
-          worst = pickWorst(worst, checkNode(tv, 1));
-        } else if (hasPositivePrice(tv, 1)) {
-          return { ok: false, state: 'paid', reason: 'paid' };
-        } else {
-          worst = pickWorst(worst, { ok: false, state: 'unverified-price', reason: 'unverified-price' });
-        }
-        if (!worst.ok && worst.state === 'paid') return worst;
-      }
-    } else if (KNOWN_PRICE_KEYS.has(k)) {
-      worst = pickWorst(worst, checkNode(v, 1));
-    } else if (hasPositivePrice(v, 1)) {
-      return { ok: false, state: 'paid', reason: 'paid' };
-    } else {
-      worst = pickWorst(worst, { ok: false, state: 'unverified-price', reason: 'unverified-price' });
-    }
-    if (!worst.ok && worst.state === 'paid') return worst;
-  }
-  return worst.ok ? { ok: true, state: 'zero', reason: '' } : worst;
+  const state = checkNode('cost', cost, 0);
+  return { ok: state === 'zero', state, reason: state === 'zero' ? '' : state };
 }
 
 // 严格原生类型校验 go.monthly_usage：本期自动免费仅允许字段显式存在且为 null
@@ -280,12 +242,13 @@ function parseToolChoices(raw) {
   return { choices: null, source: '' };
 }
 
-export function normalizeModel(raw, { now = Date.now(), allowTraining = true, denySet = null, staticCollision = () => false, keyId = '' } = {}) {
+export function normalizeModel(raw, { now = Date.now(), allowTraining = true, allowChatOnly = false, denySet = null, staticCollision = () => false, keyId = '' } = {}) {
   if (!isObj(raw)) return { ok: false, id: '', wireId: '', reason: 'invalid-entry' };
-  const wireId = typeof raw.id === 'string' ? raw.id.trim() : '';
-  if (!ID_RE.test(wireId)) return { ok: false, id: wireId.toLowerCase(), wireId, reason: 'invalid-id' };
+  const rawId = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const wireId = PREFIX_RE.exec(rawId)?.[2].trim() ?? rawId;
+  if (!ID_RE.test(wireId)) return { ok: false, id: '', wireId, reason: 'invalid-id' };
   const id = wireId.toLowerCase();
-  if (id === GO_FREE_ALIAS) return { ok: false, id, wireId, reason: 'reserved-alias' };
+  if (isFreeAlias(id)) return { ok: false, id, wireId, reason: 'reserved-alias' };
   const base = {
     id,
     wireId,
@@ -309,18 +272,22 @@ export function normalizeModel(raw, { now = Date.now(), allowTraining = true, de
   base.training = goTraining === true ? true : goTraining === false ? false : 'unknown';
   base.zdr = raw.go?.zdr === true ? true : raw.go?.zdr === false ? false : null;
   base.limitedRegions = raw.go?.limited_regions === true || raw.limited_regions === true;
-  const official = OFFICIAL_FREE_EVIDENCE[id] || null;
-  const freeSuffix = /-free$/i.test(id);
-  const priceZero = price.ok && price.state === 'zero';
-  const usageFreeNull = usage.ok && usage.state === 'free-null';
-  const catalogFree = priceZero && usageFreeNull && freeSuffix;
-  const flagFree = priceZero && usageFreeNull && raw.go?.free === true;
-  if (official && priceZero && usageFreeNull) base.evidence = { kind: 'official', source: official.source, at: official.at };
-  else if (catalogFree) base.evidence = { kind: 'catalog-zero-free', source: 'go-catalog', at: new Date(now).toISOString().slice(0, 10) };
-  else if (flagFree) base.evidence = { kind: 'catalog-flag-free', source: 'go-catalog', at: new Date(now).toISOString().slice(0, 10) };
+  // 保护身份与发送资格独立。即使首次见到时就缺价，也不能把该 ID 交给主站。
+  const official = OFFICIAL_FREE_IDS.has(id) ? OFFICIAL_FREE_EVIDENCE[id] : null;
+  const freeSuffix = id.endsWith('-free');
+  const hasFlag = isObj(raw.go) && Object.hasOwn(raw.go, 'free');
+  const freeFlag = hasFlag ? raw.go.free : undefined;
+  base.protectedIdentity = !!official || freeSuffix || freeFlag === true;
+  base.negativeEvidence = freeFlag === false || price.state === 'paid' || usage.state === 'subscription';
+  if (base.protectedIdentity && price.ok && usage.ok && (!hasFlag || freeFlag === true)) {
+    base.evidence = official ? { kind: 'official', source: official.source, at: official.at }
+      : { kind: freeSuffix ? 'catalog-zero-free' : 'catalog-flag-free', source: 'go-catalog', at: utcDay(now) };
+  }
   base.freeEvidence = !!base.evidence;
-  if (base.freeEvidence && staticCollision(id)) return { ...base, ok: false, reason: 'static-collision' };
+  if (base.protectedIdentity && staticCollision(id)) return { ...base, ok: false, reason: 'static-collision' };
   if (denySet && denySet.has(id)) return { ...base, ok: false, reason: 'denied' };
+  if (freeFlag === false) return { ...base, ok: false, reason: 'explicit-not-free' };
+  if (hasFlag && freeFlag !== true) return { ...base, ok: false, reason: 'unverified-free' };
 
   if (raw.enabled === false || raw.disabled === true || raw.deprecated === true || raw.status === 'disabled' || raw.status === 'retired') {
     return { ...base, ok: false, reason: 'disabled' };
@@ -334,7 +301,8 @@ export function normalizeModel(raw, { now = Date.now(), allowTraining = true, de
   const modalitiesOut = Array.isArray(raw.modalities?.output) ? raw.modalities.output.map(x => String(x).toLowerCase()) : null;
   if (modalitiesOut && modalitiesOut.length && !modalitiesOut.includes('text')) return { ...base, ok: false, reason: 'non-text-output' };
   const toolCap = parseToolCapability(raw);
-  if (toolCap === false) return { ...base, ok: false, reason: 'no-tools' };
+  if (toolCap === false && !allowChatOnly) return { ...base, ok: false, reason: 'no-tools' };
+  base.chatOnly = toolCap === false;
   if (base.expiresAt && base.expiresAt <= now) return { ...base, ok: false, reason: 'expired' };
   if (raw.go?.region_available === false || raw.region_available === false) return { ...base, ok: false, reason: 'region-blocked' };
   if (!price.ok) return { ...base, ok: false, priceState: price.state, reason: price.reason };
@@ -356,7 +324,7 @@ export function normalizeModel(raw, { now = Date.now(), allowTraining = true, de
     thinking: reasoning ? 'enabled' : 'unknown',
     vision: visionInfo.vision,
     image_input_mimes: visionInfo.mimes,
-    tool_use: toolCap === true ? true : 'unknown',
+    tool_use: toolCap,
     parallel_tool_use: raw.capabilities?.parallel_tool_use === true ? true : raw.capabilities?.parallel_tool_use === false ? false : 'unknown',
     tool_reference: raw.capabilities?.tool_reference === true ? true : raw.capabilities?.tool_reference === false ? false : 'unknown',
     count_tokens: countTokens,
@@ -377,7 +345,7 @@ export function normalizeModel(raw, { now = Date.now(), allowTraining = true, de
     caps.context_window, caps.max_output_tokens, caps.input_limit, caps.thinking, caps.vision, caps.image_input_mimes,
     caps.tool_use, caps.parallel_tool_use, caps.tool_reference, caps.count_tokens, caps.mcp_tool_use_history,
     caps.structured_output, caps.reasoning_supported, caps.tool_choices, caps.tool_choices_source,
-    base.priceState, base.training, base.limitedRegions, base.expiresAt, base.evidence?.kind || '', 'go-catalog',
+    base.priceState, freeFlag, base.training, base.limitedRegions, base.expiresAt, base.evidence?.kind || '', 'go-catalog',
   ]);
   if (!allowTraining && base.training !== false) {
     return { ...base, ok: false, reason: base.training === true ? 'training-disallowed' : 'training-unknown' };
@@ -424,7 +392,7 @@ export function scoreCandidate(rec, health, config = GO_FREE_DEFAULTS, benchmark
     if (b) { tier = b.score; tierSource = b.source; }
   }
   const B = 0.4 * tier;
-  const toolVerified = assumeToolVerified || !!(rec.probeOk && (!rec.probeExpiresAt || rec.probeExpiresAt > now));
+  const toolVerified = !rec.chatOnly && (assumeToolVerified || !!(rec.probeOk && (!rec.probeExpiresAt || rec.probeExpiresAt > now)));
   const F = (toolVerified ? 15 : 0) + (rec.caps?.structured_output ? 5 : 0) + (rec.caps?.reasoning_supported ? 5 : 0);
   const ctx = rec.caps?.context_window || 0;
   const C = ctx > 0 ? 15 * clamp(Math.log2(ctx / 32768) / 7, 0, 1) : 0;
@@ -466,9 +434,10 @@ export function compareRanked(a, b) {
   return a.id.localeCompare(b.id);
 }
 
-// 严格解析探针 SSE 响应：必须 HTTP 200、合法 message_start、唯一 report_sum、参数恰为 {"value":5}、stop_reason=tool_use、message_stop
-export function createProbeStreamParser(startAt, now = () => Date.now()) {
+// 工具探针必须唯一 report_sum 且参数恰为 {"value":5}。纯聊天探针只接受完整、非空的文本响应。
+export function createProbeStreamParser(startAt, now = () => Date.now(), chatOnly = false) {
   let msgStart = false, msgStop = false, stopReason = '', streamErr = '', ttftMs = 0;
+  let textIndex = null, hasText = false;
   const toolBlocks = new Map(); // index -> { name, initInput, jsonParts, count }
   let totalToolStarts = 0;
   const dec = sseDecoder((ev, data) => {
@@ -476,6 +445,32 @@ export function createProbeStreamParser(startAt, now = () => Date.now()) {
     let j = null;
     try { j = data ? JSON.parse(data) : null; } catch { streamErr = 'bad-json'; return; }
     if (ev === 'error' || j?.type === 'error') { streamErr = 'sse-error'; return; }
+    for (const usage of [j?.usage, j?.message?.usage]) {
+      if (usage !== undefined && (!isObj(usage) || (usage.opencode !== undefined && !isObj(usage.opencode)) ||
+          [usage.cost, usage.opencode?.cost, usage.opencode?.list_cost, usage.opencode?.allowance].some(v => v !== undefined && v !== 0))) {
+        streamErr = 'billing-conflict';
+        return;
+      }
+    }
+    if (chatOnly) {
+      if (ev !== j?.type || msgStop || (!msgStart && ev !== 'message_start') || (msgStart && ev === 'message_start')) {
+        streamErr = 'bad-chat-stream';
+        return;
+      }
+      if (ev === 'content_block_start') {
+        if (textIndex !== null || !Number.isInteger(j.index) || j.content_block?.type !== 'text') { streamErr = 'bad-chat-block'; return; }
+        textIndex = j.index;
+        hasText ||= typeof j.content_block.text === 'string' && !!j.content_block.text.trim();
+      } else if (ev === 'content_block_delta') {
+        if (textIndex === null || j.index !== textIndex || j.delta?.type !== 'text_delta' || typeof j.delta.text !== 'string') { streamErr = 'bad-chat-block'; return; }
+        hasText ||= !!j.delta.text.trim();
+      } else if (ev === 'content_block_stop') {
+        if (textIndex === null || j.index !== textIndex) streamErr = 'bad-chat-block';
+        textIndex = null;
+      } else if (ev === 'message_delta' && (textIndex !== null || !hasText)) {
+        streamErr = 'bad-chat-stream';
+      }
+    }
     if (ev === 'message_start') {
       if (j?.type === 'message_start' && isObj(j.message)) msgStart = true;
       return;
@@ -520,6 +515,10 @@ export function createProbeStreamParser(startAt, now = () => Date.now()) {
       if (streamErr) return { ok: false, reason: streamErr, ttftMs };
       if (!msgStart) return { ok: false, reason: 'missing-message-start', ttftMs };
       if (!msgStop) return { ok: false, reason: 'missing-message-stop', ttftMs };
+      if (chatOnly) {
+        if (stopReason !== 'end_turn' || textIndex !== null || !hasText) return { ok: false, reason: 'incomplete-chat', ttftMs };
+        return { ok: true, reason: '', ttftMs: ttftMs || Math.max(0, now() - startAt) };
+      }
       if (stopReason !== 'tool_use') return { ok: false, reason: 'wrong-stop-reason', ttftMs };
       if (totalToolStarts !== 1 || toolBlocks.size !== 1) return { ok: false, reason: 'wrong-tool-count', ttftMs };
       const blk = toolBlocks.values().next().value;
@@ -586,6 +585,7 @@ export class GoFreePool {
     this.stateLoaded = false;
     this.stateCorrupt = false;
     this.knownFreeIds = new Set();
+    this.overflowStaticIds = new Set(); // 仅保存已注册的冲突 ID，历史满时其余未知 ID 统一拒绝
     this.persistedFreeIds = new Set();
     this.probeDayUtc = utcDay(this.now());
     this.probeUsed = 0;
@@ -634,6 +634,7 @@ export class GoFreePool {
       expiresAt: 0,
       byKeyModel: new Map(),
       byModel: new Map(),
+      chatOnly: new Map(),
       ranked: [],
       unavailable: [],
       leader: null,
@@ -704,6 +705,7 @@ export class GoFreePool {
     try {
       const s = this._parseStateText(text);
       this.knownFreeIds = new Set(s.knownFreeIds);
+      if (this.knownFreeIds.size === KNOWN_IDS_MAX) this.log('go-free: knownFreeIds 已满，暂停新增身份放行');
       this.persistedFreeIds = new Set(s.knownFreeIds);
       this.probeDayUtc = s.probeDayUtc;
       this.probeUsed = s.probeUsed;
@@ -843,10 +845,21 @@ export class GoFreePool {
       if (x.kind === '403' && y.kind !== '403') return { wsKey: xKey, entry: x };
       if (y.kind === '403' && x.kind !== '403') return { wsKey: yKey, entry: y };
       if (x.kind === '403' && y.kind === '403') return x.generation >= y.generation ? { wsKey: xKey, entry: x } : { wsKey: yKey, entry: y };
+      // 两个范围同时到期时，所有工作区必须竞争同一全局令牌。
+      if (x.probing || (now >= x.untilMs && now >= y.untilMs && !y.probing)) return { wsKey: xKey, entry: x };
       if (x.untilMs !== y.untilMs) return x.untilMs > y.untilMs ? { wsKey: xKey, entry: x } : { wsKey: yKey, entry: y };
       return x.probing ? { wsKey: xKey, entry: x } : { wsKey: yKey, entry: y };
     };
     return pick(g, gKey, a, aKey);
+  }
+
+  // 收头立即生效。正文只补充头中没有的限制或更广的范围，绝不重新起算。
+  applyWorkspaceFailure(key, status, failure, now, applied = '') {
+    const scope = failure.wideScope;
+    if (!scope || scope === applied || applied === 'global') return applied;
+    if (status === 429) this.recordWorkspaceLimit(key, { scope, waitMs: failure.coolMs, now });
+    else if (status === 403) this.recordWorkspaceForbidden(key, { scope, now });
+    return scope;
   }
 
   recordWorkspaceLimit(keyObj = null, { scope = 'workspace', waitMs = 60000, reason = 'go-account-429', now = this.now() } = {}) {
@@ -932,17 +945,19 @@ export class GoFreePool {
   }
 
   recordWorkspaceSuccess(keyObj = null, { token = null, wsGen = undefined } = {}) {
-    if (token) token.released = true;
-    const targets = token?.wsKey ? [token.wsKey] : [`${GO_PROVIDER}|__global__`, this._wsKey(keyObj, 'workspace')];
-    for (const wk of targets) {
-      const entry = this.wsLimits.get(wk);
-      if (!entry) continue;
-      if (entry.kind === '429' && (wsGen === undefined || entry.generation === wsGen)) {
-        this.wsLimits.delete(wk);
-      } else if (entry.probeOwner === token) {
-        entry.probing = false; entry.probeOwner = null;
-      }
+    if (!token || token.released || token.wsGen !== wsGen) return;
+    const entry = this.wsLimits.get(token.wsKey);
+    if (entry?.kind === '429' && entry.probeOwner === token && entry.generation === wsGen) {
+      this.wsLimits.delete(token.wsKey);
+      token.released = true;
     }
+  }
+
+  chatRestriction(now = this.now()) {
+    const keys = this._activeKeys();
+    if (!keys.length || keys.every(k => this.keyBlocked.has(k.id)) || !this.lastCatalogOkAt || this.stateCorrupt)
+      return { status: 503, code: 'go-free-catalog' };
+    return this._aggregateWsReject(keys.filter(k => !this.keyBlocked.has(k.id)), now);
   }
 
   _aggregateWsReject(entries, now, { count = false } = {}) {
@@ -959,12 +974,12 @@ export class GoFreePool {
     return { status: 429, code: 'go-free-workspace-rate-limited', reason: 'go-free-workspace-rate-limited', retryAfterS: Math.max(1, Math.ceil(waitMs / 1000)), message: 'OpenCode Go workspace is rate limited.' };
   }
 
-  classifyRequest(raw, preCanon = '') {
+  classifyRequest(raw, preCanon = canon(raw)) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     const pinnedIds = this._pinnedIdsSet(cfg);
     const denyIds = this._denyIdsSet(cfg);
     const protectedIds = this.snapshot.protectedIds || EMPTY_SET;
-    if (preCanon && typeof raw === 'string' && raw.indexOf('/') < 0 && preCanon !== GO_FREE_ALIAS && !preCanon.endsWith('-free')) {
+    if (preCanon && typeof raw === 'string' && raw.indexOf('/') < 0 && !isFreeAlias(preCanon) && !preCanon.endsWith('-free')) {
       if (
         (!this.knownFreeIds.size || !this.knownFreeIds.has(preCanon))
         && (!protectedIds.size || !protectedIds.has(preCanon))
@@ -973,15 +988,16 @@ export class GoFreePool {
         && (!denyIds.size || !denyIds.has(preCanon))
         && !OFFICIAL_FREE_IDS.has(preCanon)
       ) {
-        if (!this.stateCorrupt) return NORMAL_FAST;
+        if (this.knownFreeIds.size < KNOWN_IDS_MAX && !this.stateCorrupt) return NORMAL_FAST;
         if (!this.staticKnown(preCanon)) {
-          return { kind: 'blocked', status: 503, code: 'go-free-state-corrupt', requested: preCanon, requestedRaw: raw.trim(), message: 'OpenCode Go free state file is corrupt; unknown models are blocked until restored.' };
+          return { kind: 'blocked', status: 503, code: this.stateCorrupt ? 'go-free-state-corrupt' : 'go-free-known-limit', requested: preCanon, requestedRaw: raw.trim(), message: 'OpenCode Go identity history is unavailable or full. Unknown models are blocked.' };
         }
-        return NORMAL_FAST;
+        if (!this.overflowStaticIds.has(preCanon)) return NORMAL_FAST;
       }
     }
     return classifyGoRequest(raw, {
       knownFreeIds: this.knownFreeIds,
+      catalogIds: this.overflowStaticIds,
       protectedIds,
       collisionIds: this.collisionIds,
       pinnedIds,
@@ -997,6 +1013,7 @@ export class GoFreePool {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     this.lastConfigSig = JSON.stringify(cfg);
     this.lastKeySig = this._keySig();
+    this.keyAccounts = new Map(this._activeKeys().map(k => [k.id, k.account]));
     this._loadState(); // 即使关闭也要读回已知免费身份，用于拦截曾识别的免费 ID
     if (cfg.enabled) {
       this._scheduleRefresh(0);
@@ -1012,7 +1029,7 @@ export class GoFreePool {
   }
 
   _keySig() {
-    return this._activeKeys().map(k => k.id).sort().join(',');
+    return JSON.stringify(this._activeKeys().map(k => [k.id, k.account]).sort());
   }
 
   onConfigChange(nextCfg) {
@@ -1061,7 +1078,12 @@ export class GoFreePool {
     this.lastKeySig = sig;
     this.keyEpoch++;
     if (this.refreshAbort) { try { this.refreshAbort.abort(); } catch { /* ignore */ } this.refreshAbort = null; }
-    const activeIds = new Set(this._activeKeys().map(k => k.id));
+    const accounts = new Map(this._activeKeys().map(k => [k.id, k.account]));
+    const activeIds = new Set(accounts.keys());
+    for (const [id, account] of accounts) {
+      if (this.keyAccounts?.has(id) && this.keyAccounts.get(id) !== account) activeIds.delete(id);
+    }
+    this.keyAccounts = accounts;
     for (const k of [...this.keyBlocked.keys()]) if (!activeIds.has(k)) this.keyBlocked.delete(k);
     for (const keyId of [...this.keyState.keys()]) if (!activeIds.has(keyId)) this.keyState.delete(keyId);
     for (const keyId of [...this.keyGenMap.keys()]) if (!activeIds.has(keyId)) this._bumpKeyGen(keyId);
@@ -1130,7 +1152,7 @@ export class GoFreePool {
   _usableUntil(rec, p, cfg) {
     let u = (rec.fetchedAt || 0) + (cfg.refresh_minutes + 15) * MIN;
     if (rec.expiresAt && rec.expiresAt < u) u = rec.expiresAt;
-    if (p && p.ok) {
+    if (p && p.ok && !cfg.probe_on_change) {
       const pu = (p.probeAt || 0) + PROBE_TTL_MS;
       if (pu < u) u = pu;
     }
@@ -1139,6 +1161,7 @@ export class GoFreePool {
 
   _effectiveCaps(rec, p) {
     if (!rec.caps) return rec.caps;
+    if (p?.ok && p.chatOnly) return { ...rec.caps, tool_use: false, parallel_tool_use: false };
     if (p && p.ok && p.metaSig === rec.metaSig && rec.caps.tool_use === 'unknown') return { ...rec.caps, tool_use: true };
     return rec.caps;
   }
@@ -1157,7 +1180,7 @@ export class GoFreePool {
     const usableUntil = this._usableUntil(rec, p, cfg);
     if (!(usableUntil > now)) return null;
     const caps = this._effectiveCaps(rec, p);
-    return { ...rec, caps, probeOk: true, probeAt: p.probeAt, probeExpiresAt: usableUntil, usableUntil };
+    return { ...rec, caps, chatOnly: !!p.chatOnly || rec.chatOnly, probeOk: true, probeAt: p.probeAt, probeExpiresAt: usableUntil, usableUntil };
   }
 
   _liveModelEntry(entry, now, cfg, activeMap) {
@@ -1177,10 +1200,11 @@ export class GoFreePool {
     return { ...best, id: entry.id, caps: best.caps, keyEntries: live, eligibleKeyIds: live.map(e => e.keyId), score: best.score, training: best.training, zdr: best.zdr, limitedRegions: best.limitedRegions };
   }
 
-  _liveRanked(now, cfg, activeMap = null) {
+  _liveRanked(now, cfg, activeMap = null, chat = false) {
     const map = activeMap || new Map(this._activeKeys().map(k => [k.id, k]));
     const out = [];
-    for (const entry of this.snapshot.ranked) {
+    const entries = chat ? [...this.snapshot.ranked, ...this.snapshot.chatOnly.values()] : this.snapshot.ranked;
+    for (const entry of entries) {
       const live = this._liveModelEntry(entry, now, cfg, map);
       if (live) out.push(live);
     }
@@ -1199,6 +1223,11 @@ export class GoFreePool {
       for (const id of ks.staticCollisionIds || []) collisions.add(id);
     }
     for (const id of free) if (paid.has(id)) collisions.add(id);
+    // 另一个 key 提供了否定证据，旧的正向探针结果也不能在冲突解除后复用。
+    if (collisions.size) {
+      for (const km of this.probeCache.keys()) if (collisions.has(km.slice(km.lastIndexOf('|') + 1))) this.probeCache.delete(km);
+      this.manualProbeQueue = this.manualProbeQueue.filter(x => !collisions.has(x.id));
+    }
     this.protectedEvidenceIds = free;
     this.collisionIds = collisions;
   }
@@ -1206,6 +1235,7 @@ export class GoFreePool {
   _collectCurrent(cfg, now) {
     const activeMap = new Map(this._activeKeys().map(k => [k.id, k]));
     const byKeyModel = new Map();
+    const codingIds = new Set();
     const unavailable = [];
     const denySet = new Set((cfg.deny || []).map(x => x.toLowerCase()));
     for (const [keyId, ks] of this.keyState) {
@@ -1221,10 +1251,13 @@ export class GoFreePool {
         }
         if (this.collisionIds.has(rec.id)) continue;
         byKeyModel.set(`${keyId}|${rec.id}`, rec);
+        if (!rec.chatOnly) codingIds.add(rec.id);
       }
       for (const u of ks.unavailable || []) unavailable.push(u);
     }
     for (const id of this.collisionIds) unavailable.push({ id, wireId: id, keyId: '', reason: 'conflict' });
+    // 同一模型已有工具候选时复用其资格。其他 key 缺工具，不能借资格，也不为同 ID 另发聊天探针。
+    for (const [km, rec] of byKeyModel) if (rec.chatOnly && codingIds.has(rec.id)) byKeyModel.delete(km);
     return { byKeyModel, unavailable };
   }
 
@@ -1243,6 +1276,7 @@ export class GoFreePool {
     const activeMap = new Map(this._activeKeys().map(k => [k.id, k]));
     const activeIds = new Set(activeMap.keys());
     const byModel = new Map();
+    const chatOnly = new Map();
     const ranked = [];
     const seenUnavail = new Set();
     const unavailList = [];
@@ -1267,7 +1301,7 @@ export class GoFreePool {
       const usableUntil = probeBase ? this._usableUntil(rec, p, cfg) : 0;
       const verified = probeBase && usableUntil > now;
       const caps = probeBase ? this._effectiveCaps(rec, p) : rec.caps;
-      const enriched = { ...rec, caps, probeOk: probeBase, probeAt: p?.probeAt || 0, probeExpiresAt: usableUntil, probeReason: p?.reason || '', usableUntil };
+      const enriched = { ...rec, caps, chatOnly: !!p?.chatOnly || rec.chatOnly, probeOk: probeBase, probeAt: p?.probeAt || 0, probeExpiresAt: usableUntil, probeReason: p?.reason || '', usableUntil };
       const keyObj = activeMap.get(rec.keyId);
       const h = this._getHealth(rec.id, keyObj);
       const score = scoreCandidate(enriched, h, cfg, benchmarks, now);
@@ -1279,13 +1313,20 @@ export class GoFreePool {
         let reason;
         if (!p || !probeBase) reason = p && !p.ok ? `probe-failed:${p.reason}` : 'unverified';
         else reason = 'expired';
-        pushUnavail({ id: enriched.id, wireId: enriched.wireId, keyId: enriched.keyId, reason, training: enriched.training, zdr: enriched.zdr, limitedRegions: enriched.limitedRegions, caps: enriched.caps, score });
+        pushUnavail({ id: enriched.id, wireId: enriched.wireId, keyId: enriched.keyId, reason, chatOnly: rec.chatOnly, training: enriched.training, zdr: enriched.zdr, limitedRegions: enriched.limitedRegions, caps: enriched.caps, score });
       }
     }
     for (const [id, recs] of modelGroups) {
+      if (recs.some(r => !r.chatOnly)) {
+        for (let i = recs.length - 1; i >= 0; i--) if (recs[i].chatOnly) recs.splice(i, 1);
+      }
       recs.sort(compareRanked);
       const best = recs[0];
       const modelEntry = { ...best, id, keyEntries: recs, eligibleKeyIds: recs.map(r => r.keyId) };
+      if (best.chatOnly) {
+        chatOnly.set(id, modelEntry);
+        continue;
+      }
       byModel.set(id, modelEntry);
       ranked.push(modelEntry);
     }
@@ -1305,6 +1346,7 @@ export class GoFreePool {
       expiresAt: Number.isFinite(computedExpires) ? computedExpires : 0,
       byKeyModel,
       byModel,
+      chatOnly,
       ranked,
       unavailable: unavailList.slice(0, FREE_IDS_MAX),
       leader: newLeader,
@@ -1346,12 +1388,18 @@ export class GoFreePool {
     const seenInKey = new Map();
     const conflictedInKey = new Set();
     for (const item of data) {
-      const nm = normalizeModel(item, { now, allowTraining: cfg.allow_training, denySet, staticCollision: this.staticKnown, keyId: k.id });
+      const nm = normalizeModel(item, { now, allowTraining: cfg.allow_training, allowChatOnly: true, denySet, staticCollision: this.staticKnown, keyId: k.id });
       if (!nm.id) continue;
-      if (nm.freeEvidence) {
-        freeIds.add(nm.id);
-        if (!this.knownFreeIds.has(nm.id) && !this.stateCorrupt) {
-          if (this.knownFreeIds.size < KNOWN_IDS_MAX) this.knownFreeIds.add(nm.id);
+      // 先记下所有身份和否定证据，包括同 key 内相互矛盾的重复项。
+      if (nm.freeEvidence) freeIds.add(nm.id);
+      if (nm.negativeEvidence) paidIds.add(nm.id);
+      if (nm.reason === 'static-collision') staticCollisionIds.add(nm.id);
+      if (nm.protectedIdentity && !this.knownFreeIds.has(nm.id)) {
+        if (this.knownFreeIds.size < KNOWN_IDS_MAX) {
+          this.knownFreeIds.add(nm.id);
+          if (this.knownFreeIds.size === KNOWN_IDS_MAX) this.log('go-free: knownFreeIds 已满，暂停新增身份放行');
+        } else if (nm.reason === 'static-collision') {
+          this.overflowStaticIds.add(nm.id);
         }
       }
       const prev = seenInKey.get(nm.id);
@@ -1370,25 +1418,15 @@ export class GoFreePool {
     }
     for (const nm of seenInKey.values()) {
       if (conflictedInKey.has(nm.id)) continue;
-      if (nm.freeEvidence) {
+      if (nm.protectedIdentity) {
         if (this.stateCorrupt) {
           unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'state-corrupt', training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
           continue;
         }
-        if (!this.knownFreeIds.has(nm.id) && !paidIds.has(nm.id)) {
+        if (!this.knownFreeIds.has(nm.id)) {
           unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'known-limit' });
           continue;
         }
-        if (nm.reason === 'static-collision') {
-          staticCollisionIds.add(nm.id);
-          unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: 'static-collision', training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
-          continue;
-        }
-      }
-      if (nm.priceState === 'paid' || nm.priceState === 'subscription') {
-        paidIds.add(nm.id);
-        unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: nm.reason, training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions });
-        continue;
       }
       if (nm.ok) {
         const rec = { ...nm, fetchedAt: now, eligGen: genAt };
@@ -1475,6 +1513,7 @@ export class GoFreePool {
         if (!parsed.ok) { lastErrorCode = parsed.error; continue; }
         anySuccess = true;
         this.lastCatalogOkAt = now;
+        const priorKnown = this.knownFreeIds.size;
         const processed = this._processKeyCatalog(k, parsed.data, { now, cfg, denySet, genAt });
         if (wsCur && wsCur.entry.kind === '403' && wsGenAtStart >= wsCur.entry.generation) {
           wsCur.entry.reauthedKeys ||= new Set();
@@ -1496,15 +1535,27 @@ export class GoFreePool {
           }
         }
         this.keyState.set(k.id, processed);
-        if (removedAny) {
+        if (removedAny || processed.paidIds.size || processed.staticCollisionIds.size) {
           this._recomputeEvidence();
           this._publishCurrent({ now: this.now(), lastErrorCode: this.snapshot.lastErrorCode, fetchedAt: this.lastCatalogOkAt });
         }
+        // 其余 key 的目录可能阻塞或被热关闭取消，已识别的身份先落盘。
+        if (priorKnown !== this.knownFreeIds.size && k !== keys.at(-1)) await this._flushPendingState();
       }
       if (isStale()) return { ok: false, stale: true };
       // 新发现的免费 ID 必须串行原子落盘成功后才能发布
       const saved = await this._flushPendingState();
       if (isStale()) return { ok: false, stale: true };
+      if (!saved) {
+        // 预算写盘或失败的下一轮 GET 不能让本轮未落盘的候选复活，必须重新取得认证目录。
+        for (const [keyId, ks] of this.keyState) {
+          for (const [id, rec] of ks.records) {
+            if (this.persistedFreeIds.has(id)) continue;
+            ks.records.delete(id);
+            ks.unavailable.push({ id, keyId, wireId: rec.wireId, reason: 'state-write-failed' });
+          }
+        }
+      }
       this._recomputeEvidence();
       const now2 = this.now();
       if (anySuccess) {
@@ -1517,7 +1568,16 @@ export class GoFreePool {
       }
       this._publishCurrent({ now: now2, lastErrorCode: anySuccess ? '' : (lastErrorCode || 'refresh-failed'), fetchedAt: anySuccess ? now2 : (this.lastCatalogOkAt || this.snapshot.fetchedAt) });
       if (anySuccess) {
-        await this._runProbeRound(myConfigEpoch, myKeyEpoch, ac.signal);
+        // 按 key、模型、目录能力签名复用分类。撤权和签名变化已在目录发布前清除缓存。
+        // 未发送的候选保留待办；已验证失败的只允许手动重试，避免每小时调用。
+        if (cfg.probe_on_change) {
+          const pending = [];
+          for (const [km, rec] of this.snapshot.byKeyModel) {
+            const p = this.probeCache.get(km);
+            if (!p || p.metaSig !== rec.metaSig || p.eligGen !== rec.eligGen || (!p.ok && reason === 'manual')) pending.push(rec);
+          }
+          if (pending.length) await this.classifyChanges(pending, myConfigEpoch, myKeyEpoch, ac.signal);
+        } else await this._runProbeRound(myConfigEpoch, myKeyEpoch, ac.signal);
         if (!isStale() && !saved) {
           const hasPending = [...this.knownFreeIds].some(id => !this.persistedFreeIds.has(id));
           if (hasPending) nextDelayMs = Math.min(nextDelayMs, MIN);
@@ -1554,6 +1614,35 @@ export class GoFreePool {
     }
   }
 
+  _probeAllowed(rec, key, now) {
+    if (this._usableUntil(rec, null, this.getConfig() || GO_FREE_DEFAULTS) <= now) return false;
+    if (!key || this.keyBlocked.has(rec.keyId) || this.collisionIds.has(rec.id) || !this.persistedFreeIds.has(rec.id)) return false;
+    if (this.keyState.get(rec.keyId)?.records.get(rec.id) !== rec || rec.eligGen !== this._keyGen(rec.keyId)) return false;
+    const ws = this._getActiveWsLimit(key, now)?.entry;
+    if (!ws) return true;
+    if (ws.kind === '403') return ws.reauthedKeys.has(rec.keyId) && rec.reauthWsGen === ws.generation;
+    return !ws.probing && now >= ws.untilMs;
+  }
+
+  async classifyChanges(records, configEpoch, keyEpoch, signal) {
+    if (this.probeInFlight || this.stateCorrupt) return;
+    this.probeInFlight = true;
+    try {
+      for (const rec of records) {
+        if (signal?.aborted || this.stopped || configEpoch !== this.configEpoch || keyEpoch !== this.keyEpoch) break;
+        await this._probeOne(rec, signal, configEpoch, keyEpoch);
+        const proof = this.probeCache.get(rec.keyId + '|' + rec.id);
+        // 工具响应完整但语义不合格时，另发一次纯文本测试。拒绝、计费异常和截断不重试。
+        if (!rec.chatOnly && proof && !proof.ok && /^(wrong-stop-reason|wrong-tool-(count|name|value)|bad-tool-args)$/.test(proof.reason)) {
+          await this._probeOne(rec, signal, configEpoch, keyEpoch, true);
+        }
+      }
+      if (!signal?.aborted && configEpoch === this.configEpoch && keyEpoch === this.keyEpoch) this._recomputeScores();
+    } finally {
+      this.probeInFlight = false;
+    }
+  }
+
   async _runProbeRound(myConfigEpoch, myKeyEpoch, signal) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     if (!cfg.enabled || this.stopped || this.stateCorrupt || cfg.probe_daily_limit <= 0) return;
@@ -1580,6 +1669,8 @@ export class GoFreePool {
         return { id, list, pre: list[0].pre };
       }).sort((a, b) => compareRanked({ id: a.id, caps: a.list[0].rec.caps, score: a.pre }, { id: b.id, caps: b.list[0].rec.caps, score: b.pre }));
 
+      const keyMap = new Map(this._activeKeys().map(k => [k.id, k]));
+      const allowed = rec => this._probeAllowed(rec, keyMap.get(rec.keyId), this.now());
       const probedThisRound = new Set();
       const maxProbes = 2 * cfg.probe_top + 1;
       let usedThisRound = 0, okDistinct = 0;
@@ -1589,16 +1680,18 @@ export class GoFreePool {
         const req = this.manualProbeQueue.shift();
         const km = `${req.keyId}|${req.id}`;
         const rec = byKM.get(km);
-        if (!rec || probedThisRound.has(km) || this.keyBlocked.has(req.keyId)) continue;
+        if (!rec || probedThisRound.has(km) || !allowed(rec)) continue;
         probedThisRound.add(km);
         usedThisRound++;
         await this._probeOne(rec, signal, myConfigEpoch, myKeyEpoch);
       }
 
+      if (cfg.probe_on_change) { if (!isStale()) this._recomputeScores(); return; }
       // 前 probe_top 个模型（失败时按预分补位，直至达到 probe_top 个可用或本轮上限）
       for (const m of orderedModels) {
         if (isStale() || okDistinct >= cfg.probe_top || usedThisRound >= maxProbes) break;
-        const primaryRec = m.list[0].rec;
+        const primaryRec = m.list.find(x => allowed(x.rec))?.rec;
+        if (!primaryRec) continue;
         const km = `${primaryRec.keyId}|${primaryRec.id}`;
         const keyGen = this._keyGen(primaryRec.keyId);
         const existing = this.probeCache.get(km);
@@ -1617,7 +1710,7 @@ export class GoFreePool {
       if (!isStale() && usedThisRound < maxProbes) {
         const rest = [];
         for (const rec of byKM.values()) {
-          if (this.keyBlocked.has(rec.keyId)) continue;
+          if (!allowed(rec)) continue;
           const km = `${rec.keyId}|${rec.id}`;
           if (probedThisRound.has(km)) continue;
           const p = this.probeCache.get(km);
@@ -1642,24 +1735,16 @@ export class GoFreePool {
     }
   }
 
-  async _probeOne(rec, signal, myConfigEpoch, myKeyEpoch) {
+  async _probeOne(rec, signal, myConfigEpoch, myKeyEpoch, chatOnly = rec.chatOnly) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     const go = this.getGoEndpoint();
     if (!cfg.enabled || !go || this.stateCorrupt) return false;
     const keyObj = this._activeKeys().find(k => k.id === rec.keyId);
-    if (!keyObj || this.keyBlocked.has(rec.keyId)) return false;
-    if (this._denyIdsSet(cfg).has(rec.id)) return false;
+    const valid = () => !this.stopped && !signal?.aborted && this.configEpoch === myConfigEpoch && this.keyEpoch === myKeyEpoch &&
+      !this.stateCorrupt && this.getConfig()?.enabled && !this._denyIdsSet(cfg).has(rec.id) &&
+      this.isAdmitted() && this._probeAllowed(rec, keyObj, this.now());
+    if (!valid()) return false;
     const keyGen = this._keyGen(rec.keyId);
-    if (rec.eligGen !== undefined && rec.eligGen !== keyGen) return false;
-    const ks = this.keyState.get(rec.keyId);
-    const curRec = ks?.records.get(rec.id);
-    if (!curRec || curRec.metaSig !== rec.metaSig) return false;
-    const wsPre0 = this._getActiveWsLimit(keyObj, this.now());
-    if (wsPre0) {
-      if (wsPre0.entry.kind === '429' && this.now() < wsPre0.entry.untilMs) return false;
-      if (wsPre0.entry.kind === '403' && !(wsPre0.entry.reauthedKeys?.has(rec.keyId) && curRec.reauthWsGen === wsPre0.entry.generation)) return false;
-    }
-    if (!this.isAdmitted()) return false;
     // 无空槽或有排队用户时延后，不抢占用户流量
     if (Number.isFinite(go.limit) && (go.inFlight >= go.limit || go.queue.size > 0)) return false;
 
@@ -1671,25 +1756,20 @@ export class GoFreePool {
     if (this.probeSpacingMs > 0 && sinceLast < this.probeSpacingMs) {
       await this.transport.sleep(this.probeSpacingMs - sinceLast, signal);
     }
-    if (this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted) return false;
-    if (!this.isAdmitted() || this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen) return false;
-
-    // 原子预占预算（发送前落盘计数，失败也记账）
+    if (!valid()) return false;
+    // 先持久化预占。并发撤权、排队或压缩期间未发出的探针必须归还预算。
     this._syncUtcDay(this.now());
     if (this.probeUsed >= cfg.probe_daily_limit) return false;
+    const reservedDay = this.probeDayUtc;
     this.probeUsed++;
-    this.lastProbeAt = this.now();
-    const km = `${rec.keyId}|${rec.id}`;
-    this.lastProbeTime.set(km, this.lastProbeAt);
-    await this._persistState();
-    if (this.stopped || this.configEpoch !== myConfigEpoch || this.keyEpoch !== myKeyEpoch || signal?.aborted || !(this.getConfig()?.enabled)) return false;
-    if (!this.isAdmitted() || this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen) return false;
-
+    const persisted = await this._persistState();
+    const km = rec.keyId + '|' + rec.id;
+    let sent = false, recovery = null, failure = null;
     const preHealth = this._getHealth(rec.id, keyObj);
     const preCoolGen = preHealth.coolGen;
     const preWsGen = this.wsGen;
     const startAt = this.now();
-    const body = Buffer.from(JSON.stringify({ model: rec.wireId, ...PROBE_BODY_TEMPLATE }));
+    const body = Buffer.from(JSON.stringify({ model: rec.wireId, ...(chatOnly ? CHAT_PROBE_BODY : PROBE_BODY_TEMPLATE) }));
     const ac = new AbortController();
     const onParentAbort = () => ac.abort();
     signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -1699,13 +1779,15 @@ export class GoFreePool {
     ttftTimer.unref?.();
     let ok = false, reason = 'failed', ttftMs = 0, status = 0;
     try {
-      const { req, res } = await this.transport.send(go, {
+      if (!persisted || !valid()) return false;
+      const { res } = await this.transport.send(go, {
         method: 'POST',
         path: '/v1/messages',
         headers: {
           authorization: 'Bearer ' + keyObj.key,
           'content-type': 'application/json',
           'anthropic-version': '2023-06-01',
+          'x-opencode-session': randomUUID(),
           'user-agent': `relay-hub/${this.build}`,
           'accept-encoding': 'identity',
         },
@@ -1713,26 +1795,31 @@ export class GoFreePool {
         body,
         signal: ac.signal,
         admitted: () => {
-          const curCfg = this.getConfig() || GO_FREE_DEFAULTS;
-          if (!this.isAdmitted() || curCfg.enabled !== true || this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen) return false;
-          if (this._denyIdsSet(curCfg).has(rec.id)) return false;
-          const liveRec = this.keyState.get(rec.keyId)?.records.get(rec.id);
-          if (!liveRec || liveRec.metaSig !== rec.metaSig) return false;
-          const wsNow = this._getActiveWsLimit(keyObj, this.now());
-          if (wsNow) {
-            if (wsNow.entry.kind === '429' && this.now() < wsNow.entry.untilMs) return false;
-            if (wsNow.entry.kind === '403' && !(wsNow.entry.reauthedKeys?.has(rec.keyId) && liveRec.reauthWsGen === wsNow.entry.generation)) return false;
-          }
-          return true;
+          if (!valid() || (Number.isFinite(go.limit) && (go.inFlight >= go.limit || go.queue.size > 0))) return false;
+          if (this._getActiveWsLimit(keyObj)?.entry.kind === '403') return true; // valid 已复核新目录与代次
+          const claim = this.claimWorkspaceLimit(keyObj);
+          recovery = claim.token;
+          return claim.ok;
+        },
+        onCreated: () => {
+          sent = true;
+          this.lastProbeAt = this.now();
+          this.lastProbeTime.set(km, this.lastProbeAt);
         },
       });
       status = res.statusCode;
-      if (res.statusCode !== 200) {
-        res.resume();
-        reason = `http-${res.statusCode}`;
-        try { req.destroy(); } catch { /* ignore */ }
+      if (status !== 200) {
+        const headers = res.headers, now = this.now();
+        const head = classifyGoFailure({ status, headers, now, truncated: true });
+        const applied = this.applyWorkspaceFailure(keyObj, status, head, now);
+        const raw = await this.transport.readAll(res, { signal: ac.signal, truncate: false }); // 默认 ERR_MAX
+        const dec = this.transport.decodeBody(headers, raw);
+        const truncated = res.complete === false || (!dec.decoded && !/^(identity)?$/i.test(headers['content-encoding'] || ''));
+        failure = classifyGoFailure({ status, headers, now, body: dec.body.toString('utf8'), truncated, consecFails: preHealth.consecFails });
+        this.applyWorkspaceFailure(keyObj, status, failure, now, applied);
+        reason = failure.reason;
       } else {
-        const parser = createProbeStreamParser(startAt, this.now);
+        const parser = createProbeStreamParser(startAt, this.now, chatOnly);
         let bytes = 0;
         await new Promise((resolve, reject) => {
           res.on('data', chunk => {
@@ -1751,11 +1838,21 @@ export class GoFreePool {
         ttftMs = out.ttftMs;
       }
     } catch (e) {
-      reason = ac.signal.aborted ? 'timeout' : (e?.code || e?.message || 'error');
+      reason = ac.signal.aborted ? 'timeout' : 'transport-error';
     } finally {
       clearTimeout(absTimer);
       if (ttftTimer) clearTimeout(ttftTimer);
       signal?.removeEventListener('abort', onParentAbort);
+      if (!sent && this.probeDayUtc === reservedDay) {
+        this.probeUsed = Math.max(0, this.probeUsed - 1);
+        if (persisted) await this._persistState();
+      }
+      if (recovery) {
+        if (ok && !signal?.aborted && !this.stopped && this.configEpoch === myConfigEpoch && this.keyEpoch === myKeyEpoch &&
+            this.keyState.get(rec.keyId)?.records.get(rec.id) === rec && this.persistedFreeIds.has(rec.id) && !this.collisionIds.has(rec.id))
+          this.recordWorkspaceSuccess(keyObj, { token: recovery, wsGen: recovery.wsGen });
+        this.releaseWorkspaceProbe(recovery);
+      }
     }
     // 旧探针 / 撤权 / 配置变化 / 元数据变化：结果作废，不得恢复资格
     const curCfgAfter = this.getConfig() || GO_FREE_DEFAULTS;
@@ -1764,7 +1861,9 @@ export class GoFreePool {
     if (this.keyBlocked.has(rec.keyId) || this._keyGen(rec.keyId) !== keyGen || this.stateCorrupt) return false;
     const nowKs = this.keyState.get(rec.keyId);
     const nowRec = nowKs?.records.get(rec.id);
-    if (!nowRec || nowRec.metaSig !== rec.metaSig || nowRec.fetchedAt !== rec.fetchedAt) return false;
+    if (!sent || nowRec !== rec || !this.persistedFreeIds.has(rec.id) || this.collisionIds.has(rec.id)) return false;
+    if (failure?.kind === 'key-invalid') { this.clearKeyEligibility(rec.keyId); return false; }
+    if (failure?.revoke) { this.revokeModel(rec.id, rec.keyId, failure.kind); return false; }
     const wsAfter = this._getActiveWsLimit(keyObj, this.now());
     if (ok && wsAfter && wsAfter.entry.kind === '403') {
       if (wsAfter.entry.generation <= preWsGen && nowRec.reauthWsGen === wsAfter.entry.generation) {
@@ -1773,11 +1872,12 @@ export class GoFreePool {
         return false; // 期间产生了更新的 403，不得恢复
       }
     }
-    if (status === 429 || status >= 500) this.recordSample(rec.id, keyObj, false, 0, status === 429 ? 60000 : 15000, { kind: status === 429 ? 'rate-limit' : 'transient' });
+    if (ok && wsAfter?.entry.kind === '429') return false;
+    if (failure?.healthSample) this.recordSample(rec.id, keyObj, false, 0, failure.coolMs, { kind: failure.kind === 'model-rate-limit' ? 'rate-limit' : 'transient' });
     else if (ok) this.recordSample(rec.id, keyObj, true, ttftMs, 0, { coolGen: preCoolGen });
     const endAt = this.now();
     const exp = rec.expiresAt ? Math.min(endAt + PROBE_TTL_MS, rec.expiresAt) : endAt + PROBE_TTL_MS;
-    this.probeCache.set(km, { ok, probeAt: endAt, expiresAt: exp, metaSig: rec.metaSig, eligGen: keyGen, reason });
+    this.probeCache.set(km, { ok, chatOnly, probeAt: endAt, expiresAt: exp, metaSig: rec.metaSig, eligGen: keyGen, reason });
     return ok;
   }
 
@@ -1918,9 +2018,9 @@ export class GoFreePool {
     if (this.keyBlocked.has(keyObj.id)) return false;
     if (!this.peekWorkspaceLimit(keyObj, now, { count: !!opts.count }).ok) return false;
     const rec = this.snapshot.byKeyModel.get(`${keyObj.id}|${target.logicalModel}`);
-    if (!rec || rec.eligGen !== this._keyGen(keyObj.id)) return false;
+    if (!rec || (rec.chatOnly && target.chat !== true) || rec.eligGen !== this._keyGen(keyObj.id)) return false;
     const live = this._liveProbeRec(rec, now, cfg);
-    if (!live) return false;
+    if (!live || (live.chatOnly && !target.chat)) return false;
     if (opts.count && live.caps?.count_tokens !== true) return false;
     if (target.compat && target.compat.history) {
       const v = validateSwitch({
@@ -1948,7 +2048,8 @@ export class GoFreePool {
     if (denySet.has(target.logicalModel)) return { ok: false, reason: 'go-free-denied', status: 403, code: 'go-free-denied' };
     const active = this._activeKeys();
     if (!active.length) return { ok: false, reason: 'go-free-empty', status: 503, code: 'go-free-empty' };
-    const resolvedKey = keyObj || active.find(k => k.id === keyId) || null;
+    const resolvedKey = active.find(k => k.id === keyId);
+    if (!resolvedKey || (keyObj && this._wsKey(keyObj) !== this._wsKey(resolvedKey))) return { ok: false, reason: 'go-free-revoked', status: 503, code: 'go-free-revoked' };
     const wsCheck = opts.count
       ? this.peekWorkspaceLimit(resolvedKey, now, { count: true })
       : this.claimWorkspaceLimit(resolvedKey, now, opts.wsHolder || null);
@@ -1964,12 +2065,16 @@ export class GoFreePool {
     const keyGen = this._keyGen(keyId);
     const rec = this.snapshot.byKeyModel.get(`${keyId}|${target.logicalModel}`);
     const liveRec = this.keyState.get(keyId)?.records.get(target.logicalModel);
-    if (!rec || !liveRec || liveRec.metaSig !== rec.metaSig || rec.eligGen !== keyGen || (liveRec.eligGen !== undefined && liveRec.eligGen !== keyGen)) {
+    if (!rec || (rec.chatOnly && target.chat !== true) || !liveRec || liveRec.metaSig !== rec.metaSig || rec.eligGen !== keyGen || (liveRec.eligGen !== undefined && liveRec.eligGen !== keyGen)) {
       return fail({ ok: false, reason: 'go-free-revoked', status: 403, code: 'go-free-revoked' });
     }
     if (!cfg.allow_training && rec.training !== false) return fail({ ok: false, reason: 'go-free-training-disallowed', status: 403, code: 'go-free-training-disallowed' });
     const p = this.probeCache.get(`${keyId}|${target.logicalModel}`);
     if (!p || !p.ok || p.metaSig !== rec.metaSig || (p.eligGen !== undefined && p.eligGen !== keyGen)) return fail({ ok: false, reason: 'go-free-unverified', status: 503, code: 'go-free-unverified' });
+    if (p.chatOnly && !target.chat) return fail({ ok: false, reason: 'go-free-revoked', status: 403, code: 'go-free-revoked' });
+    if (opts.count && target.countKeys && target.countKeys.get(keyId)?.probe !== p) {
+      return fail({ ok: false, reason: 'go-free-binding-unavailable', status: 503, code: 'go-free-binding-unavailable' });
+    }
     const usableUntil = this._usableUntil(rec, p, cfg);
     if (now >= usableUntil) return fail({ ok: false, reason: 'go-free-expired', status: 503, code: 'go-free-expired' });
     const liveCaps = this._effectiveCaps(rec, p);
@@ -2007,6 +2112,7 @@ export class GoFreePool {
 
   buildFreeSegment({
     mode = 'pool',
+    chat = false,
     pinnedId = '',
     entry = 'direct',
     history = null,
@@ -2020,7 +2126,7 @@ export class GoFreePool {
   } = {}) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     const snap = this.snapshot;
-    const segmentId = `gf-${++this.segmentSeq}`;
+    const segmentId = count ? '' : `gf-${++this.segmentSeq}`;
     const result = {
       segmentId, mode, entry, generation: snap.generation, units: [], skipped: {}, cooling: [], reject: null,
       unverifiedExists: false, eligibleCount: 0, stop: false,
@@ -2046,7 +2152,7 @@ export class GoFreePool {
       result.reject = { status: 503, code: 'go-free-catalog', message: 'OpenCode Go catalog authorization was rejected for all keys.' };
       return result;
     }
-    const allWsReject = this._aggregateWsReject(activeKeys, now, { count });
+    const allWsReject = this._aggregateWsReject(activeKeys.filter(k => !this.keyBlocked.has(k.id)), now, { count });
     if (allWsReject) {
       result.stop = true;
       result.reject = allWsReject;
@@ -2056,10 +2162,19 @@ export class GoFreePool {
       result.reject = { status: 503, code: 'go-free-catalog', message: 'OpenCode Go free catalog is unavailable or expired.' };
       return result;
     }
+    // 计数与点名共用单目标准入。仅从未绑定的逻辑池可按当前排名选一次。
+    const boundCount = count && mode === 'pool' && !!binding;
+    if (boundCount) {
+      if (!binding.trusted || binding.providerId !== GO_PROVIDER || !binding.model) {
+        result.reject = { status: 503, code: 'go-free-binding-unavailable' };
+        return result;
+      }
+      pinnedId = binding.model;
+    }
     const midLoop = !count && !!history && !history.safe;
     const activeMap = new Map(activeKeys.map(k => [k.id, k]));
     const activeIds = new Set(activeMap.keys());
-    const liveRanked = this._liveRanked(now, cfg, activeMap);
+    const liveRanked = pinnedId ? null : this._liveRanked(now, cfg, activeMap, chat);
     const needs = history ? historyNeeds(history) : {};
     const imageMimes = history ? (history.imageMimes || []) : [];
     const estimate = history ? estimateContext(history, calib) : 0;
@@ -2086,18 +2201,29 @@ export class GoFreePool {
     };
     const copyUnit = (u, i) => ({
       segmentId, innerIndex: i, actualId: u.actualId, wireModel: u.wireModel, providerId: GO_PROVIDER, adapterId: 'anthropic', keyPoolRef: GO_PROVIDER,
-      caps: u.caps, eligibleKeyIds: new Set(u.eligibleKeyIds), generation: snap.generation, isGoFree: true, halfOpen: false, halfOpenKeyObj: null, compat: u.compat,
+      caps: u.caps, eligibleKeyIds: new Set(u.eligibleKeyIds), generation: snap.generation, isGoFree: true, chat, halfOpen: false, halfOpenKeyObj: null, compat: u.compat,
     });
 
-    if (mode === 'pinned') {
+    if (count && !pinnedId) {
+      const preferred = liveRanked.find(m => m.keyEntries.some(e => {
+        const key = activeMap.get(e.keyId);
+        return this.peekWorkspaceLimit(key, now, { count: true }).ok && this.peekCooling(m.id, key, now).ok;
+      })) || liveRanked[0];
+      if (!preferred) {
+        result.reject = { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' };
+        return result;
+      }
+      pinnedId = preferred.id;
+    }
+    if (mode === 'pinned' || count) {
       if (denySet.has(pinnedId) || this.collisionIds.has(pinnedId)) {
         result.reject = { status: 403, code: this.collisionIds.has(pinnedId) ? 'go-free-collision' : 'go-free-forbidden', message: `Model ${pinnedId} is restricted.` };
         return result;
       }
-      const entryModel = snap.byModel.get(pinnedId);
+      const entryModel = snap.byModel.get(pinnedId) || (chat && snap.chatOnly.get(pinnedId));
       const live = entryModel ? this._liveModelEntry(entryModel, now, cfg, activeMap) : null;
       if (!live) {
-        const unavailForId = snap.unavailable.filter(u => u.id === pinnedId);
+        const unavailForId = snap.unavailable.filter(u => u.id === pinnedId && (chat || !u.chatOnly));
         if (entryModel) {
           let timeExpired = false;
           for (const r of entryModel.keyEntries || []) {
@@ -2110,18 +2236,23 @@ export class GoFreePool {
             : { status: 403, code: 'go-free-key-unavailable', message: `No active eligible key for ${pinnedId}.` };
           return result;
         }
-        const forbidden = unavailForId.find(u => ['paid', 'subscription-usage', 'unverified-usage', 'unverified-price', 'price-invalid', 'region-blocked', 'native-only', 'training-disallowed', 'training-unknown', 'conflict', 'denied', 'model-forbidden', 'static-collision'].includes(u.reason));
+        const unavailable = unavailForId.find(u => ['known-limit', 'state-write-failed', 'state-corrupt', 'expired'].includes(u.reason));
+        if (unavailable) {
+          result.reject = { status: 503, code: 'go-free-' + unavailable.reason };
+          return result;
+        }
+        const forbidden = unavailForId.find(u => ['price-missing', 'infinity-unverified', 'explicit-not-free', 'unverified-free', 'metadata-conflict', 'paid', 'subscription-usage', 'unverified-usage', 'unverified-price', 'price-invalid', 'region-blocked', 'native-only', 'training-disallowed', 'training-unknown', 'conflict', 'denied', 'model-forbidden', 'static-collision'].includes(u.reason));
         if (forbidden) {
           result.reject = { status: 403, code: forbidden.reason === 'static-collision' ? 'go-free-collision' : forbidden.reason, message: `Model ${pinnedId} is not eligible (${forbidden.reason}).` };
           return result;
         }
         const unverified = unavailForId.find(u => u.reason === 'unverified' || String(u.reason).startsWith('probe-failed'));
         if (unverified) {
-          this.enqueuePinnedProbe(pinnedId);
+          if (!count) this.enqueuePinnedProbe(pinnedId);
           result.reject = { status: 503, code: 'go-free-unverified', message: `Model ${pinnedId} is not yet probe-verified.` };
           return result;
         }
-        result.reject = { status: 404, code: 'go-free-unknown', message: `Model ${pinnedId} is not available in the OpenCode Go free catalog.` };
+        result.reject = boundCount ? { status: 503, code: 'go-free-binding-unavailable' } : { status: 404, code: 'go-free-unknown', message: `Model ${pinnedId} is not available in the OpenCode Go free catalog.` };
         return result;
       }
       if (count) {
@@ -2145,7 +2276,9 @@ export class GoFreePool {
           return result;
         }
         const best = cool.okEntries[0];
-        result.units.push(copyUnit({ actualId: pinnedId, wireModel: best.wireId, caps: best.caps, eligibleKeyIds: cool.okEntries.map(e => e.keyId), compat: null }, 0));
+        const unit = copyUnit({ actualId: pinnedId, wireModel: best.wireId, caps: best.caps, eligibleKeyIds: cool.okEntries.map(e => e.keyId), compat: null }, 0);
+        unit.countKeys = new Map(cool.okEntries.map(e => [e.keyId, { wireId: e.wireId, probe: this.probeCache.get(e.keyId + '|' + pinnedId) }]));
+        result.units.push(unit);
         result.eligibleCount = 1;
         return result;
       }
@@ -2187,43 +2320,6 @@ export class GoFreePool {
       const idx = ordered.findIndex(m => m.id === binding.model);
       if (idx > 0) { const [bm] = ordered.splice(idx, 1); ordered.unshift(bm); }
     }
-    if (count) {
-      // T-06：计数先固定目标（有效绑定 > 本轮首选），禁止为了计数能力跨 ID 搜索；按每把 key 的 count_tokens === true 与工作区状态求交集
-      let preferred = (binding?.model && ordered.find(m => m.id === binding.model)) || null;
-      if (!preferred) {
-        // 无绑定时选本轮首个未受工作区限制且非冷却的模型（不检查 count_tokens，严禁为计数能力跨 ID 搜索）
-        preferred = ordered.find(m => {
-          const wsEntries = m.keyEntries.filter(e => this.peekWorkspaceLimit(activeMap.get(e.keyId), now, { count: false }).ok);
-          return wsEntries.length > 0 && coolingState(m.id, wsEntries).okEntries.length > 0;
-        }) || ordered[0] || null;
-      }
-      if (!preferred) {
-        result.reject = { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' };
-        return result;
-      }
-      const countCapable = preferred.keyEntries.filter(e => e.caps?.count_tokens === true);
-      if (!countCapable.length) {
-        result.reject = { status: 501, code: 'count-tokens', message: `${preferred.id} count_tokens is not verified.` };
-        return result;
-      }
-      const wsOk = countCapable.filter(e => this.peekWorkspaceLimit(activeMap.get(e.keyId), now, { count: true }).ok);
-      if (!wsOk.length) {
-        result.stop = true;
-        result.reject = this._aggregateWsReject(countCapable.map(e => activeMap.get(e.keyId)), now, { count: true });
-        return result;
-      }
-      const cool = coolingState(preferred.id, wsOk);
-      if (!cool.okEntries.length) {
-        const earliest = Math.min(...cool.cooled.map(c => c.coolUntil));
-        result.reject = { status: 429, code: 'go-free-cooling', retryAfterS: Math.max(1, Math.ceil(Math.max(1, earliest - now) / 1000)), message: `Model ${preferred.id} is cooling down.` };
-        return result;
-      }
-      const best = cool.okEntries[0];
-      result.units.push(copyUnit({ actualId: preferred.id, wireModel: best.wireId, caps: best.caps, eligibleKeyIds: cool.okEntries.map(e => e.keyId), compat: null }, 0));
-      result.eligibleCount = 1;
-      return result;
-    }
-
     let innerIndex = 0, incompatCount = 0;
     const wsBlockedKeys = [];
     for (const m of ordered) {
@@ -2309,7 +2405,8 @@ export class GoFreePool {
         wsMinLeftS = wsMinLeftS ? Math.min(wsMinLeftS, left) : left;
       }
     }
-    const live = cfg.enabled ? this._liveRanked(now, cfg) : [];
+    const chatEligible = cfg.enabled ? this._liveRanked(now, cfg, null, true) : [];
+    const live = chatEligible.filter(m => !m.chatOnly);
     const state = cfg.enabled ? this._computeState(live, snap.byKeyModel, 0, snap.lastErrorCode, cfg, now) : 'off';
     const leader = live[0]?.id || null;
     const out = {
@@ -2322,7 +2419,10 @@ export class GoFreePool {
       nextRefreshAt: this.nextRefreshAt ? new Date(this.nextRefreshAt).toISOString() : null,
       leader,
       eligibleCount: live.length,
-      discoveredCount: live.length + snap.unavailable.length,
+      chatEligibleCount: chatEligible.length,
+      pools: { 'go-free': live.map(m => m.id), 'go-free-chat': chatEligible.map(m => m.id) },
+      refreshMinutes: cfg.refresh_minutes, probeOnChange: !!cfg.probe_on_change,
+      discoveredCount: chatEligible.length + snap.unavailable.length,
       probeUsed: this.probeUsed,
       probeLimit: cfg.probe_daily_limit,
       lastErrorCode: snap.lastErrorCode || (this.stateCorrupt ? 'state-corrupt' : ''),
@@ -2333,13 +2433,14 @@ export class GoFreePool {
     };
     if (detail) {
       const candidates = [
-        ...live.slice(0, FREE_IDS_MAX).map((m, i) => {
+        ...[...live, ...chatEligible.filter(m => m.chatOnly)].slice(0, FREE_IDS_MAX).map((m, i) => {
           const keyObj = this._activeKeys().find(k => k.id === m.keyId);
           const h = this._getHealth(m.id, keyObj);
           return {
             rank: i + 1,
             id: m.id,
             available: true,
+            chatOnly: !!m.chatOnly,
             score: m.score.display,
             scoreParts: { B: Number(m.score.B.toFixed(2)), F: Number(m.score.F.toFixed(2)), C: Number(m.score.C.toFixed(2)), H: Number(m.score.H.toFixed(2)) },
             tier: m.score.tier,
@@ -2355,10 +2456,11 @@ export class GoFreePool {
             reason: '',
           };
         }),
-        ...snap.unavailable.slice(0, Math.max(0, FREE_IDS_MAX - live.length)).map(u => ({
+        ...snap.unavailable.slice(0, Math.max(0, FREE_IDS_MAX - chatEligible.length)).map(u => ({
           rank: null,
           id: u.id,
           available: false,
+          chatOnly: !!u.chatOnly,
           score: u.score ? u.score.display : '',
           scoreParts: u.score ? { B: Number(u.score.B.toFixed(2)), F: Number(u.score.F.toFixed(2)), C: Number(u.score.C.toFixed(2)), H: Number(u.score.H.toFixed(2)) } : null,
           tier: u.score ? u.score.tier : null,

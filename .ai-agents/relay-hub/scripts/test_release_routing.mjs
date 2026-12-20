@@ -151,7 +151,7 @@ try {
   await setT('12:30:00');                                  // 周四午休：不是高峰、不是夜间
   await boot({ fallbacks: CHAINS });
   { const h = await H(), pk = h.routing.rules.find(r => r.id === 'weekday-peak'), ns = h.routing.rules.find(r => r.id === 'night-switch');
-    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19c', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
+    eq([h.ok, h.build, h.fallbacks, Object.keys(h.routing.chains).sort(), Object.entries(CHAINS).map(([k, v]) => [k, h.routing.chains[k]])], [true, '2026-12-19d', CHAINS, [M31, KIMI, GLM, G53].sort(), Object.entries(CHAINS).map(([k, v]) => [k, v])], 'M01 双向兜底（glm-5.4 → kimi-k3、kimi-k3 → glm-5.4）+ M3.1 Flash → GLM-5.3 Flash 的配置加载成功；没有 minimax-m4 的兜底链（routing.chains 另列了链成员 glm-5.3-flash 自己那一条 = 空，给手动强制推导用）');
     eq(h.routing.rules.filter(r => r.phase === 'intent').map(r => [r.id, r.priority]), [['night-switch', 1000], ['weekday-peak', 900], ['manual-force', 800], ['existing-binding', 700], ['requested-model', 0]], 'M01b 规则表（健康检查 routing.rules）：夜间 1000、高峰分流 900、手动指定 800、已有绑定 700、原始模型 0');
     eq([pk.enabled, pk.switch, ns.switch, h.routing.rules.find(r => r.id === 'peak-glm-exhausted')?.enabled], [true, { mode: 'prefer-safe', idleMinutes: 10, forceAfterSeconds: null }, { mode: 'force', idleMinutes: 0, forceAfterSeconds: 300 }, false], 'M01c 高峰规则 prefer-safe / 10 分钟 / 不强制；夜间规则 force / 300 秒；peak-glm-exhausted（GLM 限额退回 Flash）停用'); }
   await reconfig({ fallbacks: { ...CHAINS, [M31]: [G53, M4] } });
@@ -612,7 +612,7 @@ try {
     eq(o.v, 2, 'M34d 状态文件是 v2');
     await proc.stop(); proc = await startProxy(sb.script, relay, { args: clock.args });
     { const h = await H(), st = await state();
-      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19c', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19c，两个会话和它们的统计 / 实际模型都读回来了'); }
+      eq([h.ok, h.build, st.sessions.filter(s => [sha12(ps), sha12(pk)].includes(s.id)).map(s => [s.id, s.model]).sort()], [true, '2026-12-19d', [[sha12(pk), KIMI], [sha12(ps), GLM]].sort()], 'M34e 重启以后：版本 2026-12-19d，两个会话和它们的统计 / 实际模型都读回来了'); }
     await setT('18:20:00');
     eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
     const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
@@ -785,7 +785,7 @@ try {
   await setT('09:00:10', 19);
   await boot(E12);                                        // 重启：从状态文件读回当前版绑定与恢复目标
   { const h = await H(), b = bind12(await save12());
-    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19c', '2026-12-19c', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
+    eq([h.ok, h.build, h.persist?.loadedBuild, b?.[1], b?.[2], b?.[8]?.[0], b?.[8]?.[1]], [true, '2026-12-19d', '2026-12-19d', FLASH, 'opencode', GLM, 'new-api'], 'C14 当前版 save / restart 后恢复目标仍在（实际绑定仍是 flash@opencode、目标 glm@new-api）'); }
   { const stBefore = await save12(), n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: rg12, count: true });
     const stAfter = await save12();
     eq([r.status, up(r), hits['new-api'].at(-1)?.path, hits['new-api'].slice(n0).map(h => h.model), JSON.stringify(bind12(stAfter)), JSON.stringify(bind12(stBefore))],
@@ -1317,7 +1317,7 @@ try {
       const needle = "  async send(ep, o, tr = null) {\n    const headers = o.headers, signal = o.signal, admitted = typeof o.admitted === 'function' ? o.admitted : null;";
       if (!text.includes(needle)) return text;
       const inject = needle + `
-    if (Buffer.isBuffer(o.body) && typeof o.onCreated === 'function') {
+    if (tr && Buffer.isBuffer(o.body) && typeof o.onCreated === 'function') {
       let mid = ''; try { const j = JSON.parse(o.body.toString('utf8')); mid = j && j.model || ''; } catch { /* 非 JSON */ }
       if (mid === 'alpha-free') {
         const st = { created: true, connected: false, wrote: false, responseReceived: false };
@@ -1472,6 +1472,59 @@ try {
       eq([rPos.status, fx3.seq()], [200, ['main/' + GF_GLM, 'go/' + GF_A, 'go/' + GF_B]], '19c-C-03 正例：明确 model busy 503 仍可切换至 B 并成功');
       eq(!!await settled(fx3), true, '19c-C-03 正例结束后资源回基线');
     } finally { await fx3.close(); }
+  }
+  // 19d-C-05 每个场景独立启动，避免工作区停用、半开与模型撤权影响下一个断言。
+  console.log('=== 19d C-05 模型级重试与整链停止 ===');
+  {
+    const quota = { status: 429, body: { error: { message: '[1308] quota exhausted' } } };
+    const modelScope = { 'x-error-scope': 'model' };
+    const denied = { ...modelScope, 'x-ratelimit-scope': 'workspace', 'retry-after': '90' };
+    const errors = [
+      ['busy', 503, { message: 'model busy' }, {}, 'next'],
+      ['mixed503', 503, { code: 'model_busy', message: 'workspace quota exhausted' }],
+      ['unknown429', 429, { message: 'Too many requests. Please retry the model later.' }, {}, 'limit'],
+      ['mixed403', 403, { message: 'workspace access denied' }, modelScope, 'forbidden'],
+      ['policy', 429, { message: 'model blocked by policy' }],
+      ['endpoint', 404, { message: 'endpoint not found' }],
+      ['retired', 404, { message: 'model not found' }, {}, 'revoke'],
+      ['region', 403, { message: 'region not available' }, modelScope, 'revoke'],
+      ['scope', 429, { code: 'model_rate_limit' }, denied, 'limit'],
+      ['policy-wide', 429, { message: 'model blocked by policy' }, denied, 'limit'],
+      ['html', 503, '<html>model busy</html>', { 'content-type': 'text/html' }],
+      ['truncated', 429, { message: 'model rate limit', pad: 'x'.repeat(70 * 1024) }, denied, 'limit'],
+      ['timeout', 504, { code: 'model_busy' }],
+    ];
+    for (const [label, status, error, headers = {}, action] of errors) {
+      for (const request of [GF_V, GF_A, GF_GLM]) {
+        const fx = await createGoFreeFixture('release-19d-c05');
+        try {
+          fx.setClock('12:00:00', 19);
+          fx.setCatalog([publicFree(GF_A), publicFree(GF_B)]);
+          await fx.boot({ waitEligible: 2 });
+          fx.resetHits();
+          const reply = { status, headers, body: typeof error === 'string' ? error : { error } };
+          fx.on(hit => hit.model === GF_GLM ? quota : hit.model === GF_A ? reply : undefined);
+          const response = await fx.ask(request);
+          const prefix = request === GF_GLM ? ['main/' + GF_GLM, 'go/' + GF_A] : ['go/' + GF_A];
+          const retry = request !== GF_A && (action === 'next' || action === 'revoke');
+          const scenario = '19d-C-05 ' + request + ' / ' + label;
+          eq([response.status, fx.seq()], [retry ? 200 : label === 'truncated' ? 502 : status, retry ? [...prefix, 'go/' + GF_B] : prefix], scenario + ' 渠道与终点');
+          // 只有明确模型权限或退役才撤销 A 的缓存并触发一次刷新及重新探测。拒绝后独立检查工作区门禁。
+          if (action === 'revoke') {
+            ok(await waitUntil(async () => fx.catalogHits.length && !(await fx.health()).routing.goFree.refreshing), scenario + ' 撤模刷新完成');
+          }
+          eq([fx.catalogHits.length, fx.probeHits.map(h => h.model)], action === 'revoke' ? [1, [GF_A]] : [0, []], scenario + ' 撤模刷新次数与重新探测对象');
+          if (action === 'limit' || action === 'forbidden' || label === 'policy' || label === 'endpoint') {
+            fx.resetHits();
+            fx.on(null);
+            const next = await fx.ask(label === 'endpoint' ? GF_A : GF_B);
+            const expected = action === 'limit' ? [429, [], headers['retry-after'] || '60'] : action === 'forbidden' ? [403, [], null]
+              : [200, ['go/' + (label === 'endpoint' ? GF_A : GF_B)], null];
+            eq([next.status, fx.seq(), next.headers.get('retry-after')], expected, scenario + ' 后续请求的权限与等待时间');
+          }
+        } finally { await fx.close(); }
+      }
+    }
   }
   // ================= 19b C-10：同一真实 ID 整条请求最多一次 401 换 key =================
   console.log('=== 19b C-10 401 换 key 上限 ===');
