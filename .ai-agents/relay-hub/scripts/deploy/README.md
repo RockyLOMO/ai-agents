@@ -37,3 +37,4 @@ ssh … AnZhi@cloud.f-li.cn "powershell.exe -NoProfile -NonInteractive -Executio
 - **经 stdin 喂的脚本（`-Command -`）里 `throw` / 终止性错误只结束当前这一行**，下一行照跑：2026-12-18 配置补丁的校验因此没能拦住写入（写进去一份无效 JSON，两分钟后从备份恢复，线上进程一直用旧快照）。带"不对就不做"逻辑的脚本一律 `-File`，校验放在写之前的同一条语句里，或者用 `exit`。
 - **整份彩排模板经 stdin 跑到第 102 行之后卡死**（远端 PowerShell 在等输入，一个字节都没回来，TCP 连接还是 Established；原因没查明）。同一份脚本用 `start_detached.ps1` 以 `-File` 跑 30 秒完事。长脚本都走它。
 - 沙箱试跑里，代理刚重启过的时候测试程序自己连接池里的 keep-alive 连接已经死了，POST 在它上面会 `ECONNRESET`（GET 会自己换连接重试）：等 300 ms 再试一次就好，不是被测对象的问题。
+- **切换前等「在途归零」会白等满 8 分钟**（2026-12-22 发 22a 时发现，**模板还没改**）：`deploy-switch.tpl.ps1` 第 45 行用 `"inFlight":[1-9]` 判断还有没有在途请求，而健康检查 JSON 里除了顶层那一个，每个上游各有一个 `inFlight`（`upstreams[].inFlight`）—— OpenCode 上游有一条长流在跑就一直命中，全局在途早就归零也要等到上限（`QUIET waitedPolls=1000 … (still busy after 8 min: switching anyway)`）。那次流程一共 10.5 分钟，8 分钟是这一步，到点了照样带着 2 条在途切。改法是只看顶层那一个（`ConvertFrom-Json` 之后取 `.inFlight`）；改模板之后要跑 `guardtest.mjs` / `tplcheck.mjs`，所以没有顺手改。

@@ -25,7 +25,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - **时长按组算，不按对话**：每条请求先按组权重挑组，所以同一个对话在时长内也可能在组之间来回（a:b = 7:3 时约三成请求去 b）；每组内部那把 key 至少用满时长才换。没人发请求就不换（「换」发生在下一条请求上），这时健康检查的 `keyPool.sticky.<组>.leftS` 是 0。
 - 只改了 `core/key-pool.mjs` 的 `choose()`；没有新配置项，线上配置不用动。
 
-**版本 / 验证 / 快照**：`BUILD = '2026-12-22a'`；两条回归先在 19f 上跑出 FAIL（`test_routing_core` D4e、`test_sticky` 8a），修复后 `test_routing_core` 626、`test_sticky` 37、`test_settings` 138 全过，按改动范围跑、没有跑全量；快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-22a\`（入口 384,255 字节，SHA-256 前 16 位 `372A2B96B0E7FC54`）。线上情况见 `.ai-agents\relay-hub\部署与回滚.md`。
+**版本 / 验证 / 快照**：`BUILD = '2026-12-22a'`；两条回归先在 19f 上跑出 FAIL（`test_routing_core` D4e、`test_sticky` 8a），修复后 `test_routing_core` 626、`test_sticky` 37、`test_settings` 138 全过，按改动范围跑、没有跑全量；快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-22a\`（入口 384,255 字节，SHA-256 前 16 位 `372A2B96B0E7FC54`）。2026-12-22 12:10:45 已发布到 AnZhi-PC，线上只读核对过同一个对话在组之间走、a 组到点换 key；记录见 `.ai-agents\relay-hub\部署与回滚.md`。
 
 ## 2026-12-19f 按模型选代理和分上游计费
 

@@ -7,11 +7,11 @@
 
 2026-12-22 用户报：New API 分组的选 key 策略选「最小时长」，一个对话过了时长还一直用同一把 key（线上 `key_hold_seconds = 180`，一把 key 连用好几个小时）。根因是 17a 起 `KeyPool.choose()` 不看 `KEY_PICK`、会话绑定一律优先，而 Claude Code 的请求成功一次就有绑定。用户选的修法 A：`sticky` 下不认会话绑定，`session-sticky` 不变 —— 只改了 `core\key-pool.mjs` 的 `choose()`（入口只动版本号）。回归是 `test_routing_core` D4e / D4f 和 `test_sticky` 第 8 节，都先在 19f 上跑出 FAIL。
 
-**状态（2026-12-22，部署前）**：本机验证完成（只跑了覆盖改动的套件），快照已出（入口 `372A2B96B0E7FC54`），本地提交、未推送；线上此时仍是 `2026-12-19f`。部署结果记在 [部署与回滚.md](relay-hub/部署与回滚.md) 22a 一节。
+**状态（2026-12-22 12:11，已上线）**：12:10:45 切到 `2026-12-22a`（`SWITCH_END ok`，守卫通过；`test_live` 8 / 8，`verify_page` 45 / 46，剩下那条和 22a 无关），线上只读核对过：同一个对话在组之间走、a 组到点换 key（#1 → #2 → #3）。发布记录、白等 8 分钟的原因和那条验收 FAIL 的说明见 [部署与回滚.md](relay-hub/部署与回滚.md) 22a 一节。本地提交没推送。
 
 - **要注意的**：「最小时长」按组算，不按对话 —— 每条请求先按组权重挑组（线上 a 2 / c 4 / e 4 / d 2，b 暂停），同一个对话在时长内也会在组之间来回；每组内部那把 key 至少用满时长才换。想要「一个对话至少用满 N 秒再换到下一个组」得另加第三种策略，用户还没定要不要。
 - **部署工具跟着改了**：AnZhi 的 SSH 自 2026-12-21 起走 FRP STCP，`deploy_anzhi.ps1` 默认改成 `AnZhi@127.0.0.1:2203`（`-SshTarget` / `-SshPort` 可改），`scripts\known_hosts_anzhi` 加了 `[127.0.0.1]:2203` 和 `[f-li.cn]:5913` 两行（同一把主机公钥）；`cloud.f-li.cn:6014` 已停。
-- **等用户定**：① 推送 `main`（本地提交没推）；② 2026-12-22 上午处理 GitHub Desktop pull 冲突时留下的备份 `refs/backup/stash-20261222-github-desktop`（没提交过的 19a「虚拟模型」草稿，和 `T:\TEMP\ai\20261222\relay-hub-conflict\` 里的一份）和未跟踪的 `scripts\test_go_free.mjs.tmp.1560.8a364377ad41`，删不删；③ 要不要加「按对话的最小时长」。
+- **等用户定**：① 推送 `main`（本地提交没推）；② 2026-12-22 上午处理 GitHub Desktop pull 冲突时留下的备份 `refs/backup/stash-20261222-github-desktop`（没提交过的 19a「虚拟模型」草稿，和 `T:\TEMP\ai\20261222\relay-hub-conflict\` 里的一份）和未跟踪的 `scripts\test_go_free.mjs.tmp.1560.8a364377ad41`，删不删；③ 要不要加「按对话的最小时长」；④ 切换模板 `scripts\deploy-switch.tpl.ps1` 等「在途归零」用的匹配串会命中每个上游各自的 `inFlight`（这次白等了 8 分钟），修不修 —— 改它要跑 `tplcheck.mjs` / `guardtest.mjs`；⑤ `verify_page.mjs`「页头写『强制 N』」那条断言在会话分流关着时必然 FAIL（页头不渲染那一行）：改断言还是改页面；⑥ 全局规则母本（`agents\AGENTS.md` / `AGENTS-zh.md`）改了，`agents\sync.bat` 还没跑，各客户端的副本还是 12-18 的。
 
 ## 19f 会话、代理和计费上线
 
