@@ -220,6 +220,11 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-22a（"最小时长"到点换 key）：只改了 core/key-pool.mjs 的 choose()，入口只动版本号和这段注释，其余模块不变。
+//   · key_pick = "sticky"（设置里叫"最小时长"）下不再认会话绑定。Claude Code 的请求成功一次就有会话绑定，而 17a 起 KeyPool.choose() 不管 KEY_PICK 都优先
+//     返回绑定着的那把 key —— 所以"最小时长"的会话实际和"会话粘住"一样一直用同一把 key，key_hold_seconds 到了也不换（一把 key 连用好几个小时的来源）。
+//     现在 sticky 下每条请求都按 组权重 → 组里此刻盯着的那把 来，用满 key_hold_seconds 之后来的第一条请求换下一把；盯着的被熔断立即换（16e 的设计，没变）。
+//   · "会话粘住"（session-sticky，默认）不变。会话绑定照常记（记录 / 页面 / 夜间恢复用它），只是 sticky 下不参与选 key；热加载在两种策略之间切换后，下一条请求就按新策略来。
 // =====================================================================================================================
 import http from 'node:http';
 import fs from 'node:fs';
@@ -239,7 +244,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-19f';
+const BUILD = '2026-12-22a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);

@@ -6,11 +6,15 @@
 #   pwsh -NoLogo -NoProfile -File .\deploy_anzhi.ps1 -Action Verify      # 仅跑 verify_page.mjs + test_live.mjs
 # 说明：
 # - 全程通过 Git OpenSSH (StrictHostKeyChecking + known_hosts_anzhi) 与 start_detached.ps1 (-File 后台落盘日志) 执行，不触发 SSH stdin 管道卡死。
+# - SSH 路线（2026-12-22 更新）：AnZhi-PC 的 SSH 自 2026-12-21 起走 FRP STCP（见 D:\home\.envKeys\ssh\readme.md），默认用本机 frpc 的入口 AnZhi@127.0.0.1:2203；
+#   海外的 f-li.cn:5913 是同一个 sshd、同一把主机密钥（-SshTarget AnZhi@f-li.cn -SshPort 5913，线路会抖）。原来的 cloud.f-li.cn:6014 已停（Connection refused）。
 # - 不包含或打印任何 API Key 或管理口令；凭据由远端脚本运行时从 D:\home\.envKeys\relay-retry\ 读取，验证脚本在本机读取同一文件路径。
 param(
     [ValidateSet('Deploy', 'Status', 'Stage', 'Rehearsal', 'Switch', 'PostSync', 'Verify')]
     [string]$Action = 'Deploy',
     [string]$BackupTag = '',
+    [string]$SshTarget = 'AnZhi@127.0.0.1',
+    [string]$SshPort = '2203',
     [switch]$OpenGroupDZero,
     [switch]$SkipRehearsal,
     [switch]$SkipVerify,
@@ -26,8 +30,8 @@ $relayHubDir = (Resolve-Path (Join-Path $scriptsDir '..\..\..\relay-hub')).Path
 $knownHosts = Join-Path $scriptsDir 'known_hosts_anzhi'
 $sshKey = 'D:/home/.envKeys/ssh/AnZhi-PC/id_ed25519'
 $keysJson = 'D:/home/.envKeys/relay-retry/keys.json'
-$remoteHost = 'AnZhi@cloud.f-li.cn'
-$remotePort = '6014'
+$remoteHost = $SshTarget
+$remotePort = $SshPort
 $liveDirWin = 'D:\relay-dashboard'
 $liveDirScp = 'D:/relay-dashboard'
 $remoteDeployDirWin = 'C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\deploy'

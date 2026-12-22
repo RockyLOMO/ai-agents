@@ -425,6 +425,12 @@ try {
   eq(pSt.choose(GLM, [0, 1], null, nowK + 1000), 0, 'D4b 没到 key_hold_seconds 继续用它');
   eq(pSt.holds(nowK + 1000), { a: { key: '#1(*1111)', since: new Date(nowK).toISOString(), leftS: 299 } }, 'D4c holds：页面能看到盯住的 key 和剩余秒数');
   eq(pSt.choose(GLM, [0, 1], null, nowK + 300000), 1, 'D4d 用满 key_hold_seconds 换下一把');
+  // 2026-12-22a：sticky 下不认会话绑定。17a 起 choose() 不看 KEY_PICK、只要会话绑定的 key 还在候选里就先返回它 —— Claude Code 的请求都带绑定，
+  // 所以 sticky 的会话和 session-sticky 一样一直用它第一次那把 key，key_hold_seconds 到了也不换（先在这份修复之前的代码上跑出 FAIL）
+  const pSb = mkPool(true).load({ keys: [{ key: 'main-1111', group: 'a' }, { key: 'main-3333', group: 'a' }] }), sid = pSb.KEYS[0].id;
+  eq([pSb.choose(GLM, [0, 1], null, nowK), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 1000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 300000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 600000)],
+    [0, 0, 1, 0], 'D4e sticky + 会话绑定：没到 key_hold_seconds 还是组盯着的那把，用满就换下一把、再用满绕回 —— 会话绑定不把 key 钉死');
+  eq(pSb.holds(nowK + 600000).a.key, '#1(*1111)', 'D4f 换过两轮以后组 a 又盯回 #1（每次换都重新计时）');
   hotNow = hot();
   // adopt：重排 / 增删 key 按稳定 ID 保留状态
   nowK = 5_000_000;
@@ -994,7 +1000,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-19f', '2026-12-19f'], 'J2b buildOf 从入口读出当前版本号（2026-12-19f）');
+  eq([buildOf(), buildIdEntry], ['2026-12-22a', '2026-12-22a'], 'J2b buildOf 从入口读出当前版本号（2026-12-22a）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

@@ -136,6 +136,7 @@ export class KeyPool {
   }
   // sticky（key_pick = sticky）：这个组盯住一个 key 连续用满 key_hold_seconds 才换下一个（候选里排在它后面的那个，到头绕回第一个），换的时候重新计时。
   // 盯住的那个 key 被熔断了就不在候选里，下一次选择马上换到别的 key。组间照旧按组权重轮询。带 weight 的 key 优先（不写 weight 的只在带 weight 的都不可用时才用）。
+  // 会话不带 key：带会话的请求也走这里（2026-12-22a，见 choose）。"换"发生在用满之后来的第一条请求上：没人发请求就一直盯着它，健康检查的 leftS 是 0
   pickSticky(group, members, now) {
     const h = this.hold.get(group), holdMs = this.hot().KEY_HOLD_MS, K = this.KEYS;
     if (h && now - h.at < holdMs && members.includes(h.i)) return h.i;   // 还没用满、而且它这次可用 → 继续用它
@@ -167,10 +168,14 @@ export class KeyPool {
     const g = this.smoothStep(this.gcur, [...groups.keys()], n => this.groupWeight(n));
     return this.pickInGroup(groups.get(g), now);
   }
-  // 给一个请求选 key：会话绑定的那把 key 还在候选里就用它（session-sticky：正常情况下固定 provider / 组 / key，不因为过了 300 秒就换）；否则按组权重分配一把新的
+  // 给一个请求选 key。
+  //   session-sticky：会话绑定的那把 key 还在候选里就用它（正常情况下固定 provider / 组 / key，不因为过了 300 秒就换）；否则按组权重分配一把新的。
+  //   sticky（最小时长）：不认会话绑定 —— 这个策略下 key 是"组"盯着的，每条请求都走 组权重 → 组里此刻盯着的那把，用满 key_hold_seconds 才换（pickSticky）。
+  //   2026-12-22a 修复：17a 起这里不看 KEY_PICK、会话绑定一律优先，而 Claude Code 的请求成功一次就有绑定，所以 sticky 的会话实际和 session-sticky 一样
+  //   一直用它第一次那把 key，key_hold_seconds 到了也不换。会话绑定照常记（记录 / 页面 / 夜间恢复用它），只是 sticky 下不参与选 key
   choose(model, cands, binding, now = this.now()) {
     if (!cands.length) return null;
-    if (binding && binding.keyId) { const i = this.ids.get(binding.keyId); if (i !== undefined && cands.includes(i)) return i; }
+    if (binding && binding.keyId && this.hot().KEY_PICK !== 'sticky') { const i = this.ids.get(binding.keyId); if (i !== undefined && cands.includes(i)) return i; }
     return this.weightedPick(cands, now);
   }
   // 这一级所有 key 都在熔断（或整级因 503 下线）：隔了 PROBE_MS 就放一个请求回去探（half-open）。同一个模型同一时刻只放一个：成功（2xx）才解除，失败就接着熔断。

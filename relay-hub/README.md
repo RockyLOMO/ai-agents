@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-19f`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-22a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,17 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-22a 「最小时长」到点换 key
+
+设置里「组内选 key 的策略」选「最小时长」（`key_pick = "sticky"`）时，一个对话过了 `key_hold_seconds` 还一直用同一把 key（线上见过一把 key 连用好几个小时）。原因从 17a 起就在：Claude Code 的请求成功一次就有会话绑定，而 `KeyPool.choose()` 不看当前策略、只要绑定着的 key 还可用就先返回它 —— 「最小时长」的会话实际和「会话粘住」一样，永远走不到到期换 key 的逻辑。
+
+- **现在 `sticky` 下不认会话绑定**：每条请求都按 组权重 → 该组此刻盯着的那把 key 来；用满时长后来的第一条请求换到组里下一把，盯着的 key 被限流立即换（16e 的设计）。OpenCode 等别的上游的池子同样。
+- **「会话粘住」（`session-sticky`，默认）不变**。会话绑定照常记（调用记录、会话页、夜间恢复用它），只是 `sticky` 下不参与选 key；两种策略之间热加载后，下一条请求就按新策略来。
+- **时长按组算，不按对话**：每条请求先按组权重挑组，所以同一个对话在时长内也可能在组之间来回（a:b = 7:3 时约三成请求去 b）；每组内部那把 key 至少用满时长才换。没人发请求就不换（「换」发生在下一条请求上），这时健康检查的 `keyPool.sticky.<组>.leftS` 是 0。
+- 只改了 `core/key-pool.mjs` 的 `choose()`；没有新配置项，线上配置不用动。
+
+**版本 / 验证 / 快照**：`BUILD = '2026-12-22a'`；两条回归先在 19f 上跑出 FAIL（`test_routing_core` D4e、`test_sticky` 8a），修复后 `test_routing_core` 626、`test_sticky` 37、`test_settings` 138 全过，按改动范围跑、没有跑全量；快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-22a\`（入口 384,255 字节，SHA-256 前 16 位 `372A2B96B0E7FC54`）。线上情况见 `.ai-agents\relay-hub\部署与回滚.md`。
 
 ## 2026-12-19f 按模型选代理和分上游计费
 
@@ -258,7 +269,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 **Key 池、会话、重试与资源**
 
-- `key_pick` 默认 `session-sticky`：一个会话（× 模型 × provider）盯住第一次用到的那把 key；被限流 / 熔断后换下一把并记住；旧写法的 `random` 已停用——按 `session-sticky` 处理并在日志提示一次（配置里去掉这一项就不再提示），`sticky`（组盯住一个 key 用满 `key_hold_seconds`）保留。key 有稳定 ID（下标变了、热加载了仍然认得同一把），热加载保留仍存在的 key 的冷却；`POST ?reset=1` 才清熔断（热加载不再顺带清）。半开探测同一时刻只放一个。
+- `key_pick` 默认 `session-sticky`：一个会话（× 模型 × provider）盯住第一次用到的那把 key；被限流 / 熔断后换下一把并记住；旧写法的 `random` 已停用——按 `session-sticky` 处理并在日志提示一次（配置里去掉这一项就不再提示），`sticky`（组盯住一个 key 用满 `key_hold_seconds`）保留 —— 2026-12-22a 起 `sticky` 下不认会话绑定，带会话的请求到点照换（见上面 22a 一节）。key 有稳定 ID（下标变了、热加载了仍然认得同一把），热加载保留仍存在的 key 的冷却；`POST ?reset=1` 才清熔断（热加载不再顺带清）。半开探测同一时刻只放一个。
 - 会话路由状态和"最近记录"脱钩：`session_max`（默认 10000）、`session_ttl_minutes`（默认 4320）；`recent_page_count` 只管看板和最近记录条数。被强制的会话不被上限淘汰。
 - 内部重试统一预算：`max_attempts`（默认 12）、`retry_budget_ms`（默认 120000，从第一次尝试算起）、`retry_jitter`（默认 0，0 ~ 0.5）；SSE 已经输出后不再重放；所有槽位 / 缓冲在 finally 里释放。所有候选都在熔断时不再"强制试最后一级"。
 - 资源上限：`max_request_bytes`（默认 64 MiB，超了 413）、`max_buffered_bytes`（默认 512 MiB，全局留住的请求体 / 改写副本 / gzip 副本）、`max_queued`（默认 128，每上游队列）、`queue_timeout_ms`（默认 120000）、`upload_idle_timeout_ms`（默认 120000，只管上传阶段，不管 SSE）；超时 / 满队列 / 预算不足回 503 + `Retry-After`、上传不动的回 408；错误响应缓冲 64 KiB 封顶，不缓存整份请求体做错误回放。16h 的 `Connection: close` 丢 413 的问题已改：先 `drainRest` 丢掉剩余上传、连接保持可用。

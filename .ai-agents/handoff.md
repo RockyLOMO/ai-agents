@@ -3,6 +3,16 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
+## 22a 「最小时长」到点换 key
+
+2026-12-22 用户报：New API 分组的选 key 策略选「最小时长」，一个对话过了时长还一直用同一把 key（线上 `key_hold_seconds = 180`，一把 key 连用好几个小时）。根因是 17a 起 `KeyPool.choose()` 不看 `KEY_PICK`、会话绑定一律优先，而 Claude Code 的请求成功一次就有绑定。用户选的修法 A：`sticky` 下不认会话绑定，`session-sticky` 不变 —— 只改了 `core\key-pool.mjs` 的 `choose()`（入口只动版本号）。回归是 `test_routing_core` D4e / D4f 和 `test_sticky` 第 8 节，都先在 19f 上跑出 FAIL。
+
+**状态（2026-12-22，部署前）**：本机验证完成（只跑了覆盖改动的套件），快照已出（入口 `372A2B96B0E7FC54`），本地提交、未推送；线上此时仍是 `2026-12-19f`。部署结果记在 [部署与回滚.md](relay-hub/部署与回滚.md) 22a 一节。
+
+- **要注意的**：「最小时长」按组算，不按对话 —— 每条请求先按组权重挑组（线上 a 2 / c 4 / e 4 / d 2，b 暂停），同一个对话在时长内也会在组之间来回；每组内部那把 key 至少用满时长才换。想要「一个对话至少用满 N 秒再换到下一个组」得另加第三种策略，用户还没定要不要。
+- **部署工具跟着改了**：AnZhi 的 SSH 自 2026-12-21 起走 FRP STCP，`deploy_anzhi.ps1` 默认改成 `AnZhi@127.0.0.1:2203`（`-SshTarget` / `-SshPort` 可改），`scripts\known_hosts_anzhi` 加了 `[127.0.0.1]:2203` 和 `[f-li.cn]:5913` 两行（同一把主机公钥）；`cloud.f-li.cn:6014` 已停。
+- **等用户定**：① 推送 `main`（本地提交没推）；② 2026-12-22 上午处理 GitHub Desktop pull 冲突时留下的备份 `refs/backup/stash-20261222-github-desktop`（没提交过的 19a「虚拟模型」草稿，和 `T:\TEMP\ai\20261222\relay-hub-conflict\` 里的一份）和未跟踪的 `scripts\test_go_free.mjs.tmp.1560.8a364377ad41`，删不删；③ 要不要加「按对话的最小时长」。
+
 ## 19f 会话、代理和计费上线
 
 2026-12-20 已推送 5c3e69f 和 72d35d6，AnZhi 6016 运行 19f，入口 SHA256 前缀 689FF5E348C1F40E。备份 backup-20261220-pre19e 和 backup-20261220-pre19f。回退 19d 必须恢复 pre19e 配置，旧版不接受 proxy_models。19f 补齐普通 Go 订阅请求缺少的会话头，M4 从强制模型、能力表、默认探测和候选诊断移除，保留历史用量和普通透传。
@@ -44,6 +54,6 @@
 - 发布（暂存、彩排、切换）等用户说，时机由用户定；入口 `cloud.f-li.cn:6015` 全组共用，重启会打断在途请求。
 - 不打印 key / 口令；凭据只在 `D:\home\.envKeys\`。
 - 不得调整的既有决策：夜间 1000 > 高峰 900 > 手动 800 > 已有绑定 700 > 原请求 0；工作日 09:00–12:00 / 14:00–18:00 高峰 Flash 新会话分流 GLM、已有会话空闲满安全点才迁；GLM-5.4 ↔ Kimi K3（单请求去重）、M3.1 Flash → GLM-5.3 Flash、M4 无跨模型兜底；夜间 23:00–次日 09:00、合格实际绑定宽限最多 300 秒、23:05:00 起绝不新发 New API（在途不打断）。O-01～O-04 延期；没有下一轮 Review。
-- 测试断言数不减少；新回归先在上一版快照上跑出 FAIL；改了 `verify_page.mjs` / `test_live.mjs` / 两个部署模板先对 `mirror_local.mjs` / `tplcheck.mjs` 跑。
+- **测试范围**（2026-12-22 用户定，和全局规则同一句话）：默认只改、只跑覆盖这次改动的套件；全量 `run_all.ps1` 和 `tplcheck.mjs` / `guardtest.mjs` / `mirror_local.mjs` 这类整项目的大检查先问用户，同意了才跑 —— 用户要求上线不等于同意。断言数不减少；新回归先在上一版快照上跑出 FAIL。上面各节里的「全量 16 套全过」是当时的记录，不是以后的门槛。
 
 全文索引在 [.ai-agents/README.md](README.md)。

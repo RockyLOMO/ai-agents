@@ -2,6 +2,8 @@
 
 都在 AnZhi-PC 上跑或为它准备，凭据只在运行时从 `D:\home\.envKeys\relay-retry\` 读，这里没有任何 key / 口令。流程总览见 [部署与回滚.md](../部署与回滚.md)。
 
+**SSH 路线（2026-12-22 更新）**：`deploy_anzhi.ps1` 默认连 `AnZhi@127.0.0.1:2203` —— AnZhi-PC 的 SSH 自 2026-12-21 起走 FRP STCP（见 `D:\home\.envKeys\ssh\readme.md`），这是本机 frpc 的入口；要改走海外中调用 `-SshTarget AnZhi@f-li.cn -SshPort 5913`（同一个 sshd、同一把主机密钥，线路会抖）。原来的 `cloud.f-li.cn:6014` 已停（Connection refused）。`known_hosts_anzhi` 里这几种地址各有一行，都是同一把主机公钥（2026-12-22 用 `ssh-keyscan` 对 2203 / 5913 核对过一致）。
+
 | 文件 | 干什么 | 什么时候用 |
 |---|---|---|
 | `deploy_anzhi.ps1` | 一键部署脚本（`-Action Deploy\|Status\|Stage\|Rehearsal\|Switch\|PostSync\|Verify`，支持 `-OpenGroupDZero`）：封装 SSH `-EncodedCommand` / `scp` / 备份旧版（含多文件 `core/` 与 `manifest.json`） / `start_detached.ps1` 彩排与切换 / 同步 `Install-RelayProxyTask.ps1` 与 `README.md` / 在线验收 | 每次发版到 AnZhi-PC |

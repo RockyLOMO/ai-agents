@@ -155,7 +155,8 @@ export function validateConfig(c) {
   // ---- 会话分流 / 强制模型 ----
   int('claude_session_idle_minutes', DEFAULTS.claude_session_idle_minutes, 0, 1440, '要是 0 或者一个正数（分钟）');
   bool('claude_session_routing', DEFAULTS.claude_session_routing); bool('claude_session_force', DEFAULTS.claude_session_force);
-  // ---- 组内选 key 的策略：session-sticky（默认）= 一个会话盯住第一次用到的那把 key；sticky = 一个组盯住一把 key 用满 key_hold_seconds；random 已停用，按 session-sticky 处理并提示一次 ----
+  // ---- 组内选 key 的策略：session-sticky（默认）= 一个会话盯住第一次用到的那把 key；sticky = 一个组盯住一把 key 用满 key_hold_seconds 才换（会话不固定 key，2026-12-22a 起带会话的请求也一样）；
+  //      random 已停用，按 session-sticky 处理并提示一次 ----
   const pick = c.key_pick === undefined || c.key_pick === null ? DEFAULTS.key_pick : String(c.key_pick).trim();
   if (pick === 'random') { warnings.push('key_pick = random 已停用（2026-12-17 起），按 session-sticky 处理；从配置里去掉这一项就不会再提示'); n.key_pick = 'session-sticky'; }
   else if (pick === 'session-sticky' || pick === 'sticky') n.key_pick = pick;

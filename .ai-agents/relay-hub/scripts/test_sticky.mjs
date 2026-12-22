@@ -3,7 +3,9 @@
 // key_pick = "sticky" 后一个组盯住一个 key 用满 key_hold_seconds 才换下一个（到头绕回）、没用满不换；
 // 组间照旧按组权重；盯住的 key 被限流（403）→ 同一个请求换别的 key，之后的请求也马上跟着换（不等满），它恢复后下一轮才轮回到它；
 // 带 weight 的都不可用时才用备用的（不写 weight 的），恢复后换回去；别的上游的池子同样生效；热加载 random ↔ sticky；key_pick / key_hold_seconds 写错时整份配置不生效；健康检查里的 pick / holdSeconds / sticky。
-// 用法：在 scripts 下执行 node test_sticky.mjs（临时目录默认建在 %TEMP%\ai\<当天>\relay-sticky 下，可用环境变量 RELAY_TEST_DIR 改；约 25 秒）
+// 用法：在 scripts 下执行 node test_sticky.mjs（临时目录默认建在 %TEMP%\ai\<当天>\relay-sticky 下，可用环境变量 RELAY_TEST_DIR 改；约 28 秒）。
+// 第 8 节（2026-12-22a）：最小时长（sticky）下带会话的请求不被会话绑定钉住，到点照换；OpenCode 的池子同样；热加载回 session-sticky 后会话接着用它最后成功的那把。
+// RELAY_TEST_FROM=<历史快照目录> = 在那一版上跑（第 8 节在 2026-12-19f 及更早的版本上 FAIL，用来证明这条回归查得出那个回归）
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -12,9 +14,10 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
+import { BUILD_DIR, copyBuild } from './lib/relay-build.mjs';   // 复制代理 build（入口 + core\）：各套共用的一份方法
 import { adminConfig, withAdminAuth } from './lib/relay-test-kit.mjs';   // 共用夹具：管理端点的口令（2026-12-17 起一律要，本机也不例外）
 withAdminAuth();                                          // 这一套里原来零散的 fetch(...)：管理路径自动带上口令
+const FROM = process.env.RELAY_TEST_FROM ? path.resolve(process.env.RELAY_TEST_FROM) : BUILD_DIR;   // RELAY_TEST_FROM 指向历史快照（如 builds\relay-retry-proxy.2026-12-19f）= 在那一版上跑（新回归先在上一版上跑出 FAIL）
 
 const scratch = path.join(process.env.RELAY_TEST_DIR || path.join(os.tmpdir(), 'ai', (() => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; })(), 'relay-sticky'));
 fs.mkdirSync(scratch, { recursive: true });
@@ -41,7 +44,7 @@ const flash = 'deepseek-v4.1-flash', HOLD = 2, COOL = 1500;
 const baseCfg = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, night_opencode_enabled: false, retry_waits_ms: [20], fallback_cooldown_ms: COOL, key_pool_file: keysFile, ...adminConfig(),   // 夜间规则关着（2026-12-16h 起默认开着）
   model_upstreams: { opencode: { base_url: base + '/go', models: [flash], key_pool_file: goKeys } }, log_file: path.join(dir, 'proxy.log') };
 const cfgFile = path.join(dir, 'relay-proxy.config.json');
-copyBuild(dir);
+copyBuild(dir, { from: FROM });
 let child, n = 0;
 const eq = (a, b, what) => { n++; assert.deepEqual(a, b, what); };
 const health = async () => (await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } })).json();
@@ -147,8 +150,8 @@ try {
   // ---- 7. session-sticky（默认策略）：带会话的 Claude Code 请求一直用它第一次用到的那把 key；不同会话按组权重分配；那把 key 被限流就换一把并一直用新的（计划 R01 / R02） ----
   await stop(); await start(baseCfg);
   limited.clear();
-  const sendS = async session => {
-    const res = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'x-api-key': 'client', 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'x-claude-code-session-id': session }, body: JSON.stringify({ model: 'glm-5.4', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }) });
+  const sendS = async (session, model = 'glm-5.4') => {
+    const res = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'x-api-key': 'client', 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'x-claude-code-session-id': session }, body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }) });
     await res.text();
     return res.headers.get('x-relay-proxy-key');
   };
@@ -170,6 +173,29 @@ try {
   const untouched = sess.filter(s => firstKey[sess.indexOf(s)] !== victim).slice(0, 8), others = [];
   for (const s of untouched) others.push(await sendS(s));   // 没绑在被限流那把 key 上的会话
   eq(others.every((k, i) => k === firstKey[sess.indexOf(untouched[i])]), true, '7f 别的会话（没绑在那把 key 上的）不受影响：还是各自原来那把 key');
+
+  // ---- 8. 最小时长（sticky）+ 会话：会话绑定不把 key 钉死（2026-12-22a；17a 起的回归是 sticky 下带会话的请求也一直用它第一次那把 key，key_hold_seconds 到了也不换） ----
+  await stop(); await start({ ...baseCfg, key_pick: 'sticky', key_hold_seconds: HOLD });
+  limited.clear();
+  const s8 = '11111111-0000-4000-8000-000000000001', t8 = Date.now(), k8 = [];
+  for (let i = 0; i < 4; i++) k8.push(await sendS(s8));   // 同一个会话连发 4 条
+  eq(k8, [K(1), K(3), K(1), K(3)], '8a sticky 下带会话的请求和第 2 节不带会话的一样：每条请求先按组权重挑组（a / b 交替），用那个组此刻盯着的那把 key（不认会话绑定）');
+  await delay(Math.max(0, t8 + HOLD * 1000 + 250 - Date.now()));
+  const k8b = [];
+  for (let i = 0; i < 4; i++) k8b.push(await sendS(s8));
+  eq(k8b, [K(2), K(4), K(2), K(4)], '8b 用满 key_hold_seconds：同一个会话接下来的请求就换到各组的下一把（#2 / #4）');
+  const st8 = (await health()).keyPool;
+  eq([st8.pick, st8.holdSeconds, st8.sticky.a.key, st8.sticky.b.key], ['sticky', HOLD, K(2), K(4)], '8c 健康检查：pick = sticky，a 组改盯 #2、b 组改盯 #4');
+  okLog('组 a：key #1(…0001) 用满', '8d 换 key 时日志里写明是哪个组、用满了几秒、换到了谁');
+  const tf0 = Date.now(), f8 = [];
+  for (let i = 0; i < 2; i++) f8.push(await sendS(s8, flash));   // OpenCode 那个池子（一个组两个 key）同样不认会话绑定
+  await delay(Math.max(0, tf0 + HOLD * 1000 + 250 - Date.now()));
+  f8.push(await sendS(s8, flash));
+  eq(f8, [K(1), K(1), K(2)], '8e 别的上游的池子同样生效：同一个会话的 Flash 请求先都用 #1，用满 2 秒换成 #2');
+  await reload({ ...baseCfg });                                 // 热加载回 session-sticky：会话绑定重新作数
+  const k8c = [];
+  for (let i = 0; i < 10; i++) k8c.push(await sendS(s8));
+  eq([uniq(k8c), k8c[0] === k8b[3]], [[k8b[3]], true], '8f 热加载回会话粘住：这个会话接着用它最后一次成功的那把（#4），之后 10 条都是它');
   console.log(`PASS ${n} checks（sticky / session-sticky key 策略）`);
 } catch (e) {
   console.error('FAIL ' + (e && e.message ? e.message.split('\n').slice(0, 14).join('\n') : e));
