@@ -32,6 +32,12 @@ function CheckStage($dir, $want16) {
   } catch { return @($false, 'manifest unreadable') }
 }
 
+function InFlightText($j, $text) {   # 2026-12-22: inFlight = requests in flight on ALL upstreams (top-level inFlight), then each upstream's own. Before: the first "inFlight" in the JSON, which is the first upstream's
+  if ($j -and $j.PSObject.Properties['inFlight']) { $per = @($j.upstreams | Where-Object { $_.PSObject.Properties['inFlight'] } | ForEach-Object { [string]$_.name + ':' + [string]$_.inFlight }) -join ','; if ($per) { return [string]$j.inFlight + ' (' + $per + ')' }; return [string]$j.inFlight }
+  if ($text -match '"inFlight":(\d+)') { return $Matches[1] }
+  return '?'
+}
+
 $chk = CheckStage $d '__SH__'
 $ok = [bool]$chk[0]; $why = [string]$chk[1]
 "SYNC script=$hs ok=$ok build=$why staged_config_new=$(Test-Path "$d\relay-proxy.config.json.new")"
@@ -41,9 +47,20 @@ $cred = @(Get-Content "$kd\recent-page-password.txt" -Encoding UTF8)
 $pw = ($cred[3] -replace '^[^A-Za-z0-9]+', '').Trim()
 $u = [string]$c.recent_page_user
 $h = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''
-"LIVE_BEFORE build=" + $(if ($h -match '"build":"([^"]+)"') { $Matches[1] } else { '?' }) + " inFlight=" + $(if ($h -match '"inFlight":(\d+)') { $Matches[1] } else { '?' }) + " usage=" + $(if ($h -match '"usage":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " keys=" + @(([regex]::Matches($h, '"label":"#\d+') ).Count)
-$n = 0; $h2 = $h; while ($h2 -match '"inFlight":[1-9]' -and $n -lt 1000) { Start-Sleep -Milliseconds 500; $h2 = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''; $n++ }
-"QUIET waitedPolls=$n inFlight=" + $(if ($h2 -match '"inFlight":(\d+)') { $Matches[1] } else { '?' }) + $(if ($h2 -match '"inFlight":[1-9]') { '  (still busy after 8 min: switching anyway, ~6s, interrupted requests are retried by clients)' } else { '' })
+$hj = $null; try { $hj = $h | ConvertFrom-Json } catch { $hj = $null }
+"LIVE_BEFORE build=" + $(if ($h -match '"build":"([^"]+)"') { $Matches[1] } else { '?' }) + " inFlight=" + (InFlightText $hj $h) + " usage=" + $(if ($h -match '"usage":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " keys=" + @(([regex]::Matches($h, '"label":"#\d+') ).Count)
+# QUIET (2026-12-22): wait only while the requests that were already in flight are finishing. A recent record whose request STARTED after the wait began
+# means clients are still sending, so no quiet moment is coming: 5 s after the first such record, switch (clients retry interrupted requests). Cap: 1000 polls x 500 ms.
+$q0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $n = 0; $newAt = 0; $h2 = $h
+while ($n -lt 1000 -and ($h2 -match '"inFlight":[1-9]') -and ($newAt -eq 0 -or ([DateTime]::UtcNow.Ticks - $newAt) -lt 50000000)) {
+  Start-Sleep -Milliseconds 500
+  $h2 = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''
+  $n++
+  if ($newAt -eq 0) { $pj = $null; try { $pj = ((& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" "http://127.0.0.1:6016/__relay_proxy_recent?json=1") -join '') | ConvertFrom-Json } catch { $pj = $null }; foreach ($r in @($pj.recent)) { if (([long]$r.at - [long]$r.ms) -gt $q0) { $newAt = [DateTime]::UtcNow.Ticks; break } } }
+}
+
+$hj2 = $null; try { $hj2 = $h2 | ConvertFrom-Json } catch { $hj2 = $null }
+"QUIET waitedPolls=$n inFlight=" + (InFlightText $hj2 $h2) + $(if ($h2 -match '"inFlight":[1-9]') { $(if ($newAt -ne 0) { '  (clients still sending: switched 5 s after the first request that started during the wait, ~6s, interrupted requests are retried by clients)' } else { '  (still busy after 8 min: switching anyway, ~6s, interrupted requests are retried by clients)' }) } else { '' })
 # SAVE (2026-12-17a): state-changing admin actions are POST only, with Basic auth (GET ?save=1 -> 405). Older builds (16d..16h) took GET ?save=1
 # from localhost without auth -> fallback keeps the first switch to this build able to save too.
 $s = (& curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -X POST -w "`n__STATUS__%{http_code}" "http://127.0.0.1:6016/__relay_proxy_recent?save=1") -join "`n"

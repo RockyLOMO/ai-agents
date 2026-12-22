@@ -8,7 +8,7 @@
 |---|---|---|
 | `deploy_anzhi.ps1` | 一键部署脚本（`-Action Deploy\|Status\|Stage\|Rehearsal\|Switch\|PostSync\|Verify`，支持 `-OpenGroupDZero`）：封装 SSH `-EncodedCommand` / `scp` / 备份旧版（含多文件 `core/` 与 `manifest.json`） / `start_detached.ps1` 彩排与切换 / 同步 `Install-RelayProxyTask.ps1` 与 `README.md` / 在线验收 | 每次发版到 AnZhi-PC |
 | `gen_switch.mjs` + `switch-pre.tpl.ps1` + `switch-guard.tpl.ps1` | 生成某一次发布**实际执行**的切换脚本：`deploy-switch.tpl.ps1` 原文（填好 `__SH__`）+ 插在 Stop 之前的预检 + 接在 `DONE` 之后的守卫。已兼容从单文件（`16h`）或多文件（`17a+`）升级 | 每次切换 |
-| `guardtest.mjs` | 在本机沙箱里把生成的切换脚本真跑一遍（Stop / 换文件 / Start，PowerShell 5.1 `-File`，和线上同一种跑法），五种情形：预检中止、正常切换、新 build 起不来 → 自动回滚、起来的不是预期 build → 自动回滚、用手动回滚脚本回到旧 build | 改了模板 / 预检 / 守卫之后，以及每次切换之前 |
+| `guardtest.mjs` | 在本机沙箱里把生成的切换脚本真跑一遍（Stop / 换文件 / Start，PowerShell 5.1 `-File`，和线上同一种跑法），六种情形：预检中止、正常切换、新 build 起不来 → 自动回滚、起来的不是预期 build → 自动回滚、用手动回滚脚本回到旧 build、切换前等在途归零的两条路（只剩在途的请求 → 等它做完；等待中又有新请求进来 → 第一条出现 5 秒后照切） | 改了模板 / 预检 / 守卫之后，以及每次切换之前 |
 | `start_detached.ps1` | 在 AnZhi-PC 上把一个脚本放进独立的隐藏 PowerShell 跑，stdout / stderr 落成文件，不依赖 SSH 会话的管道；可以顺手等它结束 | 彩排、切换、迁移预检，凡是长的或会改东西的远端脚本 |
 | `../builds/deploy-2026-12-17f/` | 这一次发布用过的一次性脚本：配置最小合并（`c1c_patch.ps1`）、状态迁移预检（`c5_mig.ps1`）、手动回滚（`rollback-to-16h.ps1`）、切换参数（`switch_params.json`） | 留档；下次发布照着改 |
 
@@ -37,4 +37,5 @@ ssh … AnZhi@cloud.f-li.cn "powershell.exe -NoProfile -NonInteractive -Executio
 - **经 stdin 喂的脚本（`-Command -`）里 `throw` / 终止性错误只结束当前这一行**，下一行照跑：2026-12-18 配置补丁的校验因此没能拦住写入（写进去一份无效 JSON，两分钟后从备份恢复，线上进程一直用旧快照）。带"不对就不做"逻辑的脚本一律 `-File`，校验放在写之前的同一条语句里，或者用 `exit`。
 - **整份彩排模板经 stdin 跑到第 102 行之后卡死**（远端 PowerShell 在等输入，一个字节都没回来，TCP 连接还是 Established；原因没查明）。同一份脚本用 `start_detached.ps1` 以 `-File` 跑 30 秒完事。长脚本都走它。
 - 沙箱试跑里，代理刚重启过的时候测试程序自己连接池里的 keep-alive 连接已经死了，POST 在它上面会 `ECONNRESET`（GET 会自己换连接重试）：等 300 ms 再试一次就好，不是被测对象的问题。
-- **切换前等「在途归零」会白等满 8 分钟**（2026-12-22 发 22a 时发现，**模板还没改**）：`deploy-switch.tpl.ps1` 第 45 行用 `"inFlight":[1-9]` 判断还有没有在途请求，而健康检查 JSON 里除了顶层那一个，每个上游各有一个 `inFlight`（`upstreams[].inFlight`）—— OpenCode 上游有一条长流在跑就一直命中，全局在途早就归零也要等到上限（`QUIET waitedPolls=1000 … (still busy after 8 min: switching anyway)`）。那次流程一共 10.5 分钟，8 分钟是这一步，到点了照样带着 2 条在途切。改法是只看顶层那一个（`ConvertFrom-Json` 之后取 `.inFlight`）；改模板之后要跑 `guardtest.mjs` / `tplcheck.mjs`，所以没有顺手改。
+- **切换前等「在途归零」的规则**（2026-12-22 改）：只在「已经在途的请求正在做完」的时候等。每 500 ms 看一次健康检查里全部上游加起来的在途数，归零就往下走；等的过程中，页面 JSON 的最近记录里只要出现一条**在等待开始之后才开始**的请求（记录的 `at - ms` 晚于等待开始的时刻），说明客户端还在不停地发、等不到空闲 —— 第一条这样的记录出现 5 秒后就不再等，照切（`QUIET` 那行写 `clients still sending`，被打断的请求客户端会重试）。一直只有旧请求在做的话最多等 1000 次 × 500 ms（到顶也是照切）。`LIVE_BEFORE` / `QUIET` 两行的 `inFlight=` 现在是全部上游加起来那一个，括号里是每个上游自己的数 —— 以前取的是 JSON 里第一个，也就是第一个上游的。
+- **起因（2026-12-22 发 22a 时）**：切换前白等了 8 分钟 —— OpenCode 上一直有一个会话在跑，在途数一直是 1–2，等到上限还是带着在途切的。当时把原因说错了（以为模板匹配到了别的字段、全局在途是 0）：那两行里的 `inFlight=0` 只是 New API 那个上游的数。新规则下这种情况等第一条新请求出现后 5 秒就切。回归：`tplcheck.mjs` 的 `Q1` / `Q1b` / `Q1c` / `Q2` / `Q2b`，`guardtest.mjs` 的情形 5。

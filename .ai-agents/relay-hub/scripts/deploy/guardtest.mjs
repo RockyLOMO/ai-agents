@@ -2,6 +2,7 @@
 // 全是假的：上游是本文件的假上游，key / 口令都是假的；沙箱里的 Install-RelayProxyTask.ps1 是替身，只管本沙箱目录那一个 node 进程（按入口文件的完整路径匹配命令行）。
 // 五种情形：0 备份缺失 -> 停之前中止（线上进程不动）；1 正常切到新 build；2 新 build 起不来 -> 同一份脚本里自动回滚到旧 build；
 //          3 起来的还是旧 build -> 自动回滚；4 切换成功以后用手动回滚脚本回到旧 build（先不带 -Confirm，再真的回滚）。
+//          5 切换前等「在途归零」（2026-12-22）：5A 只剩已经在途的请求 -> 等它做完；5B 等的过程中又有新请求进来 -> 第一条新请求出现 5 秒后就不等了（各占一个沙箱）。
 // 2026-12-18 发布 17f 之前写的，第一次跑就抓到回滚里的一个 PowerShell 坑（逗号比 + 先算，@('a', 'b' + $tag) 不是一对）。
 // 用法（Bash 工具，带 NO_PROXY=127.0.0.1,localhost）：
 //   node guardtest.mjs <scripts 目录> <开发母本目录> <旧 build 单文件快照> <输出根目录> [只跑的情形号] [手动回滚脚本的路径]
@@ -14,7 +15,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { genSwitch } from './gen_switch.mjs';
@@ -52,10 +53,11 @@ fs.mkdirSync(outRoot, { recursive: true });
 for (const k of Object.keys(process.env)) if (/proxy/i.test(k)) delete process.env[k];
 const mock = http.createServer(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) { req.resume(); res.end('{}'); return; }
-  for await (const c of req) { /* drain */ }
+  let body = ''; for await (const c of req) body += c;   // drain（顺带留下请求体：情形 5 按 model 里的 hold-<毫秒> 决定这条 SSE 拖多久）
+  const hold = /"model"\s*:\s*"hold-(\d+)"/.exec(body), wait = hold ? Math.min(60000, Number(hold[1])) : 120;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
-  setTimeout(() => { res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 40 } })}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`); res.end(); }, 120);
+  setTimeout(() => { res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 40 } })}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`); res.end(); }, wait);   // hold-N：先回 message_start，拖满 N 毫秒才结束（这段时间它算在途）
 }).listen(0, '127.0.0.1');
 await new Promise(r => mock.on('listening', r));
 const mockBase = 'http://127.0.0.1:' + mock.address().port;
@@ -105,17 +107,27 @@ async function startLive(sbx) {
   check('老 build（16h）经替身安装脚本起在沙箱端口上', a.status === 0 && !!h, `status=${a.status} build=${h ? h.build : 'none'} ${(a.stderr || '').slice(0, 120)}`);
   return h;
 }
-function genAndRun(sbx, sh) {
+function genScript(sbx, sh) {
   const text = genSwitch({ template, pre, guard, sh, bk: sbx.bk, wantBuild: WANT, oldBuild: OLD, oldHash: OLD_HASH, d: sbx.d, kd: sbx.kd, port: String(PORT) });
   fs.writeFileSync(sbx.sw, text, 'utf8');
   const parse = ps(['-NoProfile', '-Command', `$e = $null; $t = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('${sbx.sw.replace(/'/g, "''")}', [ref]$t, [ref]$e); "parseErrors=$(@($e).Count)"`]);
   check('生成的脚本能被 PowerShell 解析（0 个语法错误）', /parseErrors=0/.test(parse.stdout), parse.stdout.trim());
-  const r = ps(['-File', sbx.sw]);
+}
+function reportRun(r) {
   const out = r.stdout + r.stderr;
   const pick = re => (out.match(re) || [''])[0];
   console.log(out.split(/\r?\n/).filter(l => /^(SYNC|LIVE_BEFORE|QUIET|SAVE_BEFORE_STOP|SEED|STATE_BACKUP|PRECHECK|STOP:|MOVED|START:|switch took|LIVE_AFTER|LOCAL_PAGE|GUARD|RB-|ROLLBACK|SWITCH_END)/.test(l)).map(l => '    ' + l.slice(0, 260)).join('\n'));
+  if (!/SWITCH_END/.test(out)) console.log(out.split(/\r?\n/).slice(-12).map(l => '    ! ' + l.slice(0, 220)).join('\n'));   // 没有结束标记：把最后几行原样打出来（多半是报错）
   return { out, code: r.status, pick };
 }
+function genAndRun(sbx, sh) { genScript(sbx, sh); return reportRun(ps(['-File', sbx.sw])); }
+// 情形 5B 要在脚本运行的中途从外面发请求：非阻塞地起 powershell.exe（跑法同 ps：5.1、-File），收齐输出再 resolve
+const psAsync = args => new Promise((resolve, reject) => {
+  const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { windowsHide: true, env: { ...process.env, RELAY_TEST_NODE: process.execPath } });
+  let stdout = '', stderr = ''; c.stdout.setEncoding('utf8'); c.stderr.setEncoding('utf8');
+  c.stdout.on('data', d => { stdout += d; }); c.stderr.on('data', d => { stderr += d; });
+  c.on('error', reject); c.on('close', status => resolve({ status, stdout, stderr }));
+});
 
 try {
   if (!only || only === '0') {
@@ -227,6 +239,42 @@ try {
     const st = await call('glm-5.4');
     check('4h 旧 build 读回切换前的状态，请求照常', !!h && h.pid !== before.pid && h.persist && h.persist.loadedBuild === OLD && h.recent && h.recent.count === 3 && st === 200, h ? `call=${st} ` +  `recent=${h.recent && h.recent.count} loadedBuild=${h.persist && h.persist.loadedBuild}` : 'no health');
     endCase(made[made.length - 1]);
+  }
+
+  if (!only || only === '5') {
+    console.log('=== 情形 5：切换前等「在途归零」（2026-12-22）—— 5A 只剩已经在途的请求：等它做完；5B 等的过程中又有新请求进来：第一条新请求出现 5 秒后就不等了');
+    const bk = s => { fs.copyFileSync(path.join(s.d, 'relay-retry-proxy.mjs'), path.join(s.bk, 'relay-retry-proxy.mjs')); fs.copyFileSync(s.cfg, path.join(s.bk, 'relay-proxy.config.json')); };
+    const polls = r => Number((r.out.match(/QUIET waitedPolls=(\d+) inFlight=(\d+)/) || [])[1]), left = r => (r.out.match(/QUIET waitedPolls=\d+ inFlight=(\d+)/) || [])[1];
+    {   // 5A：等待开始时在途的那条请求（hold-5000）做完之前没有新请求 -> 等到它做完（没有等到上限、没有「switching anyway」）
+      const s = mkSandbox('c5a'); made.push(s);
+      await startLive(s);
+      await call('glm-5.4'); await call('glm-5.4');
+      bk(s);
+      genScript(s, stage(s, 'new'));
+      // 这里必须用 psAsync：spawnSync 会把本进程的事件循环卡住，假上游那个「拖 N 毫秒再结束」的定时器就永远到不了点，在途的请求做不完
+      const held = call('hold-5000').catch(() => 0); await delay(500);
+      const r = reportRun(await psAsync(['-File', s.sw]));
+      check('5a 只有一条 5 秒的在途请求、之后没有新请求：等到它做完再切（waitedPolls 4 ~ 16，结束时 inFlight=0），没有 switching anyway', /SWITCH_END ok/.test(r.out) && polls(r) >= 4 && polls(r) <= 16 && left(r) === '0' && !/switching anyway|clients still sending/.test(r.out), r.pick(/QUIET[^\r\n]{0,140}/));
+      check('5b LIVE_BEFORE 的 inFlight 是全部上游加起来那一个（= 1，等的那条），不是第一个上游的', /LIVE_BEFORE build=2026-12-16h inFlight=1(?: |$)/.test(r.out), r.pick(/LIVE_BEFORE[^\r\n]{0,90}/));
+      const heldStatus = await held;
+      check('5c 那条在途的请求在切换之前做完了（200），切换以后是新 build 在跑、请求照常（200）', heldStatus === 200 && !!await waitBuild(WANT) && await call('glm-5.4') === 200, 'held=' + heldStatus);
+      endCase(made[made.length - 1]);
+    }
+    {   // 5B：等一条 60 秒的在途请求时，外面又来了两条新请求 -> 第一条新请求出现 5 秒后就不等了，照切（客户端会重试被打断的那条）
+      const s = mkSandbox('c5b'); made.push(s);
+      await startLive(s);
+      await call('glm-5.4');
+      bk(s);
+      genScript(s, stage(s, 'new'));
+      const held = call('hold-60000').catch(() => 0); await delay(500);
+      const t0 = Date.now(), run = psAsync(['-File', s.sw]);
+      await delay(1500); const a1 = await call('glm-5.4'); await delay(600); const a2 = await call('glm-5.4');
+      const r = reportRun(await run); const took = (Date.now() - t0) / 1000;
+      check('5d 等一条 60 秒的在途请求时又有新请求进来：第一条新请求出现 5 秒后就不等了（waitedPolls 6 ~ 20），写明 clients still sending、没有等到上限；切换成功', a1 === 200 && a2 === 200 && /SWITCH_END ok/.test(r.out) && polls(r) >= 6 && polls(r) <= 20 && left(r) === '1' && /clients still sending/.test(r.out) && !(/still busy after 8 min/.test(r.out)), r.pick(/QUIET[^\r\n]{0,170}/) + ` | script took ${took}s`);
+      const heldStatus = await held;
+      check('5e 那条 60 秒的请求被切换打断（不是 200），新 build 起来以后请求照常（200）', heldStatus !== 200 && await call('glm-5.4') === 200, 'held=' + heldStatus);
+      endCase(made[made.length - 1]);
+    }
   }
 } catch (e) { fail++; console.log('HARNESS ERROR: ' + ((e && e.stack) || e) + (e && e.cause ? ' cause=' + (e.cause.code || e.cause.message || e.cause) : '')); } finally {
   for (const s of made) endCase(s);

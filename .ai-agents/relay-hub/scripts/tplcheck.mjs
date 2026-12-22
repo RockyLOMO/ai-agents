@@ -43,10 +43,11 @@ function activateStaged(toDir) {   // 换文件那几步（切换模板里被滤
 let probes = 0;                                            // 带 x-relay-proxy-probe 头的请求数（代理在读 key 的中转分组和模型清单）；夜里（规则生效）必须是 0
 const mock = http.createServer(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) { probes++; req.resume(); res.end('{}'); return; }
-  for await (const c of req) { /* drain */ }
+  let body = ''; for await (const c of req) body += c;   // drain（顺带留下请求体：Q 段按 model 里的 hold-<毫秒> 决定这条 SSE 拖多久）
+  const hold = /"model"\s*:\s*"hold-(\d+)"/.exec(body), wait = hold ? Math.min(60000, Number(hold[1])) : 120;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
-  setTimeout(() => { res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 40 } })}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`); res.end(); }, 120);   // 流式、生成 ≥ 50ms：记输出速率
+  setTimeout(() => { res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 40 } })}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`); res.end(); }, wait);   // 流式、生成 ≥ 50ms：记输出速率
 }).listen(0, '127.0.0.1');
 await new Promise(r => mock.on('listening', r));
 const base = 'http://127.0.0.1:' + mock.address().port;
@@ -121,6 +122,26 @@ try {
   const d = await ps51(switchText);
   console.log('--- switch template with key_pick=sticky:\n' + d.out.split(/\r?\n/).filter(l => /^(LIVE_AFTER)/.test(l)).map(l => l.slice(0, 400)).join('\n'));
   check(`D1 LIVE_AFTER：keyPick=sticky/300s，sticky={组:{key,since,leftS}}（只有组 a 盯住的那个 key 的标签，不含 key 本身）`, d.code === 0 && new RegExp(`LIVE_AFTER build=${BUILD} .*keyPick=sticky/300s sticky=\\{"a":\\{"key":"#\\d+\\(\\*[0-9A-Za-z]{4}\\)","since":"\\d{4}-\\d\\d-\\d\\dT[^"]+","leftS":\\d+\\}\\}`).test(d.out) && !d.out.includes('main-1234'), (d.out.match(/keyPick=\S+/) || ['?'])[0] + ' ' + (d.out.match(/sticky=\{.*\}/) || ['?'])[0].slice(0, 120));
+
+  // ---- Q（2026-12-22）：切换模板等「在途归零」的两条路。假上游对 model 是 hold-<毫秒> 的请求：立刻回 message_start，拖满那么多毫秒才结束（这段时间它算在途）。
+  // 等待开始时在途的那条请求做完之前没有新请求 → 等它做完；等待中又有请求开始 → 第一条这样的请求出现 5 秒后就不等了（线上一直有会话在跑，等不到空闲）。
+  const send = model => fetch(`http://127.0.0.1:47613/v1/messages`, { method: 'POST', headers: { authorization: 'Bearer client', 'content-type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }) }).then(r => r.text()).then(() => 200, () => 0);
+  const quietLine = out => (out.match(/QUIET waitedPolls=(\d+) inFlight=(\d+)((?: \([^)\s]*\))?)[^\r\n]*/) || []).slice(1);   // 轮询数、全部上游的在途数、括号里每个上游的数
+  const holdA = send('hold-9000'); await delay(500);
+  const qa = await ps51(switchText);
+  console.log('--- switch template, Q1 (only a request that was already in flight):\n' + qa.out.split(/\r?\n/).filter(l => /^(LIVE_BEFORE|QUIET)/.test(l)).map(l => '    ' + l.slice(0, 260)).join('\n'));
+  const [pollsA, numA, perA] = quietLine(qa.out);
+  check('Q1 等待开始时只有一条在途的请求（9 秒）、之后没有新请求：等到它做完才往下走（waitedPolls 9 ~ 20，结束时 inFlight=0），没有 switching anyway', qa.code === 0 && pollsA >= 9 && pollsA <= 20 && numA === '0' && perA === ' (new-api:0)' && !/switching anyway|clients still sending/.test(qa.out), `waitedPolls=${pollsA} inFlight=${numA}${perA}`);
+  check('Q1b LIVE_BEFORE 的 inFlight 是全部上游加起来那一个，后面括号里是每个上游自己的数（以前取的是 JSON 里第一个，也就是第一个上游的）', /LIVE_BEFORE build=[^\r\n]*? inFlight=1 \([^)\s]*:[^)\s]*\)/.test(qa.out), (qa.out.match(/LIVE_BEFORE[^\r\n]*/) || ['no LIVE_BEFORE line'])[0].slice(0, 90));
+  check('Q1c 那条在途的请求做完了（200）', await holdA === 200);
+  const arrivals = [1500, 3000].map(ms => new Promise(r => setTimeout(() => send('glm-5.4').then(r), ms)));   // 模板开始后约 1 秒、2.5 秒各来一条新请求
+  const holdB = send('hold-30000'); await delay(500);
+  const qbT = Date.now(), qb = await ps51(switchText), qbMs = Date.now() - qbT;
+  const arrivalStatus = await Promise.all(arrivals);
+  console.log('--- switch template, Q2 (new requests keep arriving while waiting):\n' + qb.out.split(/\r?\n/).filter(l => /^(LIVE_BEFORE|QUIET)/.test(l)).map(l => '    ' + l.slice(0, 300)).join('\n'));
+  const [pollsB, numB, perB] = quietLine(qb.out);
+  check('Q2 等待开始时有一条在途的长请求（30 秒）、等待中又有两条新请求进来：第一条新请求出现 5 秒后就不等了（waitedPolls 6 ~ 18，整份模板不超过 15 秒），写明 clients still sending、没有等到上限；那条长请求还在途', qb.code === 0 && pollsB >= 6 && pollsB <= 18 && qbMs < 15000 && numB === '1' && perB === ' (new-api:1)' && /clients still sending/.test(qb.out) && !/still busy after 8 min/.test(qb.out), `waitedPolls=${pollsB} inFlight=${numB}${perB} templateTook=${qbMs}ms`);
+  check('Q2b 那两条新请求自己都做完了（200）', arrivalStatus.length === 2 && arrivalStatus.every(s => s === 200), 'status=' + arrivalStatus.join(','));
   await stop();
 
   // ---- 彩排模板的几段：PERSIST（存盘 → 强杀 → 重启 → 核对）、FORCE、NIGHT / SETTINGS / NOTE（目录名必须是 rehearsal，模板按命令行找进程）----
