@@ -291,6 +291,40 @@ try {
       assert.deepEqual([r7g2.status, fx.seq()], [200, ['go/' + GF_B]], '19b-C-07d GLM 工具循环续接自己的免费绑定 B（三个 requested 状态互相隔离）');
     } finally { await fx.close(); }
   }
+  // ---- 2026-12-22e：调用 tab 和会话 tab 的模型名右边显示思考级别（纯展示：客户端 effort 与网关强制 effort） ----
+  {
+    const eSid = randomUUID(), e12 = sha12(eSid);
+    const rawMsg = async extra => {
+      const r = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'user-agent': 'claude-cli/2.1.347 (external, sdk-cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': eSid }, body: JSON.stringify({ model: glm, messages: fresh, max_tokens: 16, ...extra }) });
+      assert.equal(r.status, 200, 'rawMsg HTTP ' + r.status); await r.text(); await delay(30);
+    };
+    const trRow = (pane, cls, sidText) => (pane.match(cls) || []).find(h => h.includes(sidText)) || '';
+    await rawMsg({ output_config: { effort: 'max' } });
+    const j1 = await state(), rec1 = j1.recent.find(r => r.session === e12), ses1 = j1.sessions.find(s => s.id === e12);
+    const rPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, sPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
+    const myR = trRow(rPane, /<tr class="r"[\s\S]*?<\/tr>/g, e12), myS = trRow(sPane, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
+    assert.equal(rec1.effort, 'max'); assert.ok(!('effortForced' in rec1)); assert.equal(ses1.effort, 'max');
+    assert.ok(myR.includes('<span class="ef" title="本次请求的思考级别（output_config.effort）">max</span>') && myR.indexOf('class="mn"') < myR.indexOf('class="ef"'), '调用 tab 模型名右边有客户端思考 max 标签（非高亮）：' + myR.slice(0, 400));
+    assert.ok(myS.includes('<span class="ef" title="最近一次请求的思考级别（客户端 output_config.effort）">max</span>'), '会话 tab 模型名右边有思考 max 标签：' + myS.slice(0, 400));
+    // 设会话强制思考 low（模型不动）：还没发新请求，会话 tab 模型右边立刻变成高亮的强制 low
+    const j0 = await state(), curAs = j0.sessions.find(s => s.id === e12).model;
+    const fp = await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: curAs, effort: 'low' }) });
+    assert.equal(fp.status, 200);
+    const sPane2 = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane, myS2 = trRow(sPane2, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
+    assert.ok(myS2.includes('<span class="ef on" title="会话强制思考级别">low</span>'), '强制后会话 tab 立即显示高亮 low：' + myS2.slice(0, 400));
+    // 客户端发 max + disabled，被网关强制改成 low + adaptive 发上游；调用 tab 记 low 且高亮
+    await rawMsg({ output_config: { effort: 'max' }, thinking: { type: 'disabled' } });
+    assert.equal(hits.at(-1).body.output_config.effort, 'low'); assert.equal(hits.at(-1).body.thinking.type, 'adaptive');
+    const j2 = await state(), rPane2 = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, myR2 = trRow(rPane2, /<tr class="r"[\s\S]*?<\/tr>/g, e12);
+    assert.ok(j2.recent[0].effort === 'low' && j2.recent[0].effortForced === true && myR2.includes('<span class="ef on" title="会话强制思考级别">low</span>'), '调用 tab 强制后显示高亮 low：' + myR2.slice(0, 400));
+    // 无 output_config 的请求：不显示标签、JSON 不带 effort 键
+    const eNo = randomUUID();
+    const rNo = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'user-agent': 'claude-cli/2.1.347 (external, sdk-cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': eNo }, body: JSON.stringify({ model: glm, messages: fresh, max_tokens: 16 }) });
+    assert.equal(rNo.status, 200); await rNo.text(); await delay(30);
+    const j3 = await state();
+    assert.ok(!('effort' in j3.recent[0]) && !('effort' in j3.sessions.find(s => s.id === sha12(eNo))), '请求里没有 effort 时不生成空标签 / 空字段');
+    await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: '' }) });
+  }
   console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota in peak: GLM → Kimi by the ordinary chain (no Flash retreat, 2026-12-17b; Kimi takeover recorded on the same session) + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');
 } catch (e) { failed = true; throw e; }                                    // 没过时留着目录看日志
 finally { await stop(); await mock.close(); if (failed) console.error('sandbox: ' + sb.dir); else sb.rm(); }

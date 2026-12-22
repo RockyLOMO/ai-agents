@@ -716,6 +716,8 @@ try {
   const rc = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, key: 'main-secret-1234', err: 'sk-1234567890abcdef leaked', reason: 'x'.repeat(100), outcome: 'weird', extra: 'nope', session: 'abcdef1234567890' });
   eq([rc.key, rc.err, rc.reason.length, rc.outcome, rc.extra, rc.session], ['#1(…1234)', 'sk-*** leaked', 60, '', undefined, 'abcdef123456'], 'F8 recentOf：只取认识的字段、脱敏、截断，不认识的 outcome → 空串');
   eq([telR.recentOf(null), telR.recentOf({ model: 'x' })], [null, null], 'F8b 不像一条记录的项 → null');
+  { const rE = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, effort: 'low', effortForced: true }); eq([rE.effort, rE.effortForced], ['low', true], 'F8c recentOf 认合法的思考级别标签（2026-12-22e）'); }
+  { const rB = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, effort: 'turbo', effortForced: true }); eq(['effort' in rB, 'effortForced' in rB], [false, false], 'F8d recentOf 丢弃非法思考级别（不带 effortForced 孤儿字段）'); }
   const s0 = tel.slot(S1), sNext = tel.slot(S1 + 600e3), sBack = tel.slot(S1 + 144 * 600e3);
   eq([sNext, sBack, tel.useByModel.get(GLM)[sBack]], [(s0 + 1) % TE.USE_N, s0, 0], 'F9 slot：换到新的 10 分钟桶时同一槽位清零（144 个桶绕一圈后回到同一格）');
   // ================= G ProviderAdapter =================
@@ -764,6 +766,7 @@ try {
   eq(cls(429, '{"error":{"message":"quota exceeded"}}').kind, 'pass', 'G8d 429 没配额度的报文 → 原样交回');
   eq(cls(429, '{"error":{"message":"quota exceeded"}}', { peakGlm: true }).kind, 'model-quota', 'G8e 时段分流到 GLM 的会话：GLM 上的额度类 429 → model-quota');
   eq(cls(400, 'bad').kind, 'pass', 'G8f 400 → pass');
+  eq([PA.bodyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'x' }], thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, stream: true }))), PA.bodyEffort(Buffer.from('{"output_config":{"format":{"type":"json_schema"},"effort":"max"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"turbo"}}')), PA.bodyEffort(Buffer.from('{"model":"glm-5.4"}')), PA.bodyEffort(Buffer.from('{"other":{"effort":"high"}}')), PA.bodyEffort(null)], ['low', 'max', '', '', '', ''], 'G12 bodyEffort（2026-12-22e）：只读 output_config.effort 四档，无 output_config / 非法值 / 别的字段里的 effort 一律空串');
   // 2026-12-22c：429 并发数限流（kimi-k3.2-flash "concurrent request limit"）→ concurrent（换 key / 退避重试），不走 key-limit / model-quota / pass
   const KC = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: 202612220924576234016968268d9d6zarYzxGN)";
   c = cls(429, JSON.stringify({ error: { message: KC, type: 'rate_limit_error' } }));
@@ -1018,7 +1021,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-22d', '2026-12-22d'], 'J2b buildOf 从入口读出当前版本号（2026-12-22d）');
+  eq([buildOf(), buildIdEntry], ['2026-12-22e', '2026-12-22e'], 'J2b buildOf 从入口读出当前版本号（2026-12-22e）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

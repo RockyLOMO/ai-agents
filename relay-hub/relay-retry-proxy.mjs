@@ -220,6 +220,8 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-22e（纯展示：模型名右边显示思考级别）：「调用」tab 每条记录的模型名右边加一个小标签显示这次请求的思考级别（会话强制的用强制的值并高亮，没强制的读客户端 output_config.effort）；
+// 「会话」tab 模型名右边也显示（优先当前强制思考，否则最近一次请求的思考级别）。只在请求结束时用 Buffer.lastIndexOf 读一次，不在热路径解析整份 JSON。不改路由 / 重试 / 选 key。
 // 2026-12-22d（403 并发限流也跨中转分组立即换 key）：线上 18:40 实测发现 new-api 对 kimi 并发限流有时回的是 HTTP 403（正文同样是 "concurrent request limit"），
 // 22c 只接管了 429，403 仍走老分支（只按 WAITS 退避 75s，且 sticky 下反复落在少数组盯着的 key 上，耗尽后 concurrent429）。现在 403 并发也在本请求内先换到
 // 非空 relayGroup 且不同的可用 key（避开本请求刚限流的 key）立即重试；没有跨组可换的 key 时原样走老的 403 退避 / 让给下一层 / concurrent-limit-exhausted 归一，旧契约不变。
@@ -246,14 +248,14 @@ import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
 import { Transport, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, ERR_MAX, makeEndpoint } from './core/transport.mjs';
-import { MODEL_HEAD, bodyModel, swapModel, applyEffort, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
+import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
 import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-22d';
+const BUILD = '2026-12-22e';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1010,6 +1012,12 @@ async function handle(clientReq, clientRes, rawBody) {
   const force = !isGoSpecial && snap.forceOn && allowed && sKey ? store.forceOf(sKey) : null;   // 这个会话的强制记录（优先级 800：高峰分流 900 的条件成立时排在它前面，夜间 1000 更高；其余时候强制优先于已有绑定）
   const forceEffort = isMsg && force ? forceEffortOf(force) : '';                                // 2026-12-22c：会话强制思考级别（只改 /v1/messages 的请求体，count_tokens 不动）
   const needsFor = h => { const n = h ? { ...historyNeeds(h) } : {}; if (forceEffort) n.thinkingOff = false; return n; };   // 强制了思考级别后发送前会把 thinking 改成 adaptive，原来的 thinking: disabled 不再当"关了 thinking"校验
+  tr.getEffort = () => {                                  // 2026-12-22e：只在请求结束记 recent 时调一次 —— 强制的写强制值（forced=true），没强制的读原请求体的 output_config.effort
+    if (forceEffort) return { effort: forceEffort, forced: true };
+    const src = wholeBuf || (Buffer.isBuffer(rawBody) ? rawBody : null) || (live && live.buf ? live.buf : null) || (live && live.over && live.cs && live.cs.length ? Buffer.concat(live.cs, live.len) : null);
+    const e = bodyEffort(src);
+    return e ? { effort: e, forced: false } : null;
+  };
   const loadHistory = async () => { if (!parsed) parsed = parseRequest(await whole()); return parsed; };   // 只在要跨模型 / 判断安全点 / 是不是新会话时才解析请求体
   if (isGoSpecial) {
     const fullObj = await loadHistory();
@@ -2308,13 +2316,16 @@ function noteRecent(tr, clientRes) {
     const rawErr = tr.errMsg || (tr.errBufs && tr.errBufs.length ? quotaMsg(Buffer.concat(tr.errBufs, Math.min(tr.errLen, 4096)).toString('utf8'), redact) : '');
     const err = status >= 400 ? rawErr : '';
     const ok = status >= 200 && status < 300;
-    if (tr.session && ok) observeSession(tr, tokens, endAt);
+    let effNow = null;
+    try { effNow = typeof tr.getEffort === 'function' ? tr.getEffort() : null; } catch { effNow = null; }   // 2026-12-22e：本次请求实际用的思考级别（最近记录与会话 tab 展示共用）
+    if (tr.session && ok) { observeSession(tr, tokens, endAt); if (effNow && effNow.effort) { const stE = store.peek(tr.session)?.stats; if (stE) stE.effort = effNow.effort; } }
     // kb / gz = 请求体大小、gzip 后大小；read = 收完请求体用了多久；ttfb = 上游多久开始应答（都从请求到达代理算起）；tokens = 本次调用的四项 token；tps = 输出速率（tok/s）；gen = 流式生成耗时（ms，0 = 按总耗时估）；err = 非 2xx 报错原文（脱敏）
       const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok || (tr.served >= 200 && tr.served < 300) ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0, tokens, tps, gen,
       outcome: tr.outcome || (ok ? 'incomplete' : ''), attempts: tr.attempts || 0 };   // outcome = complete / incomplete / error / ''（2026-12-17 起）；attempts = 一共发了几次上游
     if (tr.routePath) rec.routePath = cut(tr.routePath, 160);
     if (tr.viaNode) rec.viaNode = cut(tr.viaNode, 40);
     if (tr.billing) rec.billing = tr.billing;
+    if (effNow && effNow.effort) { rec.effort = effNow.effort; if (effNow.forced) rec.effortForced = true; }
     if (tr.upstream === FLASH_PROVIDER && canon(tr.via || tr.model) === FLASH_MODEL) rec.billing = 'free';
     Object.defineProperties(rec, { served: { value: tr.served || 0, enumerable: false }, t0: { value: tr.t0, enumerable: false } });   // 只有统计内部用的两个字段不进页面 / 文件
     const ent = tr.session ? store.peek(tr.session) : null, afterSwitch = !!(ok && ent?.switchPending && !tr.cross);
@@ -2331,6 +2342,7 @@ function sessionStatsOf(st) {                             // 文件 / 页面 JSO
   const p = st.pending, stats = { id: txt(st.id, 12), calls: st.calls, peak: may(st.peak), drops: num(st.drops), lastDrop: dropOf(st.lastDrop), averageMs: may(st.averageMs), at: num(st.at), model: txt(st.model, 60), upstream: txt(st.upstream, 60), input: may(st.input), bytes: num(st.bytes),
     pending: p && typeof p === 'object' ? { at: num(p.at), before: num(p.before), after: num(p.after), bytes: num(p.bytes) } : null };   // pending = 等下一轮验证的疑似压缩
   if (Number.isFinite(st.firstDropAt)) stats.firstDropAt = st.firstDropAt;
+  if (FORCE_EFFORTS.includes(st.effort)) stats.effort = st.effort;   // 2026-12-22e：会话最近一次思考级别落盘读回
   if (Number.isInteger(st.cached) && st.cached >= 0 && st.cached <= st.calls) { stats.cached = st.cached; stats.switches = num(st.switches); }
   return stats;
 }
@@ -2622,6 +2634,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const noteHtml = g => (noteOf(g) ? `<span class="nt">${esc(noteOf(g))}</span>` : '');
   const groupBadge = (g, id = g) => `<span class="g" style="background:${gc[id] || groupColor(id)}"${noteOf(id) ? ` title="${esc(noteOf(id))}"` : ''}>${esc(g)}</span>`;   // 备注放在 title 里：鼠标停在徽章上能看到
   const modelName = m => `<span class="mn" style="color:${mc[m] || modelColor(m)}"><span class="dot">●</span>${esc(m)}</span>`;
+  const effortTag = (eff, forced, what) => (eff && FORCE_EFFORTS.includes(eff)) ? `<span class="ef${forced ? ' on' : ''}" title="${forced ? '会话强制思考级别' : esc(what || '思考级别（output_config.effort）')}">${esc(eff)}</span>` : '';   // 2026-12-22e：模型名右边的思考小标签（不另加列，仍是 13 列）
   const upstreamName = id => id === 'new-api' ? 'New API' : id === 'opencode' ? 'OpenCode' : id === FLASH_PROVIDER ? '智谱 Flash' : esc(id);
   const upstreamBadge = id => `<span class="provider${id === primary.name ? '' : ' alt'}">${upstreamName(id)}</span>`;
   const counts = d.concurrency;
@@ -2678,7 +2691,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const errAttrs = hasErr ? ` tabindex="0" role="button" data-qid="${esc(`r|${r.at}|${r.key}|${r.model}`)}" data-q="${esc(JSON.stringify({ head: `${fmtClock(r.at)} · ${r.key || '客户端自带'}${r.relayGroup ? ` · ${r.relayGroup}` : ''} · ${r.model} · HTTP ${stText}`, msgs: [{ t: fmtClock(r.at), code: r.status === 499 ? '中断' : `HTTP ${stText}`, msg: r.err }] }))}"` : '';
     const badgeHtml = `<span class="b ${type}"${hasErr ? ' title="点击查看报错原文"' : ''}>${name}${hasErr ? ' ▾' : ''}</span>`;
     const errHint = hasErr ? `<span class="ehint">${detail ? ' · 详情' : '点击看报错'}</span>` : '';
-    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}<td class="d">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
+    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}<td class="d">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
   }).join('');
   const gLive = new Map(u.series.map(s => [s.group, '']));   // "按组"图例的每一行：这个组里正在用的 key 和各自的并发（HTML；没有在途请求的是空的）
   for (const g of d.groups) { const row = scoped(g.upstream, g.group), html = g.keys.filter(k => k.inFlight).map(k => `<span class="lk">${keyChip(k.label, false, '', g.upstream)}<span class="kn" title="当前并发">×${k.inFlight}</span></span>`).join(''); if (html && gLive.has(row)) gLive.set(row, html); }
@@ -2724,8 +2737,9 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const drop = s.lastDrop, dropTip = drop && Number.isFinite(drop.before) && Number.isFinite(drop.after) ? ` title="${fmtInt(drop.before)} → ${fmtInt(drop.after)}"` : '';
     const avg = s.averageMs == null ? '无' : s.averageMs < 60000 ? (s.averageMs / 1000).toFixed(1) + ' 秒' : (s.averageMs / 60000).toFixed(1) + ' 分钟';
     const note = (d.notes || {})[s.id] || '';   // 会话备注（2026-12-16h）：显示在会话摘要后面；✎ 点开是输入框（页面脚本 noteEdit）。备注单独存，所以写进了 data-note
+    const sEff = s.force && FORCE_EFFORTS.includes(s.force.effort) ? s.force.effort : (FORCE_EFFORTS.includes(s.effort) ? s.effort : ''), sEffForced = !!(s.force && FORCE_EFFORTS.includes(s.force.effort));   // 会话模型名右边：优先当前强制思考，其次最近一次请求的思考
     // 行的样式和"最近调用"一样（2026-12-16d）：时间灰色、圆角、鼠标停上去高亮，左侧一条色条 —— 这里是上游的颜色（New API 蓝、OpenCode 紫；调用那边是组的颜色，会话不记组）
-    return `<tr class="sr${s.upstream === primary.name ? ' p1' : ' p2'}"><td class="t" title="${when(s.at)}">${fmtClock(s.at)}</td><td class="nc" data-sid="${esc(s.id)}" data-note="${esc(note)}"><code class="sid">${esc(s.id)}</code>${note ? `<span class="snt" title="备注：${esc(note)}">${esc(note)}</span>` : ''}<button type="button" class="nb" title="${note ? '编辑备注' : '给这个会话写一句备注'}" aria-label="${note ? '编辑' : '写'}会话 ${esc(s.id)} 的备注">✎</button></td><td>${upstreamBadge(s.upstream)}</td><td>${modelName(s.model)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n"${tip(s.input)}>${n(s.input)}</td><td class="n"${tip(s.peak)}>${n(s.peak)}</td><td class="n">${s.peak ? s.drops : '无'}</td><td class="n">${avg}</td><td class="n">${s.peak ? Math.max(0,s.drops-1) : '无'}</td><td>${drop ? when(drop.at) : '无'}</td><td class="n"${dropTip}>${drop ? n(drop.before) + ' → ' + n(drop.after) : '无'}</td>${forceCell(s)}</tr>`;
+    return `<tr class="sr${s.upstream === primary.name ? ' p1' : ' p2'}"><td class="t" title="${when(s.at)}">${fmtClock(s.at)}</td><td class="nc" data-sid="${esc(s.id)}" data-note="${esc(note)}"><code class="sid">${esc(s.id)}</code>${note ? `<span class="snt" title="备注：${esc(note)}">${esc(note)}</span>` : ''}<button type="button" class="nb" title="${note ? '编辑备注' : '给这个会话写一句备注'}" aria-label="${note ? '编辑' : '写'}会话 ${esc(s.id)} 的备注">✎</button></td><td>${upstreamBadge(s.upstream)}</td><td>${modelName(s.model)}${effortTag(sEff, sEffForced, '最近一次请求的思考级别（客户端 output_config.effort）')}</td><td class="n">${fmtInt(s.calls)}</td><td class="n"${tip(s.input)}>${n(s.input)}</td><td class="n"${tip(s.peak)}>${n(s.peak)}</td><td class="n">${s.peak ? s.drops : '无'}</td><td class="n">${avg}</td><td class="n">${s.peak ? Math.max(0,s.drops-1) : '无'}</td><td>${drop ? when(drop.at) : '无'}</td><td class="n"${dropTip}>${drop ? n(drop.before) + ' → ' + n(drop.after) : '无'}</td>${forceCell(s)}</tr>`;
   }).join('');
   const fltRecent = rRows ? '<div class="flt" data-for="recent"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="err">仅错误</button><button type="button" class="fc" data-f="fb">仅兜底</button></div><input class="fs" type="search" placeholder="过滤模型 / 会话 / key / 组 / 说明…" aria-label="过滤最近调用"></div>' : '';
   const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤摘要 / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
@@ -3332,6 +3346,8 @@ td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;mi
 .gfp summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 9px;cursor:pointer;list-style:none}
 .gfp summary::-webkit-details-marker{display:none}
 .gfs{padding:0 6px;border-radius:999px;font-weight:600;background:#1e293b;color:var(--dim)}
+.ef{display:inline-block;margin-left:6px;padding:0 5px;font-size:10px;line-height:15px;border-radius:4px;border:1px solid var(--line);color:var(--dim);background:var(--card2);vertical-align:1px;font-weight:400}
+.ef.on{color:var(--accent);border-color:var(--accent)}
 .gfs.ready{background:var(--okbg);color:var(--ok)}.gfs.stale{background:var(--fbbg);color:var(--fb)}.gfs.blocked,.gfs.empty{background:var(--erbg);color:var(--er)}
 .gfb{padding:1px 8px;font-size:11px;margin-left:auto}
 .gftw{overflow-x:auto;margin-top:4px}

@@ -59,7 +59,7 @@ Start-Process node -ArgumentList "`"$mockDir\mock_chain.mjs`" 4018" -WindowStyle
 Start-Proxy
 Set-Mock 'm4=up'; Set-Mock 'glm=up'; Set-Mock 'kimi=up'; Set-Mock 'nogzip=0'; $null = curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__clear
 $h = State
-Check 'S1 proxy up（build 是 2026-12-22d，stream 开着）' ($h.ok -and $h.build -eq '2026-12-22d' -and $h.stream.on) ($h | ConvertTo-Json -Compress -Depth 3)
+Check 'S1 proxy up（build 是 2026-12-22e，stream 开着）' ($h.ok -and $h.build -eq '2026-12-22e' -and $h.stream.on) ($h | ConvertTo-Json -Compress -Depth 3)
 
 "=== P1 大的 JSON 请求体：gzip 后再发给上游，上游解开后的内容一字不差（现在第一次发是边收边压边发的分块上传） ==="
 $txt = Body 'glm-5.4' 2000

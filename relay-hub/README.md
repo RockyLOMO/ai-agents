@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-22d`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-22e`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,17 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-22e 模型名右边显示思考级别（纯展示：调用 tab + 会话 tab）
+
+- **调用 tab**：每行「模型」格里的模型名右边多一个小标签显示这次请求用的思考级别（`low` / `medium` / `high` / `max`）。会话强制了思考级别的用强制的值并高亮（鼠标提示「会话强制思考级别」）；没强制的显示客户端请求里 `output_config.effort` 的值（灰色小标，提示「本次请求的思考级别（output_config.effort）」）。请求里没有 `output_config.effort` 的行不加标签。
+- **会话 tab**：每行模型名右边同样加这个小标签 —— 优先显示这个会话当前强制了的思考级别（高亮；设完下拉框立刻变，不用等下一条请求）；没强制思考时显示这个会话最近一次成功请求的思考级别。
+- **实现方式（不改路由 / 选 key / 重试，仍是 13 列、不加表格列）**：小标签放在原有「模型」单元格 `<td>` 内（`<span class="ef">` / `<span class="ef on">`）。
+  - 取值不解析整份 JSON：`core/provider-adapter.mjs` 新增 `bodyEffort(buf)` —— 用原生 `Buffer.lastIndexOf('"output_config"')` 定位键名，只读它后面最多 512 字节匹配四档 `effort`。会话强制了思考时直接取 `forceEffort`（更不用扫字节）。
+  - 只在请求结束 `noteRecent` 里调用一次（挂在 `tr.getEffort` 闭包上，从已缓冲的 `wholeBuf` / `rawBody` / `StreamBody` 缓冲里取），热路径零额外解析。
+  - 落盘白名单补两个可选字段：`core/telemetry.mjs` 的 `recentOf` 认合法的 `effort`（和 `effortForced: true`，非法 `effort` 两个都不收）；入口 `sessionStatsOf` 认 `st.effort`（存在会话 `stats.effort` 里，表示最近一次请求的思考级别）。状态文件老数据没有这两个键时照常读回（不显示标签）。
+
+**版本 / 验证 / 快照**：`BUILD = '2026-12-22e'`，入口 SHA-256 前 16 位 `5F6A1BE718340D0A`，快照 `builds\relay-retry-proxy.2026-12-22e\`。按用户要求只跑最小范围两套：`test_routing_core`（638 项，新增 F8c/F8d `recentOf` 思考字段白名单、G12 `bodyEffort` 取值边界）、`test_sessions`（180 个请求，末尾新增一块覆盖：客户端 `max` 在两个 tab 模型名右边显示非高亮标签、设强制 `low` 后会话 tab 立即显示高亮 `low`、客户端发 `max+disabled` 被改写后调用 tab 显示高亮 `low` 且上游实收 `low+adaptive`、无 `effort` 请求不带标签、`effort` 和 `effortForced` 字段正确），全过。`test_force` 里 `14h` 的版本头字面量改成了 `22e` 但未重跑 `test_force`（没改强制逻辑）。其余版本字面量更新未跑的：`test_settings`、`test_release_routing`、`test_perf.ps1`、`test_recent.ps1`。
 
 ## 2026-12-22d 403 并发限流也跨中转分组立即换 key（22c 的线上补全）
 
