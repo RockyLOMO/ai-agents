@@ -155,7 +155,7 @@
 //   · 8) / 15) key_pick 不再有 random（旧配置写了 random 的按 session-sticky 处理，启动时提示一次）；默认 session-sticky = 一个会话一直用它第一次分到的那把 key。
 //   · 8) / 12) / 15) 管理端点（health、recent、json / ajax / settings、force、note、save、reset）一律要 Basic Auth，没有"本机直连不用口令"；没配口令 = 管理端点关闭。
 //     ?save=1 改成 POST（GET 回 405，不写盘）；新增 POST ?reset=1 清空熔断（key 池热加载不再清熔断）。
-//   · 12) 会话的路由状态和"最近调用"分开：上限是 session_max（默认 10000）、过期 session_ttl_minutes（默认 72 小时），不再跟 recent_page_count 走。状态文件 v = 2（16h 的 v1 照样读）。
+//   · 12) 会话的路由状态和"最近调用"分开：上限是 session_max（2026-12-22b 起默认 100；更早是 10000）、过期 session_ttl_minutes（默认 72 小时），不再跟 recent_page_count 走。状态文件 v = 2（16h 的 v1 照样读）。
 //   · 13) 强制模型仍优先于时段分流，但和别的跨模型切换一样要过硬限制（能力 / 上下文 / 工具循环），夜间硬规则照样压过它。
 //   · 14) 夜间规则不再"一到点立刻换模型"：新会话和安全点立刻走夜间模型；窗口开始前就绑在主站上的会话有 night_switch_grace_seconds（默认 300 秒）宽限，
 //     截止之后一个 New API 请求都不发（含排队后、重试、count_tokens、后台探测）。工具循环中的跨模型切换要验证过才做（见 model_switch_policy），不然回明确的错误。
@@ -220,6 +220,7 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-22b（费用保留 2 位小数、会话上限默认 100）：用量 tab 金额 usd 改为 2 位小数；DEFAULTS.session_max 10000 -> 100（session_ttl_minutes 默认仍是 4320 = 3 天）。
 // 2026-12-22a（"最小时长"到点换 key）：只改了 core/key-pool.mjs 的 choose()，入口只动版本号和这段注释，其余模块不变。
 //   · key_pick = "sticky"（设置里叫"最小时长"）下不再认会话绑定。Claude Code 的请求成功一次就有会话绑定，而 17a 起 KeyPool.choose() 不管 KEY_PICK 都优先
 //     返回绑定着的那把 key —— 所以"最小时长"的会话实际和"会话粘住"一样一直用同一把 key，key_hold_seconds 到了也不换（一把 key 连用好几个小时的来源）。
@@ -244,7 +245,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-22a';
+const BUILD = '2026-12-22b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -2464,7 +2465,8 @@ function quotaStrip(q, label) {
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtClock = ms => { const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':'); };
 const fmtInt = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 9 });
+// 2026-12-22b 起费用保留 2 位小数（用户定：用量 tab 上 OpenCode 按 token 折算的金额小数太多；New API 本来就是 $0.01 的整数倍，不受影响）
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtMoney = row => row.unpriced && row.unpriced === (row.calls ?? row.total) ? '未报价' : usd.format(row.cost) + (row.unpriced ? '*' : '');
 const fmtHour = ms => String(new Date(ms).getHours()).padStart(2, '0');
 const fmtMin = ms => String(new Date(ms).getMinutes()).padStart(2, '0');

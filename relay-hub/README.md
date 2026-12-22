@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-22a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-22b`（候选，未部署；线上是 `22a`），线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,12 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-22b 用量金额 2 位小数 + 会话上限默认 100（候选，本地完成未部署）
+
+- **用量 tab 金额保留 2 位小数**：`usd` 从最多 9 位小数改为固定 2 位（`$x.xx`）。OpenCode 按订阅标价折算的金额不再出现 `$0.0040153*` 这种长小数；合计按总金额算到 2 位，不是各格四舍五入后相加，单格不足半分显示 `$0.00`（`unpriced` 的 `*` 标记照旧）；New API 本来就是 $0.01 的整数倍，显示不变。
+- **会话 tab 默认上限 100、默认保留 3 天**：`DEFAULTS.session_max` 从 10000 改为 100，`session_ttl_minutes` 默认本来就是 4320（3 天）。被强制的会话和在途会话仍不被上限淘汰（和原来一样）。
+- 线上（AnZhi）在 2026-12-22 17:10 已经把 `session_max: 100`、`session_ttl_minutes: 4320` 热加载进配置，不用等这个 build 就已是 100 / 3 天；用量金额的 2 位小数是代码改动，要部署 `2026-12-22b` 才生效。
 
 ## 2026-12-22a 「最小时长」到点换 key
 
@@ -270,7 +276,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 **Key 池、会话、重试与资源**
 
 - `key_pick` 默认 `session-sticky`：一个会话（× 模型 × provider）盯住第一次用到的那把 key；被限流 / 熔断后换下一把并记住；旧写法的 `random` 已停用——按 `session-sticky` 处理并在日志提示一次（配置里去掉这一项就不再提示），`sticky`（组盯住一个 key 用满 `key_hold_seconds`）保留 —— 2026-12-22a 起 `sticky` 下不认会话绑定，带会话的请求到点照换（见上面 22a 一节）。key 有稳定 ID（下标变了、热加载了仍然认得同一把），热加载保留仍存在的 key 的冷却；`POST ?reset=1` 才清熔断（热加载不再顺带清）。半开探测同一时刻只放一个。
-- 会话路由状态和"最近记录"脱钩：`session_max`（默认 10000）、`session_ttl_minutes`（默认 4320）；`recent_page_count` 只管看板和最近记录条数。被强制的会话不被上限淘汰。
+- 会话路由状态和"最近记录"脱钩：`session_max`（默认 100，`2026-12-22b` 起，此前 10000）、`session_ttl_minutes`（默认 4320）；`recent_page_count` 只管看板和最近记录条数。被强制的会话不被上限淘汰。
 - 内部重试统一预算：`max_attempts`（默认 12）、`retry_budget_ms`（默认 120000，从第一次尝试算起）、`retry_jitter`（默认 0，0 ~ 0.5）；SSE 已经输出后不再重放；所有槽位 / 缓冲在 finally 里释放。所有候选都在熔断时不再"强制试最后一级"。
 - 资源上限：`max_request_bytes`（默认 64 MiB，超了 413）、`max_buffered_bytes`（默认 512 MiB，全局留住的请求体 / 改写副本 / gzip 副本）、`max_queued`（默认 128，每上游队列）、`queue_timeout_ms`（默认 120000）、`upload_idle_timeout_ms`（默认 120000，只管上传阶段，不管 SSE）；超时 / 满队列 / 预算不足回 503 + `Retry-After`、上传不动的回 408；错误响应缓冲 64 KiB 封顶，不缓存整份请求体做错误回放。16h 的 `Connection: close` 丢 413 的问题已改：先 `drainRest` 丢掉剩余上传、连接保持可用。
 

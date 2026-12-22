@@ -425,7 +425,7 @@ try {
   eq(pSt.choose(GLM, [0, 1], null, nowK + 1000), 0, 'D4b 没到 key_hold_seconds 继续用它');
   eq(pSt.holds(nowK + 1000), { a: { key: '#1(*1111)', since: new Date(nowK).toISOString(), leftS: 299 } }, 'D4c holds：页面能看到盯住的 key 和剩余秒数');
   eq(pSt.choose(GLM, [0, 1], null, nowK + 300000), 1, 'D4d 用满 key_hold_seconds 换下一把');
-  // 2026-12-22a：sticky 下不认会话绑定。17a 起 choose() 不看 KEY_PICK、只要会话绑定的 key 还在候选里就先返回它 —— Claude Code 的请求都带绑定，
+  // 2026-12-22b：sticky 下不认会话绑定。17a 起 choose() 不看 KEY_PICK、只要会话绑定的 key 还在候选里就先返回它 —— Claude Code 的请求都带绑定，
   // 所以 sticky 的会话和 session-sticky 一样一直用它第一次那把 key，key_hold_seconds 到了也不换（先在这份修复之前的代码上跑出 FAIL）
   const pSb = mkPool(true).load({ keys: [{ key: 'main-1111', group: 'a' }, { key: 'main-3333', group: 'a' }] }), sid = pSb.KEYS[0].id;
   eq([pSb.choose(GLM, [0, 1], null, nowK), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 1000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 300000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 600000)],
@@ -808,7 +808,7 @@ try {
   // ================= H ConfigStore =================
   console.log('=== H ConfigStore ===');
   const def = CS.validateConfig({});
-  eq([def.model_switch_policy, def.key_pick, def.night_opencode_enabled, def.night_switch_grace_seconds, def.session_max, def.session_ttl_minutes], ['aggressive', 'session-sticky', true, 300, 10000, 4320], 'H1 默认值：策略 aggressive、key_pick session-sticky、夜间开 300s 宽限、会话 10000 / 4320 分钟');
+  eq([def.model_switch_policy, def.key_pick, def.night_opencode_enabled, def.night_switch_grace_seconds, def.session_max, def.session_ttl_minutes], ['aggressive', 'session-sticky', true, 300, 100, 4320], 'H1 默认值：策略 aggressive、key_pick session-sticky、夜间开 300s 宽限、会话 100（22b 起，此前 10000）/ 4320 分钟（3 天）');
   eq([def.max_request_bytes, def.max_buffered_bytes, def.max_queued, def.queue_timeout_ms, def.upload_idle_timeout_ms, def.retry_budget_ms, def.max_attempts, def.persist_interval_s], [64 * 1024 * 1024, 512 * 1024 * 1024, 128, 120000, 120000, 120000, 12, 300], 'H1b 资源 / 重试默认值：64MiB / 512MiB / 128 / 120s / 120s / 120s / 12 次 / 300s');
   const rnd = CS.validateConfig({ key_pick: 'random' });
   ok(rnd.key_pick === 'session-sticky' && rnd.warnings.some(w => /random/.test(w)), 'H2 key_pick = random：迁移成 session-sticky 并告警一次');
@@ -1000,7 +1000,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-22a', '2026-12-22a'], 'J2b buildOf 从入口读出当前版本号（2026-12-22a）');
+  eq([buildOf(), buildIdEntry], ['2026-12-22b', '2026-12-22b'], 'J2b buildOf 从入口读出当前版本号（2026-12-22b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

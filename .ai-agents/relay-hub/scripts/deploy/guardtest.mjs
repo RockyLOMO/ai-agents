@@ -245,16 +245,17 @@ try {
     console.log('=== 情形 5：切换前等「在途归零」（2026-12-22）—— 5A 只剩已经在途的请求：等它做完；5B 等的过程中又有新请求进来：第一条新请求出现 5 秒后就不等了');
     const bk = s => { fs.copyFileSync(path.join(s.d, 'relay-retry-proxy.mjs'), path.join(s.bk, 'relay-retry-proxy.mjs')); fs.copyFileSync(s.cfg, path.join(s.bk, 'relay-proxy.config.json')); };
     const polls = r => Number((r.out.match(/QUIET waitedPolls=(\d+) inFlight=(\d+)/) || [])[1]), left = r => (r.out.match(/QUIET waitedPolls=\d+ inFlight=(\d+)/) || [])[1];
-    {   // 5A：等待开始时在途的那条请求（hold-5000）做完之前没有新请求 -> 等到它做完（没有等到上限、没有「switching anyway」）
+    {   // 5A：等待开始时在途的那条请求（hold-12000）做完之前没有新请求 -> 等到它做完（没有等到上限、没有「switching anyway」）
       const s = mkSandbox('c5a'); made.push(s);
       await startLive(s);
       await call('glm-5.4'); await call('glm-5.4');
       bk(s);
       genScript(s, stage(s, 'new'));
-      // 这里必须用 psAsync：spawnSync 会把本进程的事件循环卡住，假上游那个「拖 N 毫秒再结束」的定时器就永远到不了点，在途的请求做不完
-      const held = call('hold-5000').catch(() => 0); await delay(500);
+      // 这里必须用 psAsync：spawnSync 会把本进程的事件循环卡住，假上游那个「拖 N 毫秒再结束」的定时器就永远到不了点，在途的请求做不完。
+      // 在途的这条要明显长于 5 秒的宽限：要是「新请求」被误判了，5 秒多就会带着它去切（waitedPolls 约 10、inFlight=1），和「等它做完」区分得开
+      const held = call('hold-12000').catch(() => 0); await delay(500);
       const r = reportRun(await psAsync(['-File', s.sw]));
-      check('5a 只有一条 5 秒的在途请求、之后没有新请求：等到它做完再切（waitedPolls 4 ~ 16，结束时 inFlight=0），没有 switching anyway', /SWITCH_END ok/.test(r.out) && polls(r) >= 4 && polls(r) <= 16 && left(r) === '0' && !/switching anyway|clients still sending/.test(r.out), r.pick(/QUIET[^\r\n]{0,140}/));
+      check('5a 只有一条 12 秒的在途请求、之后没有新请求：等到它做完再切（waitedPolls 14 ~ 26，结束时 inFlight=0），没有 switching anyway', /SWITCH_END ok/.test(r.out) && polls(r) >= 14 && polls(r) <= 26 && left(r) === '0' && !(/switching anyway|clients still sending/.test(r.out)), r.pick(/QUIET[^\r\n]{0,140}/));
       check('5b LIVE_BEFORE 的 inFlight 是全部上游加起来那一个（= 1，等的那条），不是第一个上游的', /LIVE_BEFORE build=2026-12-16h inFlight=1(?: |$)/.test(r.out), r.pick(/LIVE_BEFORE[^\r\n]{0,90}/));
       const heldStatus = await held;
       check('5c 那条在途的请求在切换之前做完了（200），切换以后是新 build 在跑、请求照常（200）', heldStatus === 200 && !!await waitBuild(WANT) && await call('glm-5.4') === 200, 'held=' + heldStatus);
@@ -270,7 +271,7 @@ try {
       const t0 = Date.now(), run = psAsync(['-File', s.sw]);
       await delay(1500); const a1 = await call('glm-5.4'); await delay(600); const a2 = await call('glm-5.4');
       const r = reportRun(await run); const took = (Date.now() - t0) / 1000;
-      check('5d 等一条 60 秒的在途请求时又有新请求进来：第一条新请求出现 5 秒后就不等了（waitedPolls 6 ~ 20），写明 clients still sending、没有等到上限；切换成功', a1 === 200 && a2 === 200 && /SWITCH_END ok/.test(r.out) && polls(r) >= 6 && polls(r) <= 20 && left(r) === '1' && /clients still sending/.test(r.out) && !(/still busy after 8 min/.test(r.out)), r.pick(/QUIET[^\r\n]{0,170}/) + ` | script took ${took}s`);
+      check('5d 等一条 60 秒的在途请求时又有新请求进来：第一条新请求出现 5 秒后就不等了（waitedPolls 6 ~ 20），写明 clients still sending、没有等到上限；切换成功', a1 === 200 && a2 === 200 && /SWITCH_END ok/.test(r.out) && polls(r) >= 6 && polls(r) <= 20 && left(r) === '1' && /clients still sending/.test(r.out) && !(/still busy after/.test(r.out)), r.pick(/QUIET[^\r\n]{0,170}/) + ` | script took ${took}s`);
       const heldStatus = await held;
       check('5e 那条 60 秒的请求被切换打断（不是 200），新 build 起来以后请求照常（200）', heldStatus !== 200 && await call('glm-5.4') === 200, 'held=' + heldStatus);
       endCase(made[made.length - 1]);

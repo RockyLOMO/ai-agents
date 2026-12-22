@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-22a', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-22b', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];

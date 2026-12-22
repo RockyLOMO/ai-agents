@@ -13,7 +13,7 @@ export const DEFAULTS = Object.freeze({
   // claude_session_idle_minutes = 高峰规则 weekday-peak 的 switch.idleMinutes（既有 Flash 会话空闲满这么多分钟、而且到了安全点才迁到 GLM）；routing_rules 里显式改了同样以规则为准
   claude_session_routing: false, claude_session_force: true, claude_session_idle_minutes: 10,
   key_pick: 'session-sticky', key_hold_seconds: 300,             // 组内选 key 的策略；sticky 的保持时长
-  session_max: 10000, session_ttl_minutes: 4320,                 // 路由里的会话最多留多少个、多久没活动算过期（和 recent_page_count 无关）
+  session_max: 100, session_ttl_minutes: 4320,                   // 路由里的会话最多留多少个（2026-12-22b 起默认 100，此前 10000）、多久没活动算过期（默认 4320 分钟 = 3 天；和 recent_page_count 无关）
   model_switch_policy: 'aggressive',                             // strict / compatible / aggressive
   max_request_bytes: 64 * 1024 * 1024, max_buffered_bytes: 512 * 1024 * 1024,   // 单个请求体上限；全局留住的 Buffer 预算（请求体、改写副本、gzip 副本都算）
   max_queued: 128, queue_timeout_ms: 120000, upload_idle_timeout_ms: 120000,   // 每个上游的排队上限、排队超时、上传无进展超时（只管上传阶段，不管 SSE）

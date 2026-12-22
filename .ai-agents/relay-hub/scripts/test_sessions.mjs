@@ -1,7 +1,7 @@
 // 本地假上游、独立时钟和内存会话，不连接真实服务。
 // 2026-12-17 起的语义（实施计划 5.2 / 5.4）：跨模型只在安全点做（上一轮已经结束、最后一条是用户的新输入）；工具循环中一律不跨（没验证过的适配不开）。
 // 空闲时长只是"既有 Flash 会话要不要迁到 GLM"的辅助条件，不再是理由（禁止只因空闲 10 分钟跨模型）；被 GLM 全池限额挤到兜底模型的会话到了安全点自己回 GLM（2026-12-17b 起：不再特殊退回 Flash，按配置里的普通兜底链走 glm-5.4 → kimi-k3，Flash 一次都不发）；
-// 路由里的会话上限是 session_max（默认 10000）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
+// 路由里的会话上限是 session_max（默认 100，2026-12-22b 起）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
 // 2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800 > 已有绑定 700；空闲阈值是 weekday-peak 规则自己的 switch.idleMinutes（旧配置 claude_session_idle_minutes 编译进去）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -182,7 +182,7 @@ try {
   assert.ok(view.head.includes('剩余额度') && view.head.includes('无官方数据') && !/undefined|null/.test(view.head + view.pane));
   assert.ok(view.pane.includes('疑似压缩次数') && view.pane.includes('平均压缩间隔'));
 
-  // ---- 会话上限 = session_max（默认 10000）、过期 = session_ttl_minutes（默认 3 天）：和"最近调用"的 recent_page_count 无关（计划 R12）----
+  // ---- 会话上限 = session_max（默认 100）、过期 = session_ttl_minutes（默认 3 天）：和"最近调用"的 recent_page_count 无关（计划 R12）----
   setTime('09:05', 22);
   const oldest = randomUUID(); await call(oldest, glm);
   const oldestId = (await state()).sessions[0].id;
@@ -190,11 +190,11 @@ try {
   const sessionsPage = async () => (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
   const setCfg = async patch => {                        // 改配置文件、等热加载生效（上限 / 过期 / 最近条数都按新值报出来了才算）
     sb.write('relay-proxy.config.json', { ...config, ...patch });
-    const want = { max: patch.session_max ?? 10000, ttl: patch.session_ttl_minutes ?? 4320, recent: patch.recent_page_count ?? 20 };
+    const want = { max: patch.session_max ?? 100, ttl: patch.session_ttl_minutes ?? 4320, recent: patch.recent_page_count ?? 20 };
     for (let i = 0; i < 75; i++) { const x = await health(relay); if (x.sessions.max === want.max && x.sessions.ttlMinutes === want.ttl && x.recent.max === want.recent) return x; await delay(80); }
     throw Error('hot reload timeout ' + JSON.stringify(patch));
   };
-  assert.deepEqual([await ids().then(a => a.length), (await health(relay)).sessions.max, (await health(relay)).sessions.ttlMinutes], [2, 10000, 4320], '默认：上限 10000、3 天过期（16h 里上限跟着 recent_page_count = 20）');
+  assert.deepEqual([await ids().then(a => a.length), (await health(relay)).sessions.max, (await health(relay)).sessions.ttlMinutes], [2, 100, 4320], '默认：上限 100、3 天过期（16h 里上限跟着 recent_page_count = 20）');
   await setCfg({ session_max: 30 });
   for (let i = 0; i < 40; i++) await call(randomUUID(), glm);                       // 攒到超过 30 个
   let kept = await ids();
@@ -218,7 +218,7 @@ try {
   const freshA = randomUUID(), freshB = randomUUID(); await call(freshA, glm); await call(freshB, glm);
   await setCfg({ session_ttl_minutes: 1 });                                          // 过期时间调成 1 分钟：热加载时立刻扫一遍，09:05 及之前的都过期
   assert.deepEqual(await ids(), [sha12(freshB), sha12(freshA), f12], '过期的淘汰了（新的在前），强制了模型的不过期');
-  assert.ok((await sessionsPage()).includes('共 3 个（上限 10000'), '上限恢复成默认 10000 以后标题跟着变');
+  assert.ok((await sessionsPage()).includes('共 3 个（上限 100'), '上限恢复成默认 100 以后标题跟着变');
   await call(oldest, flash, { messages: old });                                      // 被淘汰的会话再来：绑定没了，带历史的请求不算新会话（工具循环中也不会被切走）→ 走 Flash
   await call(oldest, flash, { messages: done });                                     // 到了安全点也不切：没有绑定的会话只在"新会话"时才分到 GLM
   await testCountBindings(assert.deepEqual);

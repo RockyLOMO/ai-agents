@@ -127,7 +127,8 @@ try {
   for (const row of [bill.models.find(r=>r.model===flash),bill.series.find(r=>r.group==='opencode/a'),bill.upstreams[1],bill.byProviderModel.find(r=>r.provider==='opencode')]) {
     assert.deepEqual([row.cost,row.unpriced],[0.0040153,2]);
   }
-  assert.ok((await (await fetch(base+page)).text()).includes('$0.0040153*'));
+  const billHtml = await (await fetch(base+page)).text(), moneyCells = [...billHtml.matchAll(/<td class="n">(\$[^<]*)<\/td>/g)].map(m => m[1]);   // 2026-12-22b：金额保留 2 位小数 —— OpenCode 0.0040153 舍成 $0.00*、合计 0.0240153 舍成 $0.02*；New API 上面已走完 2 次成功（1 次初始 + held[1]）= $0.02
+  assert.deepEqual(moneyCells, ['$0.00*', '$0.02', '$0.02*', '$0.00*', '$0.02', '$0.02*']);
   for (const session of ['', 'caller-session']) {
     const response = await fetch(base + '/v1/messages', {method:'POST', headers:{
       authorization:'Bearer client', 'content-type':'application/json', ...(session && {'x-opencode-session':session})

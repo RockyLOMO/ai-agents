@@ -50,9 +50,10 @@ $h = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__r
 $hj = $null; try { $hj = $h | ConvertFrom-Json } catch { $hj = $null }
 "LIVE_BEFORE build=" + $(if ($h -match '"build":"([^"]+)"') { $Matches[1] } else { '?' }) + " inFlight=" + (InFlightText $hj $h) + " usage=" + $(if ($h -match '"usage":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " keys=" + @(([regex]::Matches($h, '"label":"#\d+') ).Count)
 # QUIET (2026-12-22): wait only while the requests that were already in flight are finishing. A recent record whose request STARTED after the wait began
-# means clients are still sending, so no quiet moment is coming: 5 s after the first such record, switch (clients retry interrupted requests). Cap: 1000 polls x 500 ms.
-$q0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $n = 0; $newAt = 0; $h2 = $h
-while ($n -lt 1000 -and ($h2 -match '"inFlight":[1-9]') -and ($newAt -eq 0 -or ([DateTime]::UtcNow.Ticks - $newAt) -lt 50000000)) {
+# means clients are still sending, so no quiet moment is coming: 5 s after the first such record, switch (clients retry interrupted requests).
+# Cap: 1 min of wall-clock time at most (user decision 2026-12-22; was 1000 polls x 500 ms).
+$q = [DateTimeOffset]::UtcNow; $q0 = $q.ToUnixTimeMilliseconds(); if (-not ($q0 -is [long] -or $q0 -is [int])) { $q0 = [long]::MaxValue }; $deadline = $q.Ticks + 600000000; $n = 0; $newAt = 0; $h2 = $h   # $q0 not a number -> no record counts as new (wait until quiet or the cap)
+while ([DateTime]::UtcNow.Ticks -lt $deadline -and ($h2 -match '"inFlight":[1-9]') -and ($newAt -eq 0 -or ([DateTime]::UtcNow.Ticks - $newAt) -lt 50000000)) {
   Start-Sleep -Milliseconds 500
   $h2 = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''
   $n++
@@ -60,7 +61,7 @@ while ($n -lt 1000 -and ($h2 -match '"inFlight":[1-9]') -and ($newAt -eq 0 -or (
 }
 
 $hj2 = $null; try { $hj2 = $h2 | ConvertFrom-Json } catch { $hj2 = $null }
-"QUIET waitedPolls=$n inFlight=" + (InFlightText $hj2 $h2) + $(if ($h2 -match '"inFlight":[1-9]') { $(if ($newAt -ne 0) { '  (clients still sending: switched 5 s after the first request that started during the wait, ~6s, interrupted requests are retried by clients)' } else { '  (still busy after 8 min: switching anyway, ~6s, interrupted requests are retried by clients)' }) } else { '' })
+"QUIET waitedPolls=$n inFlight=" + (InFlightText $hj2 $h2) + $(if ($h2 -match '"inFlight":[1-9]') { $(if ($newAt -ne 0) { '  (clients still sending: switched 5 s after the first request that started during the wait, ~6s, interrupted requests are retried by clients)' } else { '  (still busy after 1 min: switching anyway, ~6s, interrupted requests are retried by clients)' }) } else { '' })
 # SAVE (2026-12-17a): state-changing admin actions are POST only, with Basic auth (GET ?save=1 -> 405). Older builds (16d..16h) took GET ?save=1
 # from localhost without auth -> fallback keeps the first switch to this build able to save too.
 $s = (& curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -X POST -w "`n__STATUS__%{http_code}" "http://127.0.0.1:6016/__relay_proxy_recent?save=1") -join "`n"

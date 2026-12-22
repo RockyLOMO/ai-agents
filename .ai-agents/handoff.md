@@ -3,6 +3,15 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
+## 22b 费用 2 位小数 / 会话上限 100（2026-12-22 傍晚，本地候选未发布）
+
+- **线上已热生效的配置**（AnZhi `D:\relay-dashboard\relay-proxy.config.json`，备份分别是 `.bak-20261222-fb` / `.bak-20261222-s100`，都不重启、`config.state = "ok"`）：
+  1. `fallbacks` 只剩两条（用户定）：`kimi-k3.2-flash → ["glm-5.4"]`、`minimax-m3.1-flash → ["glm-5.3-flash"]`；原 `glm-5.4 ↔ kimi-k3` 去掉（`kimi-k3` 已从 new-api 模型列表消失）。`verify_page.mjs` 的 `forceModels` 断言同步改了，线上 `verify_page` 46 / 46。
+  2. `session_max: 100`、`session_ttl_minutes: 4320`（3 天）写进配置 → 当前 `sessions.max = 100, ttlMinutes = 4320, count = 100`。**这两条配置不要删**（22a 默认还是 10000）。
+- **线上池子情况（17:02 实测，用户知情决策用）**：c 组 #7、e 组 #9 两把 key 在 new-api 上回 `401 Invalid token`（代理已把所有模型暂停约 26 分钟）；a 组 #1、d 组 #10 的 `glm-*` 撞 `1308` 5 小时上限（到 **19:16:04**），但 **`kimi-k3.2-flash` 是独立额度桶，在 #1 / #10 上是 200 正常走的**（线上请求目前全走 a/d 两把 key 的 `kimi-k3.2-flash`）。
+- **22b 候选代码（母本 + 快照已出，`BUILD = 2026-12-22b`，入口 `70B0DF710C03F60C`，未部署）**：用量 tab `usd` 改成 2 位小数（OpenCode 金额不再带长小数，New API $0.01 不变）；`DEFAULTS.session_max` 10000 → 100。只跑了改动覆盖的 3 套（`test_routing_core` 626、`test_sessions` 177、`test_upstreams` PASS），全过；本地提交、未推送。
+- **下一步 / 等用户定**：① 是否部署 `22b` 并推送 `main`（部署走完整流程，用新 1 分钟上限模板）；② 用户还在问「强制模型能否加强制思考级别（如 glm-5.4 low / max）」—— 评估结论已发用户（上游实测支持 `output_config.effort`，用户自己 `settings.json` 里 `CLAUDE_CODE_EFFORT_LEVEL=max` 全局压成了 max，网关强制覆盖正合适；实现清单与边界已给出），等用户说做不做；③ #7 / #9 两把 401 失效 key 和暂停的 b 组怎么处理，等用户定。
+
 ## 22a 「最小时长」到点换 key
 
 2026-12-22 用户报：New API 分组的选 key 策略选「最小时长」，一个对话过了时长还一直用同一把 key（线上 `key_hold_seconds = 180`，一把 key 连用好几个小时）。根因是 17a 起 `KeyPool.choose()` 不看 `KEY_PICK`、会话绑定一律优先，而 Claude Code 的请求成功一次就有绑定。用户选的修法 A：`sticky` 下不认会话绑定，`session-sticky` 不变 —— 只改了 `core\key-pool.mjs` 的 `choose()`（入口只动版本号）。回归是 `test_routing_core` D4e / D4f 和 `test_sticky` 第 8 节，都先在 19f 上跑出 FAIL。
@@ -11,7 +20,7 @@
 
 - **要注意的**：「最小时长」按组算，不按对话 —— 每条请求先按组权重挑组（线上 a 2 / c 4 / e 4 / d 2，b 暂停），同一个对话在时长内也会在组之间来回；每组内部那把 key 至少用满时长才换。想要「一个对话至少用满 N 秒再换到下一个组」得另加第三种策略，用户还没定要不要。
 - **部署工具跟着改了**：AnZhi 的 SSH 自 2026-12-21 起走 FRP STCP，`deploy_anzhi.ps1` 默认改成 `AnZhi@127.0.0.1:2203`（`-SshTarget` / `-SshPort` 可改），`scripts\known_hosts_anzhi` 加了 `[127.0.0.1]:2203` 和 `[f-li.cn]:5913` 两行（同一把主机公钥）；`cloud.f-li.cn:6014` 已停。
-- **用户 2026-12-22 下午定的，都做完了**：① 推送 `main`（本节的提交一并推）；② 切换模板的白等问题改了 —— 只等已经在途的请求做完，等待中又有新请求进来，第一条出现 5 秒后就照切（回归 `tplcheck.mjs` 31 / 31、`guardtest.mjs` 49 / 49，明细见 [测试套件.md](relay-hub/测试套件.md)）；③ `verify_page.mjs`「强制 N」那条断言改成设置里「按时段分流」没开时不查（改后线上 46 / 46）；④ 「按对话的最小时长」不加；⑤ 上午冲突留下的备份（`refs/backup/stash-20261222-github-desktop`、`T:\TEMP\ai\20261222\relay-hub-conflict\`）和未跟踪的 `test_go_free.mjs.tmp.1560.8a364377ad41` 已删；⑥ 先 pull（合并 `4284593`，带进规则母本的 Codex 分工拆分和新的 `sync.bat`）再跑 `agents\sync.bat`（8 个客户端的规则文件和 skills 目录都已同步，`~\.agents\skills` 里 10 个只差换行符的旧副本归档在 `T:\TEMP\ai\20261222\agents-sync\`）。
+- **用户 2026-12-22 下午定的，都做完了**：① 推送 `main`（本节的提交一并推）；② 切换模板的白等问题改了（用户傍晚又把上限从 8 分钟改为 **1 分钟**）—— 只等已经在途的请求做完；等待中又有新请求进来，第一条出现 5 秒后就照切；一直只有旧请求在途最多等 1 分钟照切（回归 `tplcheck.mjs` 32 / 32、`guardtest.mjs` 49 / 49，明细见 [测试套件.md](relay-hub/测试套件.md)）；③ `verify_page.mjs`「强制 N」那条断言改成设置里「按时段分流」没开时不查（改后线上 46 / 46）；④ 「按对话的最小时长」不加；⑤ 上午冲突留下的备份（`refs/backup/stash-20261222-github-desktop`、`T:\TEMP\ai\20261222\relay-hub-conflict\`）和未跟踪的 `test_go_free.mjs.tmp.1560.8a364377ad41` 已删；⑥ 先 pull（合并 `4284593`，带进规则母本的 Codex 分工拆分和新的 `sync.bat`）再跑 `agents\sync.bat`（8 个客户端的规则文件和 skills 目录都已同步，`~\.agents\skills` 里 10 个只差换行符的旧副本归档在 `T:\TEMP\ai\20261222\agents-sync\`）。
 
 ## 19f 会话、代理和计费上线
 
