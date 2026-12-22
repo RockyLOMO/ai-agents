@@ -27,20 +27,29 @@ const write = (f, v) => { const p = path.join(root, f); fs.writeFileSync(p, type
 const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12), keyOf = uuid => sha(uuid.toLowerCase());
 const USER = 'tester', PW = 's3cret', ADMIN = { authorization: 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64') };   // 管理口令：2026-12-17 起管理端点一律要（本机也一样）
-const hits = [], mode = { glm: 'up', kimi: 'up', go: 'up' };   // 各模型在中转那头此刻的状态：up / down（429 + 1308 额度错误）；minimax-m4 一直是 down
+const hits = [], mode = { glm: 'up', kimi: 'up', go: 'up' };
+const conc = { model: '', status: 429, times: 0, calls: 0, failAuths: null, stepMs: 0, body: '', retryAfter: '' };   // 2026-12-22c 第 14 段：按模型 / key 注入 HTTP 429 并发限流
+const CONC_BODY = JSON.stringify({ error: { message: "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: test-conc-0001)", type: 'rate_limit_error' } });   // 各模型在中转那头此刻的状态：up / down（429 + 1308 额度错误）；minimax-m4 一直是 down
 const advertised = ['minimax-m4', 'glm-5.4', 'kimi-k3', 'MiniMax-M3.1-Flash'];   // 代理探测 key 清单（GET /v1/models）时中转报出来的模型，大小写原样
 const mock = http.createServer(async (req, res) => {
   if (req.headers['x-relay-proxy-probe']) {                     // 代理的探测：问分组的小请求回 {}，问模型清单的回 advertised
     req.resume();
     if (req.method === 'GET' && /\/v1\/models$/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: advertised.map(id => ({ id })) })); return; }
-    res.end('{}'); return;
+    const rg = req.headers.authorization === 'Bearer main-1234' ? 'rgA' : 'rgB';   // 第 14 段：让两把池子 key 在中转那边属于不同的中转分组（22d 跨组换 key 测试要用）
+    res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: `分组 ${rg} 下模型 no-such-model-probe 无可用渠道` } })); return;
   }
   const chunks = [];
   for await (const c of req) chunks.push(c);
   let body = {}; try { body = JSON.parse(req.headers['content-encoding'] ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)); } catch { body = {}; }   // 页面会顺手去问官方额度（GET、没有请求体）：不是 JSON 的请求体按空的算
   const site = req.url.startsWith('/go/') ? 'opencode' : 'new-api';
   if (req.method !== 'POST') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return; }
-  hits.push({ site, uri: req.url, model: body.model, auth: req.headers.authorization });
+  hits.push({ site, uri: req.url, model: body.model, auth: req.headers.authorization, effort: body.output_config?.effort || '', thinkingType: body.thinking?.type || '', budgetTokens: body.thinking?.budget_tokens ?? null, fmt: body.output_config?.format?.type || '', beta: String(req.headers['anthropic-beta'] || '') });
+  if (conc.model && body.model === conc.model && (conc.failAuths === null || conc.failAuths.includes(req.headers.authorization)) && conc.calls < conc.times) {
+    conc.calls++;
+    if (conc.stepMs) { try { write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + conc.stepMs)); } catch { /* ignore */ } }
+    res.writeHead(conc.status || 429, { 'content-type': 'application/json', ...(conc.retryAfter ? { 'retry-after': conc.retryAfter } : {}) });
+    res.end(conc.body || CONC_BODY); return;
+  }
   if (site === 'opencode' ? mode.go === 'down' : (body.model === glm || body.model === glm + '[1m]') ? mode.glm === 'down' : body.model === kimi ? mode.kimi === 'down' : body.model === m4) {
     res.writeHead(429); res.end('[1308] quota'); return;
   }
@@ -69,6 +78,7 @@ let child;
 const get = async (p, headers = {}) => (await fetch(relay + p, { headers: { connection: 'close', ...ADMIN, ...headers } })).text();
 const state = async () => JSON.parse(await get('/__relay_proxy_recent?json=1'));
 const health = async () => JSON.parse(await get('/__relay_proxy_health'));
+const getSettings = async () => JSON.parse((await raw('GET', '/__relay_proxy_recent?settings=1', { headers: ADMIN })).body);
 const html = tab => get('/__relay_proxy_recent?tab=' + tab);
 async function start() {
   child = spawn(process.execPath, ['--require', pc, script], { windowsHide: true, stdio: 'ignore' });
@@ -95,16 +105,16 @@ const raw = (method, p, { headers = {}, body = '' } = {}) => new Promise((res, r
   r.on('error', rej); r.end(body);
 });
 const json = o => JSON.stringify(o);
-const post = (session, model, headers = {}) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, model }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
+const post = (session, model, headers = {}, effort = null) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json(effort === null ? { session, model } : { session, model, effort }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
 const remote = { host: 'relay.example' }, auth = pw => ({ authorization: 'Basic ' + Buffer.from(USER + ':' + pw).toString('base64') });
 // 真实 Claude Code 的第一条请求有两条消息：user、system；之后才出现 assistant
 const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: '# Environment' }];
 const est = [...fresh, { role: 'assistant', content: [{ type: 'text', text: 'hi there' }] }, { role: 'user', content: 'and now' }];   // 已经聊过一轮：上一轮已结束、最后一条是用户的新输入（安全点，不是新会话）
-async function call(id, model = flash, { count = false, agent = AGENT, msgs = fresh } = {}) {
+async function call(id, model = flash, { count = false, agent = AGENT, msgs = fresh, extra = {} } = {}) {
   const n = hits.length;
-  const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: { 'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {}) }, body: JSON.stringify({ model, messages: msgs, max_tokens: 16 }) });
-  await res.text(); await delay(30);
-  return { status: res.status, h: res.headers, sent: hits.slice(n) };
+  const res = await fetch(relay + '/v1/messages' + (count ? '/count_tokens' : '') + '?beta=true', { method: 'POST', headers: { 'user-agent': agent, 'content-type': 'application/json', authorization: 'Bearer client', ...(id ? { 'x-claude-code-session-id': id } : {}) }, body: JSON.stringify({ model, messages: msgs, max_tokens: 16, ...extra }) });
+  const text = await res.text(); await delay(30);
+  return { status: res.status, h: res.headers, body: text, sent: hits.slice(n) };
 }
 let pass = 0, fail = 0;
 const check = (label, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + String(detail).split(PW).join('<pw>') + ')' : ''}`); };
@@ -322,10 +332,21 @@ try {
       const g11 = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); return s ? s.className + '|' + s.value + '|' + s.disabled + '|' + document.getElementById('err').textContent : 'missing'; })()`);
       check('12e 页面 POST 成功后自己刷新，下拉框是"选中 glm-5.4"的样子（高亮），右上角没有报错', g11 === 'fm on|glm-5.4|false|', g11);
       check('12f 代理那边真的强制了：下一条请求走 New API 的 glm-5.4', (await call(U)).sent[0].model === glm);
+      const pickFe = `select.fe[data-sid="${sid(U)}"]`;
+      const feSet = await ev(`(function () { var s = document.querySelector('${pickFe}'); if (!s) return 'missing'; s.focus(); s.value = 'low'; s.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()`);
+      await delay(1200);
+      const g11fe = await ev(`(function () { var s = document.querySelector('${pickFe}'); return s ? s.className + '|' + s.value + '|' + s.disabled + '|' + document.getElementById('err').textContent : 'missing'; })()`);
+      const cFe = await call(U);
+      check('12f2 选思考级别 low（模型已是 glm-5.4）：POST 把模型和思考一起带上 → .fe 高亮选中 low，下一条上游请求体带 output_config.effort=low', feSet === 'ok' && g11fe === 'fe on|low|false|' && sessionOf(await state(), U).force.effort === 'low' && cFe.sent[0].effort === 'low' && cFe.h.get('x-relay-proxy-effort') === 'low', g11fe + ' ' + models(cFe));
+      await ev(`(function () { var s = document.querySelector('select.fm[data-sid="${sid(U)}"]'); s.focus(); s.value = 'kimi-k3'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      await delay(1200);
+      const feKeep = await ev(`(function () { var a = document.querySelector('select.fm[data-sid="${sid(U)}"]'), b = document.querySelector('${pickFe}'); return a.value + '|' + b.value; })()`);
+      check('12f3 换强制模型为 kimi-k3 时思考级别保持 low 不丢', feKeep === 'kimi-k3|low' && sessionOf(await state(), U).force.effort === 'low', feKeep);
       await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); s.focus(); s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
       await delay(1200);
       const g11b = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); return s.className + '|' + s.value; })()`);
-      check('12g 选回「跟随规则」：取消了（下拉框不再高亮）；之后按规则走 = 延续现在答话的模型（强制期间一直是 GLM 在答，2026-12-17 起不跳回 Flash）', g11b === 'fm|' && !sessionOf(await state(), U).force && (await call(U)).sent[0].site === 'new-api', g11b);
+      const g11c = await ev(`(function () { var s = document.querySelector('${pickFe}'); return s.className + '|' + s.value; })()`);
+      check('12g 选回「跟随规则」：取消了（模型和思考两个下拉框都不再高亮、思考也回到跟随）；之后按规则走 = 延续现在答话的模型', g11b === 'fm|' && g11c === 'fe|' && !sessionOf(await state(), U).force && (await call(U)).sent[0].site === 'new-api', g11b + ' / ' + g11c);
       check('12h 整个过程页面脚本没有抛异常', exceptions === 0, 'exceptions=' + exceptions);
     } finally {
       try { ws?.close(); browser.kill(); } catch { /* 已经走了 */ }
@@ -333,6 +354,119 @@ try {
       try { fs.rmSync(prof, { recursive: true, force: true }); } catch { /* 无妨 */ }
     }
   }
+
+  console.log('=== 13 强制思考级别（2026-12-22c）：API 白名单、上游请求体改写、跨模型 thinking 硬校验、落盘读回 ===');
+  await resetCool();
+  await reload({ claude_session_force: true, retry_waits_ms: [], persist_file: statePath }, async () => !!(await state()).persist && (await health()).sessionRouting.force === true);
+  const EF = randomUUID(); await call(EF);
+  const pE1 = JSON.parse((await post(sid(EF), glm, {}, 'low')).body), sE1 = await html('sessions'), jE1 = await state();
+  check('13a 设模型 + effort=low：200、JSON force 带 effort，「会话」tab 仍是 13 列，多一个思考下拉框（.fe 选中 low 高亮、.fm 照旧选中 glm-5.4，两者各 N 个）', pE1.ok && pE1.effort === 'low' && sessionOf(jE1, EF).force.effort === 'low' && (sE1.match(/<th[ >]/g) || []).length === 13 && sE1.includes(`<select class="fe on" data-sid="${sid(EF)}"`) && sE1.includes('<option value="low" selected>思考 low</option>') && (sE1.match(/<select class="fe(?: on)?" data-sid="/g) || []).length === jE1.sessions.length && (sE1.match(/<select class="fm(?: on)?" data-sid="/g) || []).length === jE1.sessions.length, pE1.ok + ' ' + json(sessionOf(jE1, EF).force));
+  const badEff1 = await post(sid(EF), glm, {}, 'turbo'), badEff2 = await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(EF), model: glm, effort: 123 }) }), badEff4 = await post(sid(EF), 'no-such-model-xyz', {}, 'low');
+  check('13b 非法 effort（turbo / 数字 123）/ 模型不在清单里 → 全 400，原来的强制记录一个字不变', [badEff1, badEff2, badEff4].every(r => r.status === 400) && sessionOf(await state(), EF).force.effort === 'low' && sessionOf(await state(), EF).force.model === glm, [badEff1.status, badEff2.status, badEff4.status].join(','));
+  const cancB = JSON.parse((await post(sid(EF), '', {}, 'max')).body);
+  check('13b2 model 传空 = 取消强制：哪怕客户端把当前思考值 max 一起发上来，也是整体取消（200、force 清掉、响应不带 effort）', cancB.ok && cancB.model === '' && !('effort' in cancB) && !sessionOf(await state(), EF).force, json(cancB));
+  await post(sid(EF), glm, {}, 'low');
+  const pE2 = JSON.parse((await post(sid(EF), glm, {}, 'HIGH')).body), pE3 = JSON.parse((await post(sid(EF), glm)).body), fE3 = sessionOf(await state(), EF).force;
+  check('13c effort 大小写不敏感（HIGH → high）；POST 不带 effort 字段 = 跟随（清掉 effort，JSON 里不出现空的 effort 键）', pE2.ok && pE2.effort === 'high' && pE3.ok && !('effort' in fE3), json([pE2, fE3]));
+  await post(sid(EF), glm, {}, 'max');
+  const EF2 = randomUUID();
+  const cE1 = await call(EF2, glm, { extra: { thinking: { type: 'disabled' }, output_config: { format: { type: 'json_schema' } } } });   // 先不设强制：同模型原样透传 disabled
+  await post(sid(EF2), glm, {}, 'low');
+  const cE2 = await call(EF2, glm, { extra: { thinking: { type: 'disabled' }, output_config: { format: { type: 'json_schema' }, effort: 'high' } } });   // 第一次发（本来会走流式快路径）也必须改写
+  const cE3 = await call(EF2, glm, { extra: { thinking: { type: 'enabled', budget_tokens: 1024 } } });
+  const cE4 = await call(EF2, glm, { count: true });
+  check('13d 没强制时 output_config / thinking 原样不动（响应头也不带 x-relay-proxy-effort）', cE1.status === 200 && cE1.sent[0].thinkingType === 'disabled' && cE1.h.get('x-relay-proxy-effort') === null, json([cE1.sent[0].thinkingType]));
+  check('13e 强制 effort=low：上游收到 output_config.effort=low（覆盖客户端自己的 high）、thinking 从 disabled 改成 adaptive、output_config.format 保留、anthropic-beta 带 effort、响应头 x-relay-proxy-effort=low', cE2.status === 200 && cE2.sent.length === 1 && cE2.sent[0].effort === 'low' && cE2.sent[0].thinkingType === 'adaptive' && cE2.sent[0].fmt === 'json_schema' && cE2.sent[0].beta.includes('effort-') && cE2.h.get('x-relay-proxy-effort') === 'low', json([cE2.status, cE2.sent[0], cE2.h.get('x-relay-proxy-effort')]));
+  check('13f 客户端发 enabled + budget_tokens=1024：强制思考级别时统一改成纯 adaptive + effort（避免 budget 和 effort 抢控制）', cE3.sent[0].thinkingType === 'adaptive' && cE3.sent[0].budgetTokens === null && cE3.sent[0].effort === 'low', json(cE3.sent[0]));
+  check('13g count_tokens 不改请求体里的思考字段（只改 /v1/messages）', cE4.status === 200 && cE4.sent[0].effort === '', json(cE4.sent[0]));
+
+  const EF3 = randomUUID();
+  await call(EF3, flash);                                  // EF3 先在 Flash / OpenCode 上答过一次
+  await post(sid(EF3), glm);                               // 只强制模型 glm-5.4、不强制思考：客户端关了 thinking → 跨模型硬校验照旧拦 400 thinking
+  const cX0 = await call(EF3, flash, { msgs: est, extra: { thinking: { type: 'disabled' } } });
+  await post(sid(EF3), glm, {}, 'medium');                 // 同样跨模型 + 强制 effort=medium：thinking 要改成 adaptive，不再拿 thinkingOff 拦
+  const cX1 = await call(EF3, flash, { msgs: est, extra: { thinking: { type: 'disabled' } } });
+  check('13h 对照：跨模型强制 glm-5.4 但思考跟随，客户端 thinking:disabled 仍被「glm-5.4 的 thinking 关不掉」硬校验拦 400（原有保护没削弱）', cX0.status === 400 && cX0.h.get('x-relay-proxy-reject') === 'thinking' && cX0.sent.length === 0, cX0.status + ' ' + cX0.h.get('x-relay-proxy-reject'));
+  check('13i 跨模型强制 glm-5.4 + effort=medium：thinking:disabled 不再误拦，实际发往 glm-5.4 的请求已改成 adaptive + medium', cX1.status === 200 && cX1.sent.length === 1 && cX1.sent[0].model === glm && cX1.sent[0].thinkingType === 'adaptive' && cX1.sent[0].effort === 'medium', cX1.status + ' ' + json(cX1.sent));
+
+  await save(); await restart();
+  const jE4 = await state(), cE5 = await call(EF2, glm, { extra: { thinking: { type: 'disabled' } } });
+  check('13j 存盘 → 重启：强制思考级别（medium / low）跟着 force 一起读回并继续生效', sessionOf(jE4, EF2).force?.effort === 'low' && sessionOf(jE4, EF3).force?.effort === 'medium' && cE5.sent[0].effort === 'low' && cE5.sent[0].thinkingType === 'adaptive', json(sessionOf(jE4, EF2).force));
+  await save();
+  const tE = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  tE.sessions.find(s => s[0] === keyOf(EF2))[3].effort = 'bogus-effort';
+  fs.writeFileSync(statePath, json(tE)); await restart();
+  const fEBad = sessionOf(await state(), EF2).force;
+  check('13k 状态文件被改坏（effort 写成不认识的值）：读回时只丢掉 effort，强制模型本身保住，思考跟随客户端', fEBad?.model === glm && !('effort' in fEBad), json(fEBad));
+  await post(sid(EF), ''); await post(sid(EF2), ''); await post(sid(EF3), '');
+
+  console.log('=== 14 429 并发数限流自动重试（2026-12-22c，kimi "concurrent request limit"）：自动重试不能丢、不切模型兜底、不熔断 key、不记额度 ===');
+  const offConc = () => { conc.model = ''; conc.status = 429; conc.times = 0; conc.calls = 0; conc.failAuths = null; conc.stepMs = 0; conc.body = ''; conc.retryAfter = ''; };
+  await reload({ retry_waits_ms: [20, 40], max_attempts: 12, key_pick: 'session-sticky' }, async () => (await health()).retry.maxAttempts === 12 && json((await getSettings()).routing.retry_waits_ms) === '[20,40]');
+  await resetCool();
+  const S429a = randomUUID();
+  Object.assign(conc, { model: kimi, times: 1, calls: 0, failAuths: null, stepMs: 0 });
+  const hQ0 = await health();
+  const cQ1 = await call(S429a, kimi), callsQ1 = conc.calls;
+  offConc();
+  const hQ1 = await health(), qCallsAfter1 = hQ1.quota.calls, qCallsBefore1 = hQ0.quota.calls;
+  check('14a 第一把 key 回 kimi 的 concurrent request limit 429 → 代理不交给客户端、立刻换另一把 key 重试成功（两把 key 各发 1 次，全是 kimi 模型，没切 glm 兜底）', cQ1.status === 200 && callsQ1 === 1 && cQ1.sent.length === 2 && cQ1.sent.every(h => h.model === kimi) && cQ1.sent[0].auth !== cQ1.sent[1].auth, cQ1.status + ' ' + json(cQ1.sent.map(h => [h.model, h.auth])));
+  check('14b 429 并发限流不熔断 key（两把 key 仍是 active）、不记进「额度限制」（该模型的额度限制次数没变）、最近记录最终记 200 成功', hQ1.keyPool.keys.filter(k => k.upstream === 'new-api').every(k => k.state === 'active') && qCallsAfter1 === qCallsBefore1 && lastOf(await state(), S429a)?.status === 200, json([hQ1.keyPool.keys.map(k => k.state), qCallsBefore1, qCallsAfter1]));
+
+  // 14c：两把 key 连着都回 429 并发限流，且假时钟不动（concSkip 不自然过期）→ 走退避休眠后仍继续重试，最后 200，不丢
+  const S429c = randomUUID();
+  Object.assign(conc, { model: kimi, times: 2, calls: 0, failAuths: null, stepMs: 0 });
+  const cQ2 = await call(S429c, kimi);
+  offConc();
+  check('14c 两把 key 连续报 429 并发限流 → 退避后接着重试第 3 次成功（客户端 200，3 次尝试全在 kimi 上，没丢也没切兜底）', cQ2.status === 200 && cQ2.sent.length === 3 && cQ2.sent[0].auth !== cQ2.sent[1].auth && cQ2.sent.every(h => h.model === kimi), cQ2.status + ' ' + json(cQ2.sent.map(h => [h.model, h.auth])));
+
+  // 14d：上游一直 429 并发限流 → 重试次数 max_attempts 用完才交回 429 + Retry-After（绝不切成 glm-5.4）
+  await reload({ max_attempts: 5, retry_waits_ms: [20] }, async () => (await health()).retry.maxAttempts === 5);
+  const S429d = randomUUID();
+  Object.assign(conc, { model: kimi, times: 999, calls: 0, failAuths: null, stepMs: 0, retryAfter: '2' });
+  const cQ3 = await call(S429d, kimi);
+  offConc();
+  check('14d 持续 429 并发限流：严格按 max_attempts（5 次）自动重试、一次都没打去兜底 glm-5.4；次数用完后回 429 原文 + Retry-After（交客户端原生 429 重试，不丢成连接断开 / 403）', cQ3.status === 429 && cQ3.sent.length === 5 && cQ3.sent.every(h => h.model === kimi) && cQ3.h.get('retry-after') === '2' && /concurrent request limit/.test(cQ3.body), cQ3.status + ' sends=' + cQ3.sent.length + ' ra=' + cQ3.h.get('retry-after'));
+
+  // 14f/14g/14h（2026-12-22d）：上游用 HTTP 403 回同一句并发限流（线上 18:40 实见：老 403 分支只睡 WAITS 不换组，75 秒后回 429）
+  await reload({ retry_waits_ms: [1000, 2000], max_attempts: 12, key_pick: 'sticky' }, async () => (await health()).retry.maxAttempts === 12 && json((await getSettings()).routing.retry_waits_ms) === '[1000,2000]' && (await health()).keyPool.pick === 'sticky');
+  await resetCool();
+  // 确认池里两把 key 的中转分组分别读到了 rgA / rgB（启动时探测回来的）
+  for (let i = 0; i < 60; i++) { const ks = (await health()).keyPool.keys.filter(k => k.upstream === 'new-api'); if (ks.some(k => k.relayGroup === 'rgA') && ks.some(k => k.relayGroup === 'rgB')) break; await delay(100); }
+  const rgsInit = (await health()).keyPool.keys.filter(k => k.upstream === 'new-api').map(k => k.relayGroup).sort().join(',');
+  check('14f0 测试池两把 key 的中转分组已从探测读回（rgA / rgB）', rgsInit === 'rgA,rgB', rgsInit);
+
+  // 14f：第一把 403 并发 → 立即跨中转分组换到另一把 key 200；retry_waits_ms 设为 1000ms 以证明根本没睡退避、没切 glm 兜底（即便有 glm 兜底链也不切）
+  const S403a = randomUUID();
+  Object.assign(conc, { model: kimi, status: 403, times: 1, calls: 0, failAuths: null, stepMs: 0 });
+  const t403 = Date.now(), cQ5 = await call(S403a, kimi), ms403 = Date.now() - t403, callsQ5 = conc.calls;
+  offConc();
+  check('14f 403 并发限流：不等退避立即换另一个中转分组的 key 重试成功（200，两次都打在 kimi，没睡 1000ms 退避、没切 glm 兜底）', cQ5.status === 200 && callsQ5 === 1 && cQ5.sent.length === 2 && cQ5.sent.every(h => h.model === kimi) && cQ5.sent[0].auth !== cQ5.sent[1].auth && ms403 < 900 && cQ5.h.get('x-relay-proxy-model') === null, `status=${cQ5.status} ms=${ms403} ` + json(cQ5.sent.map(h => h.auth)));
+
+  // 14g：两个组都各 403 一次（假时钟不走）→ 跨组没得换后落到原 403 退避（WAITS[0]=1000ms）睡完继续重试，第 3 次 200，绝不把 403 给客户端
+  await reload({ key_pick: 'session-sticky', retry_waits_ms: [300] }, async () => (await health()).keyPool.pick === 'session-sticky' && json((await getSettings()).routing.retry_waits_ms) === '[300]');
+  await resetCool();
+  const S403b = randomUUID();
+  Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
+  const cQ6 = await call(S403b, kimi);
+  offConc();
+  check('14g 403 并发跨组都试过仍限流 → 落回原退避后接着重试成功（200，第 3 次成功，两次限流打在不同 key 上）', cQ6.status === 200 && cQ6.sent.length === 3 && cQ6.sent[0].auth !== cQ6.sent[1].auth && cQ6.sent.every(h => h.model === kimi), cQ6.status + ' ' + models(cQ6));
+
+  // 14h：403 并发一直不放过（max_attempts = 3、小退避）→ 无论重试后成功还是预算耗尽，客户端绝收不到原始 403（要么 200 兜底成功，要么 429 concurrent-limit-exhausted）
+  await reload({ max_attempts: 3, retry_waits_ms: [50] }, async () => (await health()).retry.maxAttempts === 3 && json((await getSettings()).routing.retry_waits_ms) === '[50]');
+  Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
+  const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
+  offConc();
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-22d'));
+  check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
+
+  // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
+  mode.kimi = 'down';
+  const cQ4 = await call(randomUUID(), kimi);
+  mode.kimi = 'up';
+  await resetCool();
+  await reload({ max_attempts: 12, retry_waits_ms: [] }, async () => (await health()).retry.maxAttempts === 12);
+  check('14e 对照：429 [1308] 额度错误照旧按原规则切兜底 glm-5.4（model-quota 行为没变）', cQ4.status === 200 && cQ4.sent.some(h => h.model === kimi) && cQ4.sent.some(h => h.model === glm), models(cQ4));
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

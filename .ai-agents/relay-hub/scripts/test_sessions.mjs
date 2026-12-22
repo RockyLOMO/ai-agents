@@ -1,7 +1,7 @@
 // 本地假上游、独立时钟和内存会话，不连接真实服务。
 // 2026-12-17 起的语义（实施计划 5.2 / 5.4）：跨模型只在安全点做（上一轮已经结束、最后一条是用户的新输入）；工具循环中一律不跨（没验证过的适配不开）。
 // 空闲时长只是"既有 Flash 会话要不要迁到 GLM"的辅助条件，不再是理由（禁止只因空闲 10 分钟跨模型）；被 GLM 全池限额挤到兜底模型的会话到了安全点自己回 GLM（2026-12-17b 起：不再特殊退回 Flash，按配置里的普通兜底链走 glm-5.4 → kimi-k3，Flash 一次都不发）；
-// 路由里的会话上限是 session_max（默认 100，2026-12-22b 起）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
+// 路由里的会话上限是 session_max（默认 100，2026-12-22c 起）、过期看 session_ttl_minutes，不再跟"最近调用"的 recent_page_count 走。
 // 2026-12-17b：夜间 1000 > 高峰分流 900 > 手动 800 > 已有绑定 700；空闲阈值是 weekday-peak 规则自己的 switch.idleMinutes（旧配置 claude_session_idle_minutes 编译进去）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

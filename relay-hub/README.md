@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；本次构建 `2026-12-22b`（候选，未部署；线上是 `22a`），线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-22d`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,11 +16,47 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-22b 用量金额 2 位小数 + 会话上限默认 100（候选，本地完成未部署）
+## 2026-12-22d 403 并发限流也跨中转分组立即换 key（22c 的线上补全）
+
+- **线上实测起因（22c 上线后 18:38–18:40）**：22c 上线后看板出现了「并发限流，重试后成功」的正常记录，但 18:40:06 会话 `8ca991db5917` 仍有一条 **84.6 秒后回 HTTP 429** 的错误，详情原文还是那句 `You've reached your concurrent request limit. Please wait...`。
+- **拉线上代理日志查明的根因（实测，不是推测）**：new-api 对 Kimi 并发限流**有时回的是 HTTP 403**（正文同样带 `concurrent` 那句英文），不只是 429。这条请求从 18:38:41 起进了老的 **`403-concurrent`** 分支（22c 特意没动它）：
+  - 老分支只按 `retry_waits_ms`（3 + 6 + 12 + 24 + 30 = **75 秒**）干等退避，**不主动换 key**；循环顶部重新选 key 时「最小时长」（`key_pick = sticky`）总选组 a 盯着的 `#1(jszt)` 或组 d 盯着的 `#10(huyi)` —— 6 次尝试全落在这两组（`#10, #1, #1, #10, #1, #1`）。
+  - 同一时段组 b 的 `#4(zhgyl)` 在别的会话上连续 200（3.8–4.3 秒首字节），但这 6 次一次都没轮到它。期间每次检查兜底 `glm-5.4` 都因「工具循环还没结束」（跨模型硬校验 `history`）不能切，所以 `hasNext = false`，也不走兜底模型。
+  - 第 75 秒退避用完后走老分支的 `concurrent429()`：代理自己给客户端回 **HTTP 429**（`rate_limit_error`、`x-relay-proxy: concurrent-limit-exhausted`），而看板「最近记录」的 `err` 字段记的是上游报错原文（`tr.errMsg`），所以弹窗标题是 HTTP 429、正文却是上游那句英文。用户 17:24:58 报的 429 很可能也是这条老路径产出的。
+- **22d 的改法（只动入口 403 并发分支，429 分支维持 22c 不变）**：在 403 `concurrent` 分支开头加一步**跨中转分组立即换 key 重试**：
+  - 条件：池子请求（`pooled`）且当前 key 的中转分组（`relayGroup`）已知（非空）；把刚报 403 限流的 key 放进本请求私有的 `concSkip`（避开 3 秒，上游带 `Retry-After` 时按其值封顶 15 秒，不写池子冷却、不影响别的请求）；在池子当前可用 key 里找**中转分组非空且与当前分组不同、且不在 `concSkip` 避开期**的 key（`others`）。
+  - `others` 非空且还在 `max_attempts` / `retry_budget_ms` 预算内 → `weightedPick` 立即挑一把重发（不等退避、不熔断 key、不切模型），直到这些跨组 key 都在本请求里试过。
+  - **没有跨组可换的 key 时**（例如单中转分组、mock 池 `relayGroup` 为空、或各组刚都试过且避开期没过）→ **原样落入 16h 以来的 403 并发退避 / 让给下一层兜底模型 / `concurrent429()` 归一逻辑**，一行没改。这样 `test_resources` D1（700ms 预算精确打 3 次）和 `test_release_routing` D06/M07/C06（让层 GLM 与 `concurrent-limit-exhausted` 标记）全部原样通过，客户端永远收不到原始 403。
+- **版本 / 测试 / 快照**：`BUILD = '2026-12-22d'`，入口 SHA-256 前 16 位 `1922E834A996F538`，快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-22d\`。测试池两把 key 由 mock 探测分成 `rgA`/`rgB` 两个中转分组，新增 `14f`–`14h`（403 跨组立即换 key 不睡退避不切模型、跨组试过仍限流落回原退避后成功、持续 403 客户端绝不收到原始 403）。按改动范围跑 `test_force`（86）、`test_routing_core`（635）、`test_resources`（331）、`test_release_routing`（494）、`test_chain`（31）全过，未跑全量。
+
+## 2026-12-22c 强制思考级别 + 429 并发数限流自动重试（含 22b）
+
+**① 强制思考级别（会话级 `output_config.effort`）**
+
+- 在「会话」tab 最后一列、模型下拉框旁边多了一个思考下拉框：`思考跟随`（默认，不改客户端发来的思考参数）/ `思考 low` / `思考 medium` / `思考 high` / `思考 max`。两个下拉框放在同一格（第 13 列），改其中一个会把两个值一起 `POST ?force=1`（`{ session, model, effort }`）。选「跟随规则」取消模型时思考一起取消；没选强制模型时单选思考下拉框会在右上角提示「先选一个强制模型」，不发请求。
+- 设了强制思考级别后，这个会话所有 `/v1/messages` 请求（`count_tokens` 不改）发上游前都会整份改写请求体：`output_config.effort` 写成强制值（保留 `output_config` 里其它键如 `format`），`thinking` 只要不是 `adaptive` 就统一改成 `{ type: "adaptive" }`（`disabled` 在 `kimi-k3.2-flash` 上会直接 400；`enabled + budget_tokens` 会和 `effort` 抢控制），并补上 `anthropic-beta: effort-2025-11-24`（若还没有）。因为这种改写必须拿到完整请求体，这类请求**不走第一块边收边发的流式快路径**。
+- 跨模型硬校验里，「请求关了 thinking 而目标模型 thinking 关不掉」这一条在会话强制了思考级别时不拦（因为发出去时 `thinking` 已经被改成 `adaptive`）；没强制思考级别的会话这条保护原样保留。
+- 接口与持久化：`POST ?force=1` 的 `effort` 白名单是 `''`（跟随）和 `low / medium / high / max`（大小写不敏感），其它值（或非字符串）回 400 且不改变原状态；`model: ''` 永远清掉整个强制记录。`force` 存进状态文件 / 读回 / 会话 JSON 时都只在 `effort` 非空时带这个键（老数据格式不变）。响应头 `x-relay-proxy-effort: <level>` 只在这次请求真的被强制了思考级别时返回，方便排查。
+- 注意：强制思考级别是「网关侧覆盖」，对客户端透明。它**不会**替你省客户端已经发出的 `thinking` 参数解析（那些本来就在请求里），但会真实改变上游生成思考的长度（见实测评估 `glm-5.4` / `kimi-k3.2-flash` 对 `output_config.effort` 有响应）。
+
+**② HTTP 429 并发数限流自动重试（修 kimi-k3.2-flash 报 `concurrent request limit` 被直接透传给客户端的问题）**
+
+- 起因（2026-12-22 17:24 用户报）：`kimi-k3.2-flash` 在 key #10（中转分组 `huyi`）上回 `HTTP 429`：`You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.`。之前 `classifyError` 只在 **403** 上认并发限流；这个 429 既不含 `rate limit` / `请求数限制`（`key_error_pattern`）也不含 `1308 / 2056`（`fallback_error_pattern`），被判成 `pass` 直接原样透传给客户端（零重试，回合直接报错）。
+- 现在：`classifyError` 在主站 429（`fbOn` 时）先用 `RE.concLimit` 认「并发数限流」（英文 `concurrent … limit` / `concurrency limit` / `max_concurrent` / `too many concurrent`，中文 `并发…限制/上限/过多` / `并发数`），归为 `concurrent`（`reason = '并发限流（429）'`）。`rate limit`、1308/2056、非主站 429 的判断顺序与结果完全不变。
+- 入口对 **429 并发限流**的处理（和 403 并发限流分开，403 原逻辑一行没动）：
+  1. **不熔断 key、不写 `keyCool`/`pairCool`、不记进「额度限制」**（这是瞬时限流，不是额度用尽或 key 坏了，不影响别的会话用这把 key）。
+  2. **先换 key 立即重试（不等退避）**：在这个请求自己的内存名单 `concSkip`（`key.id → 避开截止时间`，默认 3 秒、上游带 `Retry-After` 时取其值封顶 15 秒，只在本次请求内有效）里短时避开刚报 429 的 key，优先挑**中转分组（`relayGroup`）不同**的可用 key 马上重发；不同中转分组的没有了才在同分组里挑没避开的。
+  3. 此刻所有可用 key 都在 `concSkip` 避开期里时，按 `retry_waits_ms`（带 `retry_jitter`）**退避休眠后接着重试**；退避序列走完了就按最后一档接着等（不像 403 那样 5 次退避完就放弃）。
+  4. **不因它切兜底模型**：不会因为 `kimi-k3.2-flash` 瞬时并发满就切去 `glm-5.4`（用户定：「是限流的，记得自动重试，不能丢」）。
+  5. 只有到达 `max_attempts`（默认 12）或 `retry_budget_ms`（默认 120 秒）时才停止重试，把上游 **429 原文 + `Retry-After`**（上游没带就补 `final_retry_after_s`，默认 15 秒）交回客户端，让 Claude Code 走原生 429 重试，绝不把 429 变成连接断开或静默丢请求。客户端中途断开则立即停止重试。
+
+**版本 / 验证**：`BUILD = '2026-12-22c'`，快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-22c\`（入口 SHA-256 前 16 位 `DC71B7C5BF7313D1`）。按改动范围跑了 7 套本地套件全过（`test_routing_core` 635、`test_force` 82、`test_sessions` 177、`test_settings` 138、`test_persist` 150、`test_upstreams` PASS、`test_chain` 31；未跑全量及未覆盖套件，清单见 `测试套件.md`）。
+
+## 2026-12-22b 用量金额 2 位小数 + 会话上限默认 100（2026-12-22 18:03 已上线，随后并入 22c）
 
 - **用量 tab 金额保留 2 位小数**：`usd` 从最多 9 位小数改为固定 2 位（`$x.xx`）。OpenCode 按订阅标价折算的金额不再出现 `$0.0040153*` 这种长小数；合计按总金额算到 2 位，不是各格四舍五入后相加，单格不足半分显示 `$0.00`（`unpriced` 的 `*` 标记照旧）；New API 本来就是 $0.01 的整数倍，显示不变。
 - **会话 tab 默认上限 100、默认保留 3 天**：`DEFAULTS.session_max` 从 10000 改为 100，`session_ttl_minutes` 默认本来就是 4320（3 天）。被强制的会话和在途会话仍不被上限淘汰（和原来一样）。
-- 线上（AnZhi）在 2026-12-22 17:10 已经把 `session_max: 100`、`session_ttl_minutes: 4320` 热加载进配置，不用等这个 build 就已是 100 / 3 天；用量金额的 2 位小数是代码改动，要部署 `2026-12-22b` 才生效。
+- 线上（AnZhi）在 2026-12-22 17:10 已经把 `session_max: 100`、`session_ttl_minutes: 4320` 热加载进配置，配置文件里这两条保留着（不删）；代码默认上限也是 100，部署后一致。
 
 ## 2026-12-22a 「最小时长」到点换 key
 

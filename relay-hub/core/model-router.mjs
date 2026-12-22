@@ -11,6 +11,7 @@ const MIN = 60e3, DAY = 864e5, BJ = 8 * 3600e3;
 // ---- 模型名与时间 ----
 // 模型名归一：小写、去掉 [1m] 之类后缀。选路、统计、规则都用归一名字；写进请求体用原文（上游那边的写法区分大小写、后缀有意义）。
 export const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
+export const FORCE_EFFORTS = ['low', 'medium', 'high', 'max'];   // 会话强制思考级别（output_config.effort）允许的值（2026-12-22c）
 // "HH:MM" → 当天第几分钟；写得不合法是 NaN
 export const dayMinute = s => { const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(s ?? '').trim()); return m ? Number(m[1]) * 60 + Number(m[2]) : NaN; };
 export const bjMinute = now => { const d = new Date(now + BJ); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
@@ -470,9 +471,11 @@ export class ModelRouter {
   switchOk(ctx, d) {
     const reg = this.registry, h = d.history, s = ctx.hasSession ? ctx.session : null, bound = s?.bindings.get(canon(ctx.requested)) || null;
     const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
+    const needs = count ? {} : { ...historyNeeds(h) };   // 会话强制了思考级别时发送前会把 thinking 改成 adaptive（disabled 不再成立），别再用"请求里关了 thinking"拦跨模型
+    if (ctx.force && FORCE_EFFORTS.includes(ctx.force.effort)) needs.thinkingOff = false;
     const v = validateSwitch({ to: { logicalModel: d.intentModel, providerId: toProv, caps: reg.caps(d.intentModel, toProv) },
       from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy, forced: !!d.forcedByDeadline,
-      midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs: count ? {} : historyNeeds(h), toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
+      midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs, toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     this.switchWhy = v.ok ? '' : v.code;
     return v.ok;
   }

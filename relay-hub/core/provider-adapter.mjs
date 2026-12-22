@@ -27,6 +27,15 @@ export function swapModel(body, model) {
   o.model = model;
   return Buffer.from(JSON.stringify(o));
 }
+// 会话强制思考级别（2026-12-22c）：整份解析后写 output_config.effort（保留 output_config 里别的键，比如 format）；
+// thinking 不是 adaptive 时统一改成 { type: 'adaptive' }（disabled 在 kimi-k3.2-flash 上直接 400；enabled + budget_tokens 会跟 effort 抢控制）。
+// 只在会话设了强制思考级别时才调用，调用方按 (wireModel, effort) 缓存结果。
+export function applyEffort(body, effort) {
+  const o = JSON.parse(body.toString('utf8'));
+  o.output_config = { ...(o.output_config && typeof o.output_config === 'object' && !Array.isArray(o.output_config) ? o.output_config : {}), effort };
+  if (!o.thinking || typeof o.thinking !== 'object' || Array.isArray(o.thinking) || o.thinking.type !== 'adaptive') o.thinking = { type: 'adaptive' };
+  return Buffer.from(JSON.stringify(o));
+}
 // 整份解析（只在要跨模型 / 判断安全点 / model 不在开头时才调用；普通同模型请求不解析）
 export function parseRequest(body) {
   try { const o = JSON.parse(body.toString('utf8')); return o && typeof o === 'object' && !Array.isArray(o) ? o : null; } catch { return null; }
@@ -61,6 +70,9 @@ export const redact = (text, redactor = redactDefault) => redactor(text);
 // （2026-12-11 直连一个只开了几个模型的令牌时见到的，只有英文的）；只是这个 key × 这个模型的事。
 export const RE = {
   concurrent: /concurrent/i,
+  // 2026-12-22c：HTTP 429 里的"并发数限流"（如 kimi-k3.2-flash 的 "You've reached your concurrent request limit..."）。
+  // 只认并发相关的词，不认 rate limit / 2056 / 1308（那些仍走 key-limit / model-quota）
+  concLimit: /concurrent\s+(?:[a-z]+\s+){0,2}limit|concurrency\s+limit|max[_\s-]?concurrent|too\s+many\s+concurrent|并发.{0,8}(?:限制|超限|上限|过多|已满)|并发数/iu,
   keyOnly: /无可用渠道|无权访问|无权使用|no access to model|no available channel/,
   banned: /封禁|banned/,
   nomodel: /model_not_found|无可用渠道|no available channel/i,
@@ -228,6 +240,7 @@ export function classifyError(o) {
     return { ...r, kind: 'no-channel', nomodel, group: gm ? (gm[1] || gm[2]) : '', until: now + (nomodel ? KEY_NOMODEL_MS : o.cooldownMs), reason: nomodel ? '模型无可用渠道（503）' : '上游 503' };
   }
   if (status === 429 && fbOn) {
+    if (primary && RE.concLimit.test(body)) return { ...r, kind: 'concurrent', reason: '并发限流（429）' };   // 2026-12-22c：429 并发数限流 → 跟并发限流一样重试（入口对 429 先换 key 再退避，不熔断、不记额度、不换模型兜底）
     if (pooled && (KEY.test(body) || !primary)) return { ...r, kind: 'key-limit', scope: 'key', until: Math.max(o.coolUntil(body, now), now + o.cooldownMs), quotaRecord: !primary || RE.quota.test(body) ? 'key' : null, quotaEvidence: true, reason: 'key 自身限额（429）' };   // 中转侧对这个 key / 用户的频率或额度限制：换 key 就能解决，不算"模型的额度用尽"
     if (FB.test(body) || (o.peakGlm && RE.peakGlm.test(body))) {   // 额度类错误：熔断"这个 key × 这个模型"，同一个请求先换一个 key 试，不行再换模型（429 表示请求未被处理，重发没有副作用）
       const ec = RE.code.exec(body);

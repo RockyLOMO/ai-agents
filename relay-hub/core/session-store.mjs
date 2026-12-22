@@ -111,7 +111,7 @@ export class SessionStore {
         if (ext) a.push(ext);
         return a;
       }) },
-      e.stats || null, e.force ? { model: e.force.model, as: e.force.as, at: e.force.at } : null]);
+      e.stats || null, e.force ? { model: e.force.model, as: e.force.as, ...(e.force.effort ? { effort: e.force.effort } : {}), at: e.force.at } : null]);
   }
   restore(list, { statsOf, forceOk, providerOf } = {}) {  // 读回一份（16h 的 v1 或本版的 v2）。statsOf = 统计那一段的校验函数、providerOf = 逻辑模型 → 首选 provider（入口提供）；不合法的项只丢那一项
     let n = 0;

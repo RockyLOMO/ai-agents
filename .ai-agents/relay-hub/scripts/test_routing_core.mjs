@@ -425,7 +425,7 @@ try {
   eq(pSt.choose(GLM, [0, 1], null, nowK + 1000), 0, 'D4b 没到 key_hold_seconds 继续用它');
   eq(pSt.holds(nowK + 1000), { a: { key: '#1(*1111)', since: new Date(nowK).toISOString(), leftS: 299 } }, 'D4c holds：页面能看到盯住的 key 和剩余秒数');
   eq(pSt.choose(GLM, [0, 1], null, nowK + 300000), 1, 'D4d 用满 key_hold_seconds 换下一把');
-  // 2026-12-22b：sticky 下不认会话绑定。17a 起 choose() 不看 KEY_PICK、只要会话绑定的 key 还在候选里就先返回它 —— Claude Code 的请求都带绑定，
+  // 2026-12-22c：sticky 下不认会话绑定。17a 起 choose() 不看 KEY_PICK、只要会话绑定的 key 还在候选里就先返回它 —— Claude Code 的请求都带绑定，
   // 所以 sticky 的会话和 session-sticky 一样一直用它第一次那把 key，key_hold_seconds 到了也不换（先在这份修复之前的代码上跑出 FAIL）
   const pSb = mkPool(true).load({ keys: [{ key: 'main-1111', group: 'a' }, { key: 'main-3333', group: 'a' }] }), sid = pSb.KEYS[0].id;
   eq([pSb.choose(GLM, [0, 1], null, nowK), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 1000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 300000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 600000)],
@@ -764,6 +764,24 @@ try {
   eq(cls(429, '{"error":{"message":"quota exceeded"}}').kind, 'pass', 'G8d 429 没配额度的报文 → 原样交回');
   eq(cls(429, '{"error":{"message":"quota exceeded"}}', { peakGlm: true }).kind, 'model-quota', 'G8e 时段分流到 GLM 的会话：GLM 上的额度类 429 → model-quota');
   eq(cls(400, 'bad').kind, 'pass', 'G8f 400 → pass');
+  // 2026-12-22c：429 并发数限流（kimi-k3.2-flash "concurrent request limit"）→ concurrent（换 key / 退避重试），不走 key-limit / model-quota / pass
+  const KC = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: 202612220924576234016968268d9d6zarYzxGN)";
+  c = cls(429, JSON.stringify({ error: { message: KC, type: 'rate_limit_error' } }));
+  eq([c.kind, c.reason, c.scope, c.until, c.quotaRecord, c.quotaEvidence, c.rotate], ['concurrent', '并发限流（429）', null, 0, null, false, false], 'G10 429 concurrent request limit（kimi 限流原文）→ concurrent：不冷却 key、不记额度');
+  eq(cls(429, 'rate limit: too many concurrent requests').kind, 'concurrent', 'G10b 429 同时带 rate limit 字样和并发限流字样 → 按并发限流处理（优先于 key-limit）');
+  eq(cls(429, '当前并发数已达上限，请稍后重试').kind, 'concurrent', 'G10c 429 中文并发数限流 → concurrent');
+  eq(cls(429, KC, { primary: false }).kind, 'key-limit', 'G10d 非主站（专用上游）的 429 维持原样 key-limit（新分支只管主站）');
+  eq(cls(429, KC, { fbOn: false }).kind, 'pass', 'G10e fbOn = false 的 429 不接管（照旧透传）');
+  eq(cls(429, '[1308] Token Plan 使用上限').kind, 'model-quota', 'G10f 429 额度 1308 不因为限流分支改变 → 仍是 model-quota');
+  {   // applyEffort：写 output_config.effort、保留 output_config 其它键、thinking 统一成 adaptive
+    const b1 = Buffer.from(JSON.stringify({ model: 'glm-5.4', max_tokens: 100, thinking: { type: 'disabled' }, output_config: { format: { type: 'json_schema' }, effort: 'high' }, messages: [{ role: 'user', content: 'hi' }] }));
+    const o1 = JSON.parse(PA.applyEffort(b1, 'low').toString('utf8'));
+    eq([o1.model, o1.max_tokens, o1.thinking.type, o1.output_config.effort, o1.output_config.format.type, o1.messages[0].content], ['glm-5.4', 100, 'adaptive', 'low', 'json_schema', 'hi'], 'G11 applyEffort：disabled 改 adaptive，effort 覆盖旧值，output_config.format 和 messages 原样保留');
+    const o2 = JSON.parse(PA.applyEffort(Buffer.from(JSON.stringify({ model: 'kimi-k3.2-flash', thinking: { type: 'enabled', budget_tokens: 1024 } })), 'max').toString('utf8'));
+    eq([o2.thinking.type, 'budget_tokens' in o2.thinking, o2.output_config.effort], ['adaptive', false, 'max'], 'G11b applyEffort：enabled + budget_tokens 改成纯 adaptive（不与 effort 抢控制）');
+    const o3 = JSON.parse(PA.applyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', thinking: { type: 'adaptive', display: 'omitted' } })), 'medium').toString('utf8'));
+    eq(o3.thinking, { type: 'adaptive', display: 'omitted' }, 'G11c applyEffort：已是 adaptive 的 thinking 原样保留');
+  }
   eq(PA.quotaMsg(JSON.stringify({ error: { message: '  hello   world  ' } })), 'hello world', 'G9 quotaMsg：取 error.message、压空白');
   eq(PA.quotaMsg('sk-1234567890abcdef bad'), 'sk-*** bad', 'G9b quotaMsg 脱敏');
   eq([PA.quotaMsg(''), PA.quotaMsg('x'.repeat(1000)).length], ['（上游未返回错误信息）', 400], 'G9c 空报文 / 超长截断 400');
@@ -1000,7 +1018,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-22b', '2026-12-22b'], 'J2b buildOf 从入口读出当前版本号（2026-12-22b）');
+  eq([buildOf(), buildIdEntry], ['2026-12-22d', '2026-12-22d'], 'J2b buildOf 从入口读出当前版本号（2026-12-22d）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

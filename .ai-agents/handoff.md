@@ -3,7 +3,16 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
-## 22b 费用 2 位小数 / 会话上限 100（2026-12-22 傍晚，本地候选未发布）
+## 22d / 22c / 22b 晚间发布（2026-12-22 18:49 起线上 = `2026-12-22d`）
+
+- **线上当前代码 = `2026-12-22d`**（入口 SHA-256 前 16 位 `1922E834A996F538`，pid 964，2026-12-22 18:49:05 启动，`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8）。今天傍晚依次上线：
+  - `22b`（18:03，`70B0DF710C03F60C`）：用量金额 2 位小数、`DEFAULTS.session_max` 10000 → 100（本地提交 `dae51c9` 还包括切换模板 1 分钟上限 + `verify_page` 分流没开时不查「强制 N」，该提交当时未推送）。
+  - `22c`（18:38，`DC71B7C5BF7313D1`）：会话强制思考级别（`force.effort`、`POST ?force=1` 收 `effort`、会话页 `select.fe` 下拉框、改写 `output_config.effort` 且 `thinking` 非 adaptive 改 adaptive、绕过第一块流式快路径、跨模型 `thinkingOff` 只在强制思考时放行、三处 force 白名单带 effort）+ 429 并发限流自动重试（`RE.concLimit` → `concurrent`，本请求内 `concSkip` 换 key + 退避，不熔断、不记额度、不切模型，预算耗尽回上游 429 + `Retry-After`）。本地改动范围 7 套全过；线上强制思考实测全过（low 17~56 思考字符 vs max 330~536，`disabled` 也被改写成功）。
+  - `22d`（18:49，`1922E834A996F538`）：补 22c 上线后抓到的漏网路径 —— 上游对 kimi 并发限流有时回 **HTTP 403**（正文 `concurrent request limit`），老 403 分支只按 75 秒 WAITS 退避且在 sticky 下只打 `#1`/`#10`，最后代理回 429（18:40:06 那条 84.6s 报错就是它）。22d 在 403 并发分支加「本请求内先跨非空 `relayGroup` 立即换 key 重试（`concSkip` 短时避开刚限流的 key），没有跨组可换时原样走老 403 退避/让层/concurrent-limit-exhausted」。本地 `test_force` 86、`test_routing_core` 635、`test_resources` 331、`test_release_routing` 494、`test_chain` 31 全过。线上上线后约 75 秒窗口内（18:49:05–18:50:20） `POST /v1/messages` 状态分布 `200:11, 400:1`（400 是我们自己的对照测试），429/403 = 0，11 次跨组重试日志。回滚脚本：`D:\relay-dashboard\backup-20261222-pre22c\rollback-to-2026-12-22c.ps1`（退到 22c）、`backup-20261222-pre22b\rollback-to-2026-12-22b.ps1`（退到 22b）。
+- **线上配置仍须保留**：`fallbacks` 只有 `kimi-k3.2-flash → glm-5.4`、`minimax-m3.1-flash → glm-5.3-flash` 两条；`session_max: 100`、`session_ttl_minutes: 4320` 写在配置文件里（22b 起代码默认也是 100，别删配置项）。用户在晚间自行在「设置」里调了组权重和 `key_hold_seconds`（18:49 时权重 a4/b4/c4/e4/d0、时长 120s、`key_pick=sticky` —— 这些值会变，以线上 `?settings=1` 为准）。
+- **待用户定**：① `main` 推送（22c / 22d 本地提交后，连同之前的 `dae51c9` 一起 —— 推送等用户明说；工作区里 `agents/skills/gj-vision/*` 有用户自己的未提交改动，别带进提交）；② #7（c 组）、#9（e 组）两把 key 在 new-api 一直 **401 Invalid token**，导致 c / e 两组长期熔断停摆、且 `verify_page.mjs` 每次有 2 项（这两把 key 的 `relayGroup/models`）FAIL（44/46）。换发这两把 key 或把权重归 0 由用户定；③ 用户本机 `~/.claude/settings.json` 的 `env` 里有 `CLAUDE_CODE_EFFORT_LEVEL=max` 和 `CLAUDE_CODE_SUBAGENT_EFFORT=max`（Claude Code 默认发 `max` 思考的来源；我们没改它），要不要改由用户自己定。
+
+## 22b 明细（已于 18:03 上线，上面为当前状态）
 
 - **线上已热生效的配置**（AnZhi `D:\relay-dashboard\relay-proxy.config.json`，备份分别是 `.bak-20261222-fb` / `.bak-20261222-s100`，都不重启、`config.state = "ok"`）：
   1. `fallbacks` 只剩两条（用户定）：`kimi-k3.2-flash → ["glm-5.4"]`、`minimax-m3.1-flash → ["glm-5.3-flash"]`；原 `glm-5.4 ↔ kimi-k3` 去掉（`kimi-k3` 已从 new-api 模型列表消失）。`verify_page.mjs` 的 `forceModels` 断言同步改了，线上 `verify_page` 46 / 46。
