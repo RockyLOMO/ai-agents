@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-23b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-23c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,18 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-23c 公平动态并发 + 短 Retry-After 防 Claude CLI 停机 + 设置页三种限流策略切换
+
+- **起因（2026-12-23 23:32–23:38 线上复盘）**：`23b` 排队超时直接把 `timeoutMs`（120s）换算成 `Retry-After: 120` 返回给 Claude CLI，导致客户端 SDK 直接停机不再重试；且长流（158s / 135s）独占 `limit=1` 时没有 `probeTimer` 定时上探，后续 3 个会话被白白卡死 120s；`canQuickSwitch` 提前释放 `modelSlot` 会唤醒额外请求并清掉 `probingUp`；`adaptive-timeout` 在 `round > 0` 时误落入 `budgetOut()` 返回 15s。
+- **改了什么（保持 9 个 core 模块与 DAG 不变，不改 `ROUTING_KEYS` 27 项）**：
+  - `core/config-store.mjs`：新增热加载项 **`concurrent_limit_mode`**（`'adaptive'` 默认 / `'smooth'` / `'legacy'`）和 **`adaptive_queue_timeout_s`**（`1–600`，默认 `90`）。
+  - `core/transport.mjs`：`AdaptiveConcurrency` 新增 `probeTimer` 定时上探（队列非空且当前在途已 2xx 满 `probeIntervalMs` 即触发，默认 `baseProbeMs=15s` / `maxProbeMs=60s`）、按会话公平排队（无在途槽优先 + 半衰期忙时惩罚封顶 60s）、排队超时短 `Retry-After`（`<=5s`，保留 30s 原 `t0` 排队信用供重连保位），以及 `setMode('adaptive' | 'smooth')`。
+  - `relay-retry-proxy.mjs`：提升 `modelSlot` 到循环外并加 `try/finally` 防泄漏；`canQuickSwitch` 保留 `modelSlot`；`adaptive-timeout`（含 `round > 0` 且未超总预算）统一返回 `429` + 短 `Retry-After <= 5s` 并在入队前写入 pool `key`/`group`（看板不再误显「客户端自带 / 无」）；修复 `动态并发 []` 空括号日志；在 **「设置 → New API → New API 并发限流」** 内提供三种策略即时切换与排队上限配置：
+    1. **`adaptive`（公平动态并发，推荐）**：自动探测上限 + 长流定时上探 + 按会话公平排队 + 短 `Retry-After`。
+    2. **`smooth`（稳态少错 23b）**：保守上探（`20s / 120s`）、纯 EAF FIFO、不定时上探长流，最大限度减少上游 403。
+    3. **`legacy`（传统换 key 退避 22e）**：不本地排队，遇限流直接换 key 退避（保留 `22e` 行为并已修 `sends === maxAttempts` 白睡 bug）。
+- **版本 / 快照**：`BUILD = '2026-12-23c'`，入口 SHA-256 前 16 位 `38D5C21596A0A817`，快照 `builds\relay-retry-proxy.2026-12-23c\`（保留 `23a` / `23b` 快照未改）。
 
 ## 2026-12-23b 修复 AIMD 上探两个时序细节（23a 线上日志复查）
 

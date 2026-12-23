@@ -29,7 +29,7 @@ const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha
 const USER = 'tester', PW = 's3cret', ADMIN = { authorization: 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64') };   // 管理口令：2026-12-17 起管理端点一律要（本机也一样）
 const hits = [], mode = { glm: 'up', kimi: 'up', go: 'up' };
 const conc = { model: '', status: 429, times: 0, calls: 0, failAuths: null, stepMs: 0, body: '', retryAfter: '' };   // 2026-12-22c 第 14 段：按模型 / key 注入 HTTP 429 并发限流
-const cap = { model: '', limit: 0, holdMs: 0, active: 0, peak: 0, rejectAllUntil: 0 };   // 2026-12-23a 第 15 段：模拟上游严格并发上限与短暂全拒
+const cap = { model: '', limit: 0, holdMs: 0, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 };   // 2026-12-23a 第 15 段：模拟上游严格并发上限与短暂全拒
 const CONC_BODY = JSON.stringify({ error: { message: "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: test-conc-0001)", type: 'rate_limit_error' } });   // 各模型在中转那头此刻的状态：up / down（429 + 1308 额度错误）；minimax-m4 一直是 down
 const advertised = ['minimax-m4', 'glm-5.4', 'kimi-k3', 'MiniMax-M3.1-Flash'];   // 代理探测 key 清单（GET /v1/models）时中转报出来的模型，大小写原样
 const mock = http.createServer(async (req, res) => {
@@ -44,7 +44,7 @@ const mock = http.createServer(async (req, res) => {
   let body = {}; try { body = JSON.parse(req.headers['content-encoding'] ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)); } catch { body = {}; }   // 页面会顺手去问官方额度（GET、没有请求体）：不是 JSON 的请求体按空的算
   const site = req.url.startsWith('/go/') ? 'opencode' : 'new-api';
   if (req.method !== 'POST') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return; }
-  hits.push({ site, uri: req.url, model: body.model, auth: req.headers.authorization, effort: body.output_config?.effort || '', thinkingType: body.thinking?.type || '', budgetTokens: body.thinking?.budget_tokens ?? null, fmt: body.output_config?.format?.type || '', beta: String(req.headers['anthropic-beta'] || '') });
+  hits.push({ site, uri: req.url, model: body.model, auth: req.headers.authorization, sid: req.headers['x-claude-code-session-id'] || '', effort: body.output_config?.effort || '', thinkingType: body.thinking?.type || '', budgetTokens: body.thinking?.budget_tokens ?? null, fmt: body.output_config?.format?.type || '', beta: String(req.headers['anthropic-beta'] || '') });
   if (conc.model && body.model === conc.model && (conc.failAuths === null || conc.failAuths.includes(req.headers.authorization)) && conc.calls < conc.times) {
     conc.calls++;
     if (conc.stepMs) { try { write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + conc.stepMs)); } catch { /* ignore */ } }
@@ -61,6 +61,7 @@ const mock = http.createServer(async (req, res) => {
     cap.active++;
     if (cap.active > cap.peak) cap.peak = cap.active;
     try {
+      if (cap.stepMs > 0) { try { write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + cap.stepMs)); } catch { /* ignore */ } }
       if (cap.holdMs > 0) await delay(cap.holdMs);
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ model: body.model, usage: { input_tokens: 10, output_tokens: 2 } }));
@@ -474,7 +475,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-23b'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-23c'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -539,6 +540,65 @@ try {
   await resetCool();
   const adAfterReset = ((await health()).adaptiveConcurrency || []).length;
   check('15e POST ?reset=1 清空动态并发限流状态', adBeforeReset >= 1 && adAfterReset === 0, `before=${adBeforeReset} after=${adAfterReset}`);
+
+  // 15f：adaptive-timeout 返回短 Retry-After (<=5s, 绝非 120s)，且最近记录展示池子 key 与说明
+  await resetCool();
+  await reload({ adaptive_queue_timeout_s: 1, max_attempts: 12, retry_waits_ms: [150, 200], key_pick: 'sticky' }, async () => (await health()).adaptiveQueueTimeoutS === 1);
+  Object.assign(cap, { model: kimi, limit: 1, holdMs: 1400, active: 0, peak: 0, rejectAllUntil: 0 });
+  const r15f1 = call(randomUUID(), kimi);
+  await delay(60);
+  const r15f2 = await call(randomUUID(), kimi);
+  const r15fDone = await r15f1;
+  offCap();
+  const rec15f = (await state()).recent.find(r => r.status === 429 && r.reason === '动态并发排队超时');
+  const ra15f = Number(r15f2.h.get('retry-after') || '0');
+  check('15f 排队超时（1s）：回 429 + 短 Retry-After（1–5s）+ concurrent-limit-exhausted，且最近记录显示池子 key 而非客户端自带',
+    r15fDone.status === 200 && r15f2.status === 429 && ra15f >= 1 && ra15f <= 5 && r15f2.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' && !!rec15f && /^#\d+\(/.test(rec15f.key || '') && /Retry-After/.test(rec15f.err || ''),
+    `statuses=${r15fDone.status},${r15f2.status} retryAfter=${ra15f} xrp=${r15f2.h.get('x-relay-proxy')} key=${rec15f?.key} err=${rec15f?.err}`);
+
+  // 15g：会话公平排队 E2E —— 重会话 A 跑完一轮后与空闲会话 B 同时排队，B 先于 A 拿到上游槽位
+  await resetCool();
+  await reload({ adaptive_queue_timeout_s: 10, max_attempts: 12, retry_waits_ms: [150, 200], key_pick: 'sticky' }, async () => (await health()).adaptiveQueueTimeoutS === 10);
+  const sHeavy = randomUUID(), sLight = randomUUID(), sBlock = randomUUID();
+  Object.assign(cap, { model: kimi, limit: 1, holdMs: 120, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
+  // 先并发触发 limit=1 进入动态并发限流态（保持 gate 与 sessionBusy）
+  await Promise.all([call(randomUUID(), kimi), call(randomUUID(), kimi)]);
+  cap.stepMs = 800;
+  await call(sHeavy, kimi); // 限流态内推进假时钟 800ms，真实记录 A 的忙时（penalty = 400ms）
+  cap.stepMs = 0; cap.holdMs = 300;
+  const h15gStart = hits.length;
+  const pBlock = call(sBlock, kimi);
+  await delay(40);
+  const pA2 = call(sHeavy, kimi);
+  await delay(40);
+  const pB1 = call(sLight, kimi);
+  const [gBlk, gA2, gB1] = await Promise.all([pBlock, pA2, pB1]);
+  offCap();
+  const order15g = hits.slice(h15gStart).map(h => h.sid).filter(x => x === sHeavy || x === sLight);
+  check('15g 会话公平排队 E2E：重会话 A 先排队、轻会话 B 后排队，B 仍先于 A 获得槽位且全部 200',
+    gBlk.status === 200 && gA2.status === 200 && gB1.status === 200 && order15g.indexOf(sLight) >= 0 && order15g.indexOf(sLight) < order15g.indexOf(sHeavy),
+    `order=${order15g.map(x => x === sHeavy ? 'A' : 'B').join(',')} statuses=${gBlk.status},${gA2.status},${gB1.status}`);
+
+  // 15h：设置接口在 legacy → smooth（23b）→ adaptive（23c）间热切换
+  const swLeg = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'legacy', queueTimeoutS: 90 } }) });
+  const hLeg = await health();
+  Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
+  const c15h = await call(randomUUID(), kimi);
+  offConc();
+  const adLeg = ((await health()).adaptiveConcurrency || []).length;
+  const swSm = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'smooth', queueTimeoutS: 90 } }) });
+  const hSm = await health();
+  Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
+  const c15hs = await call(randomUUID(), kimi);
+  offConc();
+  const adSm = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  const swAd = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'adaptive', queueTimeoutS: 90 } }) });
+  const hAd = await health();
+  check('15h 设置热切换 legacy → smooth → adaptive：legacy 清空动态并发并走 22e 退避；smooth 启用 20s 探测动态并发；adaptive 正常切回',
+    swLeg.status === 200 && hLeg.concurrentMode === 'legacy' && (hLeg.adaptiveConcurrency || []).length === 0 && c15h.status === 200 && c15h.sent.length === 3 && adLeg === 0
+    && swSm.status === 200 && hSm.concurrentMode === 'smooth' && c15hs.status === 200 && adSm?.probeIntervalS === 20
+    && swAd.status === 200 && hAd.concurrentMode === 'adaptive',
+    `leg=${swLeg.status}/${hLeg.concurrentMode}/${c15h.status}/${c15h.sent.length}/ad=${adLeg} sm=${swSm.status}/${hSm.concurrentMode}/${c15hs.status}/iv=${adSm?.probeIntervalS} ad=${swAd.status}/${hAd.concurrentMode}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

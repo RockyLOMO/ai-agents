@@ -220,6 +220,12 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-23c（公平动态并发 + 短 Retry-After 防 Claude CLI 停机 + 设置页切换新旧限流策略）：
+//   ① 修复 23b 线上 120s 排队超时返回 Retry-After: 120 导致 Claude CLI/SDK 停机的 bug（adaptive-timeout 固定回短 Retry-After ≤ 5s，并保留会话原排队 t0 信用 30s）；
+//   ② 新增 probeTimer 定时上探（队列非空且当前在途已确认 2xx 满 probeIntervalMs 即触发），避免长流独占时卡死在 limit=1；baseProbeMs 调为 15s、maxProbeMs 调为 60s；
+//   ③ 动态并发改为按会话公平排队（无在途槽会话优先，再按带半衰期忙时惩罚的 t0 排序）；canQuickSwitch 保留 modelSlot 不再提前释放；modelSlot 提升到循环外防泄漏；
+//   ④ 排队超时前写入 pool key/group，避免看板误显示“客户端自带 / 无”；
+//   ⑤ 新增 concurrent_limit_mode（adaptive / smooth / legacy）与 adaptive_queue_timeout_s（1–600，默认 90）热加载设置项，在「设置 → New API」提供三种限流策略切换：公平排队（23c）、稳态少错（23b）、传统换 key 退避（22e）。
 // 2026-12-23b（修复 23a 线上抓到的两个 AIMD 上探时序细节）：① _canProbeUp 改用 now - max(lastLimitAt, lastChangeAt) >= probeIntervalMs，防止上探确认后 1s 内连探 1→2→3；② releaseOnLimit 接收 probedUp，避免先结束的普通请求清掉 probingUp 后漏翻倍上探退避间隔。
 // 2026-12-23a（动态并发控制 AIMD + EAF 排队，修复 kimi 并发限流雪崩与 sticky 抖动）：
 //   ① 按 provider|model 维护 AdaptiveConcurrency（未限流不介入、零开销）；撞 403/429 并发限流后立即收紧到真实在途数并按最早到达时间 t0 排队放行；
@@ -261,7 +267,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-23b';
+const BUILD = '2026-12-23c';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -433,6 +439,7 @@ function compile(c, reg = registryFor(c)) {
     fallbackForce: new Set(n.fallback_force.map(canon)),
     KEY_PROBES: n.key_probes_per_level, KEY_PROBE_BUDGET_MS: n.key_probe_budget_ms, PROBE_MS: Math.max(1000, n.fallback_probe_ms),
     GZIP_LEVEL: n.upstream_gzip_level, GZIP_MIN: n.upstream_gzip_min_bytes, STREAM: n.upstream_stream, KEY_PICK: n.key_pick, KEY_HOLD_MS: n.key_hold_seconds * 1000,
+    CONC_MODE: n.concurrent_limit_mode, CONC_QUEUE_TIMEOUT_MS: n.adaptive_queue_timeout_s * 1000,
     limits: { maxRequestBytes: n.max_request_bytes, maxBufferedBytes: n.max_buffered_bytes, maxQueued: n.max_queued, queueTimeoutMs: n.queue_timeout_ms, uploadIdleTimeoutMs: n.upload_idle_timeout_ms },
     retry: { budgetMs: n.retry_budget_ms, maxAttempts: n.max_attempts, jitter: n.retry_jitter, finalRetryAfterS: n.final_retry_after_s },
     PERSIST: { file: n.persist_file, everyMs: n.persist_interval_s * 1000 },
@@ -540,6 +547,7 @@ function applyConfig(next, reg, { first = false } = {}) {
   const prev = SNAP;
   registry = reg; modelRouter.registry = reg; providerRouter.registry = reg; SNAP = next;
   HOT = { KEY_PICK: next.KEY_PICK, KEY_HOLD_MS: next.KEY_HOLD_MS, PROBE_MS: next.PROBE_MS, KEY_PROBES: next.KEY_PROBES, KEY_PROBE_BUDGET_MS: next.KEY_PROBE_BUDGET_MS, FB_COOLDOWN_MS: next.FB_COOLDOWN_MS };
+  if (next.CONC_MODE !== 'legacy') adaptive.setMode(next.CONC_MODE);
   modelRouter.setSnapshot(next);
   transport.update({ limits: next.limits, gzip: { level: next.GZIP_LEVEL, minBytes: next.GZIP_MIN }, idleMs: IDLE_MS });
   store.setLimits({ max: next.SESSION_MAX, ttlMs: next.SESSION_TTL_MS });
@@ -563,6 +571,7 @@ let registry = null;                                      // 逻辑模型 → pr
 // 热加载以后只动"确实受这次改动影响"的状态：改 UI、备注、刷新间隔、夜间开关、会话参数都不清熔断；两份错误匹配变了 = 分类口径变了 → 全部重来；兜底链变了 → 只重排那几个模型
 function invalidate(prev, next) {
   if (!prev) return;
+  if (prev.CONC_MODE !== next.CONC_MODE && next.CONC_MODE === 'legacy') { adaptive.reset(); rgBusyUntil.clear(); }
   if (prev.KEY_PATTERN.source !== next.KEY_PATTERN.source || prev.FB_PATTERN.source !== next.FB_PATTERN.source) { for (const p of pools.values()) p.reset(); return; }
   if (JSON.stringify(prev.fallbacks) === JSON.stringify(next.fallbacks)) return;
   const touched = [];
@@ -577,7 +586,7 @@ function hotReload() {                                    // 返回 true = 内�
   return config.poll(c => {
     const reg = registryFor(c), next = compile(c, reg);   // 先全部算完、都合法了才换：任何一项不合法都在这里抛出，这时内存里的配置一样都还没动
     applyConfig(next, reg);
-    log(`配置已热加载 policy=${next.policy} sessionIdle=${next.idleMinutes}min fallbacks=${JSON.stringify(next.fallbacks)} cooldown=${next.FB_COOLDOWN_MS}ms waits=${next.WAITS.join('/')} keyProbes=${next.KEY_PROBES}/${next.KEY_PROBE_BUDGET_MS}ms probe=${next.PROBE_MS}ms gzip=${next.GZIP_LEVEL ? `level ${next.GZIP_LEVEL}（≥ ${next.GZIP_MIN} 字节）` : 'off'} stream=${next.STREAM ? 'on' : 'off'} persist=${PERSIST.file ? `${PERSIST.file}（有变化时每 ${PERSIST.everyMs / 1000} 秒存）` : 'off'} keyPick=${next.KEY_PICK}${next.KEY_PICK === 'sticky' ? `（每个组盯住一个 key 用满 ${next.KEY_HOLD_MS / 1000} 秒再换）` : ''}${next.forceOn ? '' : ' 强制模型=关'}${next.routerOn ? '' : ' 会话分流=关'} refresh=${next.REFRESH_S}s night=${next.night.on ? `夜间规则 ${nightLabel()}` : '夜间规则=关'} sessions=${next.SESSION_MAX}/${next.SESSION_TTL_MS / 60000}min`);
+    log(`配置已热加载 policy=${next.policy} sessionIdle=${next.idleMinutes}min fallbacks=${JSON.stringify(next.fallbacks)} cooldown=${next.FB_COOLDOWN_MS}ms waits=${next.WAITS.join('/')} keyProbes=${next.KEY_PROBES}/${next.KEY_PROBE_BUDGET_MS}ms probe=${next.PROBE_MS}ms gzip=${next.GZIP_LEVEL ? `level ${next.GZIP_LEVEL}（≥ ${next.GZIP_MIN} 字节）` : 'off'} stream=${next.STREAM ? 'on' : 'off'} persist=${PERSIST.file ? `${PERSIST.file}（有变化时每 ${PERSIST.everyMs / 1000} 秒存）` : 'off'} keyPick=${next.KEY_PICK}${next.KEY_PICK === 'sticky' ? `（每个组盯住一个 key 用满 ${next.KEY_HOLD_MS / 1000} 秒再换）` : ''} concMode=${next.CONC_MODE}${next.CONC_MODE !== 'legacy' ? `(${next.CONC_QUEUE_TIMEOUT_MS / 1000}s)` : ''}${next.forceOn ? '' : ' 强制模型=关'}${next.routerOn ? '' : ' 会话分流=关'} refresh=${next.REFRESH_S}s night=${next.night.on ? `夜间规则 ${nightLabel()}` : '夜间规则=关'} sessions=${next.SESSION_MAX}/${next.SESSION_TTL_MS / 60000}min`);
   });
 }
 for (const d of upstreams) refreshPool(d);
@@ -1517,6 +1526,15 @@ async function handle(clientReq, clientRes, rawBody) {
     return giveUp(sends ? '候选都用完了' : '重试预算用完', true);
   };
   // round = 第几轮循环，只用来区分"第一次发送之前"：第一次正常发送不受总预算限制（上传 / 排队各有自己的超时）；之后（重算过、真实重试过、本地重新选过 key）每次再发之前都要再看一眼总预算
+  const modelSession = hasSession ? sKey : '';
+  let passedThrough = false, modelSlot = false, modelScopeKey = '', modelConfirmed = false, modelProbedUp = false, modelEnteredAt = 0;   // 2026-12-23c：动态并发槽提升到循环外，跨快速换 key 复用且保证异常/退出不泄漏
+  const releaseModelSlot = () => {
+    if (!modelSlot) return;
+    const sk = modelScopeKey, conf = modelConfirmed, dur = conf && modelEnteredAt ? Math.max(0, Date.now() - modelEnteredAt) : 0;
+    modelSlot = false; modelScopeKey = ''; modelConfirmed = false; modelProbedUp = false; modelEnteredAt = 0;
+    adaptive.release(sk, { confirmed: conf, session: modelSession, durationMs: dur });
+  };
+  try {
   for (let round = 0; ; round++) {
     if (clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端已断开（如用户中断），或上传中途出了问题（入口已经应答了），不再重发
     if (sends >= snap.retry.maxAttempts || (round > 0 && Date.now() - t0 > snap.retry.budgetMs)) {   // 真实尝试次数只数真正发出去的（sends，2026-12-17d R-03）：排队、跳过候选、换 key、发送前被准入拒绝都不占次数；总时长从请求进来算起、不重置（成功流的生成时间不受限）
@@ -1604,7 +1622,6 @@ async function handle(clientReq, clientRes, rawBody) {
     const gone = () => pooled && !!key && keyIdx < 0;      // 这把 key 已经不在当前池里：冷却 / 限额这些不往池子里写（下标是 -1，写了也没人读）
     let prevSentOnce = false, prevAttempted = false, prevSentAt;   // 这一次发送之前的几个状态（发送前被准入拒绝时要原样退回去）
     let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
-    let modelSlot = false, modelScopeKey = '', modelConfirmed = false, modelProbedUp = false;   // 2026-12-23a：动态并发槽（provider|model）
     let sendCounted = false, pendingFreeReject = null, admittedToken = null, admittedWsToken = null, admittedCoolGen = 0, admittedWsGen = 0, attemptHolder = null, attemptWsHolder = null;
     let attemptToken = null, attemptWsToken = null, attemptCoolGen = 0, attemptWsGen = 0;
     const releaseEndpoint = () => {
@@ -1614,9 +1631,6 @@ async function handle(clientReq, clientRes, rawBody) {
       if (halfOpenTokens) for (const tok of halfOpenTokens) { try { goFreePool?.releaseHalfOpen(tok.model, tok.keyObj, tok); } catch { /* ignore */ } }
       if (wsProbeTokens) for (const wtok of wsProbeTokens) { try { goFreePool?.releaseWorkspaceProbe(wtok); } catch { /* ignore */ } }
       if (slot) { slot = false; transport.release(dest); }
-    };
-    const releaseModelSlot = () => {
-      if (modelSlot) { modelSlot = false; adaptive.release(modelScopeKey, { confirmed: modelConfirmed }); }
     };
     const finish = () => { releaseEndpoint(); releaseModelSlot(); };
     try {
@@ -1649,11 +1663,15 @@ async function handle(clientReq, clientRes, rawBody) {
           u.done = true; ui++; haveKey = false; continue;
         }
       }
-      if (isMsg && !isGoUnit && !isFlash) {
-        modelScopeKey = providerId + '|' + model;
-        const waitTimeout = round === 0 ? snap.limits.queueTimeoutMs : Math.max(0, Math.min(snap.limits.queueTimeoutMs, snap.retry.budgetMs - (Date.now() - t0)));
-        const aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0 });
-        modelSlot = true; modelProbedUp = !!aq.probedUp;
+      const useAdaptive = isMsg && !isGoUnit && !isFlash && snap.CONC_MODE !== 'legacy';
+      const scopeNow = providerId + '|' + model;
+      if (modelSlot && (!useAdaptive || modelScopeKey !== scopeNow)) releaseModelSlot();
+      if (useAdaptive && !modelSlot) {
+        modelScopeKey = scopeNow;
+        tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : '';
+        const waitTimeout = round === 0 ? snap.CONC_QUEUE_TIMEOUT_MS : Math.max(0, Math.min(snap.CONC_QUEUE_TIMEOUT_MS, snap.retry.budgetMs - (Date.now() - t0)));
+        const aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS) });
+        modelSlot = true; modelProbedUp = !!aq.probedUp; modelEnteredAt = aq.enteredAt || Date.now();
         if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
       }
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
@@ -1798,6 +1816,7 @@ async function handle(clientReq, clientRes, rawBody) {
           modelConfirmed = true;
           if (concWaitMs >= 500 && !tr.reason) tr.reason = `动态并发排队 ${(concWaitMs / 1000).toFixed(1)}s`;
         }
+        passedThrough = true;
         return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, probing, live: () => { const p = poolOf(providerId); return { pool: p, keyIdx: key ? p.indexOf(key.id) : pooled ? -1 : NO_KEY }; }, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）；回探成功 / 清限额证据 / 确认绑定都在它拿到有效应答的时候做（live() = 那一刻的池子和这把 key 的下标）
       }
       const appliedScope = isGoUnit && !isFlash && (status === 403 || status === 429)
@@ -1905,7 +1924,90 @@ async function handle(clientReq, clientRes, rawBody) {
       tr.failures[f.kind] = (tr.failures[f.kind] || 0) + 1;
       clearWaits = f.kind !== 'concurrent';
       if (f.kind !== 'concurrent') releaseModelSlot();
-      if (f.kind === 'concurrent') {                      // 2026-12-23a：403/429 并发限流统一走动态并发控制（AIMD + EAF 排队）；最多 1 次非 sticky 跨组快切
+      if (f.kind === 'concurrent') {                      // 2026-12-23c：支持设置切换 adaptive（公平动态并发） / legacy（22e 传统换 key 退避）
+        if (snap.CONC_MODE === 'legacy') {
+          releaseModelSlot();                             // 热切回 legacy 瞬间若有在途旧请求持有槽位，先归还
+          if (status === 429) {
+            tr.reason = f.reason; concurrentMsg = errText;
+            const pickOther = nowC => {
+              for (const [kid, untilC] of concSkip) if (untilC <= nowC) concSkip.delete(kid);
+              if (!pooled) return null;
+              const allU = pool.candidates(model, true, nowC, lv(model), shunned), freeNow = allU.filter(i => !concSkip.has(pool.KEYS[i].id));
+              const curRg = key ? (pool.relayGroupOf(key, keyIdx) || '') : '';
+              const otherRg = curRg ? freeNow.filter(i => (pool.relayGroupOf(pool.KEYS[i], i) || '') !== curRg) : freeNow;
+              const nxt = pool.weightedPick(otherRg.length ? otherRg : freeNow, nowC);
+              return nxt !== null && nxt !== undefined && nxt >= 0 ? nxt : null;
+            };
+            const raMs = parseRetryAfterMs(res.headers, errText, at), coolMs = raMs ? Math.min(raMs, 15000) : 3000;
+            if (key) concSkip.set(key.id, at + coolMs);
+            let nxt = pickOther(Date.now());
+            if (nxt !== null && sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs) {
+              const failed = key;
+              keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; tr.switches++;
+              log(`429-并发限流 换 key ${failed ? failed.label : '-'} → ${key.label} 立即重试 ${model}（不记熔断、不换模型）${clientReq.url}`);
+              continue;
+            }
+            const w0 = snap.WAITS.length ? snap.WAITS[Math.min(waits, snap.WAITS.length - 1)] : 1000;
+            const w = Math.max(200, Math.round(w0 * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))));
+            if (sends < snap.retry.maxAttempts && Date.now() + w - t0 <= snap.retry.budgetMs - 500) {
+              waits++;
+              log(`429-并发限流 ${clientReq.method} ${clientReq.url} → 可选 key 刚报过限流，退避 ${w}ms 后重试（第 ${waits} 次退避，已发 ${sends} 次）${kLabel()}`);
+              if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;
+              nxt = pickOther(Date.now());
+              if (nxt !== null) { keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; } else haveKey = false;
+              continue;
+            }
+            tr.errMsg = quotaMsg(errText, redact);
+            log(`429-并发限流 ${clientReq.method} ${clientReq.url} → 本地重试预算 / 次数用完（已发 ${sends} 次，历时 ${Date.now() - t0}ms），把上游 429 交回客户端按 Retry-After 重试${kLabel()}`);
+            passError(clientRes, lastErr, tr, { 'retry-after': String(snap.retry.finalRetryAfterS) });
+            return;
+          }
+          if (pooled && key) {
+            const curRg = pool.relayGroupOf(key, keyIdx) || '', nowC = Date.now();
+            if (curRg) {
+              for (const [kid, untilC] of concSkip) if (untilC <= nowC) concSkip.delete(kid);
+              const raMs = parseRetryAfterMs(res.headers, errText, at), coolMs = raMs ? Math.min(raMs, 15000) : 3000;
+              concSkip.set(key.id, nowC + coolMs);
+              const others = pool.candidates(model, true, nowC, lv(model), shunned).filter(i => { const rg = pool.relayGroupOf(pool.KEYS[i], i) || ''; return rg && rg !== curRg && !concSkip.has(pool.KEYS[i].id); });
+              if (others.length && sends < snap.retry.maxAttempts && nowC - t0 < snap.retry.budgetMs - 2000) {
+                const nxt = pool.weightedPick(others, nowC);
+                if (nxt !== null && nxt !== undefined && nxt >= 0) {
+                  const failed = key, nextRg = pool.relayGroupOf(pool.KEYS[nxt], nxt) || '';
+                  keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; tr.switches++;
+                  tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;
+                  log(`403-concurrent 换中转分组立即重试（${curRg} → ${nextRg}）：key ${failed.label} → ${key.label} ${model}（不记熔断、不切模型）${clientReq.url}`);
+                  continue;
+                }
+              }
+            }
+          }
+          tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;
+          const hasNext = await nextCandidate(), w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;
+          const canWaitBudget = sends < snap.retry.maxAttempts && Date.now() + w - t0 <= snap.retry.budgetMs;
+          const keepWaiting = canWaitBudget && (!hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2));
+          if (waits < snap.WAITS.length && keepWaiting) {
+            waits++;
+            log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${sends} 次，休眠 ${w}ms${kLabel()}`);
+            if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;
+            haveKey = false;
+            continue;
+          }
+          if (hasNext) {
+            const next = units.slice(ui + 1).find(x => !x.done), total = snap.WAITS.reduce((a, b) => a + b, 0);
+            tr.errMsg = quotaMsg(errText, redact);
+            log(`403-concurrent ${clientReq.method} ${clientReq.url} → ${waits < snap.WAITS.length ? `再退避 ${w}ms 会挤掉下一层的时间预算（已退避 ${waits} 次）` : `本地重试耗尽(${snap.WAITS.length}次/${total}ms)`}，${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
+            concurrentGaveUp = true;
+            outerConcurrent = true;
+            yielded.add('concurrent');
+            u.done = true; pool.noteLevelDone(model, at, lv(model));
+            waits = 0; ui++;
+            continue;
+          }
+          tr.errMsg = quotaMsg(errText, redact);
+          log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽(${snap.WAITS.length}次/${snap.WAITS.reduce((a, b) => a + b, 0)}ms)，转 429 交给客户端重试${kLabel()}`);
+          concurrent429();
+          return;
+        }
         const nowC = Date.now(), curRg = key ? (pool.relayGroupOf(key, keyIdx) || '') : '';
         if (curRg) {
           if (rgBusyUntil.size > 64) for (const [bk, bu] of rgBusyUntil) if (bu <= nowC) rgBusyUntil.delete(bk);
@@ -1942,7 +2044,6 @@ async function handle(clientReq, clientRes, rawBody) {
         if (canQuickSwitch) {
           const nxt = pickConcAlt(nowC);
           if (nxt !== null) {
-            releaseModelSlot();
             const failed = key, nextRg = pool.relayGroupOf(pool.KEYS[nxt], nxt) || '';
             keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; concSwitches++; tr.switches++;
             if (status === 429) log(`429-并发限流 换 key ${failed ? failed.label : '-'} → ${key.label} 立即重试 ${model}（不记熔断、不换模型）${clientReq.url}`);
@@ -1952,7 +2053,11 @@ async function handle(clientReq, clientRes, rawBody) {
         }
         // 收紧动态并发（严格先减 inFlight / 降 limit 再唤醒排队请求，防冷启动雪崩）
         const lim = modelSlot
-          ? (modelSlot = false, adaptive.releaseOnLimit(modelScopeKey, { engage: true, paceWaits: snap.WAITS, probedUp: modelProbedUp }))
+          ? (() => {
+              const sk = modelScopeKey, pu = modelProbedUp;
+              modelSlot = false; modelScopeKey = ''; modelConfirmed = false; modelProbedUp = false; modelEnteredAt = 0;
+              return adaptive.releaseOnLimit(sk, { engage: true, paceWaits: snap.WAITS, probedUp: pu, session: modelSession });
+            })()
           : { otherInFlight: 0, limit: 1, paced: false, paceMs: 0 };
         // Branch A：本地有在途请求已达上限，或共享退避门控已启用 → 直接回到动态并发队列按到达顺序等待放行
         if (lim.otherInFlight >= lim.limit || lim.paced) {
@@ -1969,7 +2074,7 @@ async function handle(clientReq, clientRes, rawBody) {
             }
             if (sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs - 500) {
               haveKey = false;
-              log(`动态并发 [${modelScopeKey}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
+              log(`动态并发 [${scopeNow}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
               continue;
             }
             if (hasNext) {
@@ -1988,7 +2093,7 @@ async function handle(clientReq, clientRes, rawBody) {
           }
           if (sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs - 500) {
             haveKey = false;
-            log(`动态并发 [${modelScopeKey}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
+            log(`动态并发 [${scopeNow}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
             continue;
           }
           tr.errMsg = quotaMsg(errText, redact);
@@ -2283,10 +2388,13 @@ async function handle(clientReq, clientRes, rawBody) {
         continue;
       }
       if (e instanceof TransportError && e.code === 'adaptive-timeout') {
-        if (round > 0) { if (await budgetOut()) return; continue; }
+        if (sends >= snap.retry.maxAttempts || Date.now() - t0 > snap.retry.budgetMs) { if (await budgetOut()) return; continue; }
+        const ra = Math.max(1, Math.min(5, snap.retry.finalRetryAfterS));
+        const waitedS = ((Date.now() - t0) / 1000).toFixed(1);
         tr.reason = '动态并发排队超时';
-        log(`动态并发排队超时（${modelScopeKey}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued}`);
-        return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit queue timed out (relay-retry-proxy).'), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
+        tr.errMsg = quotaMsg(`动态并发排队满 ${waitedS}s，已返回 429（Retry-After: ${ra}s）交给客户端自动重试并保留原排队位置`, redact);
+        log(`动态并发排队超时（${modelScopeKey || providerId + '|' + model}，等 ${waitedS}s，Retry-After=${ra}s）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued}`);
+        return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit queue busy, please retry (relay-retry-proxy).'), { 'retry-after': String(ra), 'x-relay-proxy': 'concurrent-limit-exhausted' });
       }
       if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {   // 过载：明确拒绝 + Retry-After，不挤掉正在生成的请求
         tr.reason = (e.code === 'budget' ? '缓冲预算已满' : e.code === 'queue-full' ? '上游排队已满' : '排队超时').slice(0, 60);
@@ -2305,6 +2413,9 @@ async function handle(clientReq, clientRes, rawBody) {
       replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
       return;
     }
+  }
+  } finally {
+    if (!passedThrough) releaseModelSlot();
   }
 }
 // 路由 / 池子自己出了意外（bug）：还没给客户端回任何内容时回标准的 502。不退化成"拿客户端的凭证原样转发"—— 那会绕过夜间、认证和能力检查
@@ -2581,7 +2692,7 @@ function recentData() {
   for (const [m, c] of modelColorMap([...usage.models.map(s => s.model).filter(m => m !== OTHER), ...usage.quota.rows.map(r => r.model)])) colors.models[m] = c;   // 走势图和"额度限制"里有的模型：图例、最近记录、额度限制用同一个颜色（用量里有的先排，它们的后排，不会挤掉前者）
   const relayByTail = new Map(out.flatMap(g => g.keys.map(k => [scoped(g.upstream, keyTail(k.label)), k.relayGroup || ''])));   // 启动刚进来时还没探到的记录：后台探到后刷新就能补上中转分组
   const recent = [...RECENT].reverse().map(r => (r.key && !r.relayGroup && relayByTail.get(scoped(r.upstream, keyTail(r.key))) ? { ...r, relayGroup: relayByTail.get(scoped(r.upstream, keyTail(r.key))) } : r));
-  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, adaptiveConcurrency: adaptive.snapshot(Date.now()), inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
+  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
     policy: SNAP.policy, sessionsMax: SNAP.SESSION_MAX, sessionTtlMinutes: SNAP.SESSION_TTL_MS / 60000, tele: tele.view(), resources: transport.stats(), config: config.status(), routing: routingInfo(true) };
 }
 // 看板、日志和测试直接消费这一份，不在别处重复计算规则：此刻生效的规则（按阶段）和每个源模型的有效兜底链
@@ -2745,7 +2856,10 @@ function pageParts(d, cur) {                            // 页面的三段：顶
       return `<details class="gfp" data-gf-state="${esc(gf.state)}" data-gf-leader="${esc(gf.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gf.state)}">${esc(stLbl)}</span><span>首选 <b>${esc(gf.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gf.eligibleCount}/${gf.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gf.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gf.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gf.probeUsed}/${gf.probeLimit}</span>${gf.workspaceRestrictions?.count ? `<span class="err">受限 ${gf.workspaceRestrictions.count} · 拒绝 ${gf.workspaceRestrictions.blocked403} · 限流 ${gf.workspaceRestrictions.cooling429}（${gf.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gf.refreshing || !gf.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gf.lastErrorCode || stLbl)}）</div>`}</div></details>`;
     })() : '';
     const adItems = (d.adaptiveConcurrency || []).filter(a => a.provider === name);
-    const adHtml = adItems.length ? `<div class="upq"><span class="qlabel">动态并发</span><span class="qna" title="检测到上游并发限流后自动按 AIMD 限流并排队放行，5 分钟无限流自动解除">${adItems.map(a => `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}`).join('；')}</span></div>` : '';
+    const adLabel = SNAP.CONC_MODE === 'smooth' ? '动态并发（稳态 23b）' : '动态并发（公平）';
+    const adHtml = name === primary.name && SNAP.CONC_MODE === 'legacy'
+      ? `<div class="upq"><span class="qlabel">并发限流</span><span class="qna">传统换 key 退避（旧方式 22e）</span></div>`
+      : adItems.length ? `<div class="upq"><span class="qlabel">${adLabel}</span><span class="qna" title="检测到上游并发限流后自动按 AIMD 限流并排队放行，5 分钟无限流自动解除">${adItems.map(a => `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}`).join('；')}</span></div>` : '';
     return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${adHtml}${gfHtml}</section>`;
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
@@ -3173,6 +3287,9 @@ const PAGE_JS = String.raw`<script>
     el('s_refresh').value = s.refreshS; el('s_night').checked = !!s.night.enabled; el('s_from').value = s.night.from; el('s_to').value = s.night.to;
     el('s_route').checked = !!s.session.routing; el('s_force').checked = !!s.session.force; el('s_idle').value = s.session.idleMinutes;
     el('s_pick').value = s.pool.pick; el('s_hold').value = s.pool.holdSeconds; el('s_policy').value = s.policy || 'aggressive';
+    el('s_conc_mode').value = (s.concurrent && s.concurrent.mode) || 'adaptive';
+    el('s_conc_wait').value = s.concurrent && s.concurrent.queueTimeoutS != null ? s.concurrent.queueTimeoutS : 90;
+    el('s_conc_wait').disabled = el('s_conc_mode').value === 'legacy';
     el('s_groups').innerHTML = s.groupsHtml || '';      // "各分组的负载"：代理那边拼好的几行（组徽章 · 几把 key · 权重输入框 · 占比）
     el('s_json').value = JSON.stringify(s.routing, null, 2);
     fillFree(s.routing.go_free);
@@ -3224,6 +3341,7 @@ const PAGE_JS = String.raw`<script>
     }
   }
   ['s_free', 's_delta', 's_interval', 's_proxy_models'].forEach(function (id) { el(id).addEventListener('change', editFree); });
+  el('s_conc_mode').addEventListener('change', function () { el('s_conc_wait').disabled = this.value === 'legacy'; });
   el('s_json').addEventListener('input', function () {
     try {
       var draft = JSON.parse(this.value);
@@ -3232,7 +3350,7 @@ const PAGE_JS = String.raw`<script>
   });
   function saveSet() {
     if (el('dsave').disabled) return;
-    var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [], body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59' }, session: { routing: el('s_route').checked, force: el('s_force').checked, idleMinutes: Number(el('s_idle').value) }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, policy: el('s_policy').value };
+    var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [], body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59' }, session: { routing: el('s_route').checked, force: el('s_force').checked, idleMinutes: Number(el('s_idle').value) }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value) }, policy: el('s_policy').value };
     for (var gi = 0; gi < ins.length; gi++) gw[ins[gi].getAttribute('data-g')] = ins[gi].value === '' ? null : Number(ins[gi].value);   // 各分组的权重：0 = 暂停该组；留空发 null（= 不单设，按 1 算）
     body.groups = { weights: gw };
     say('');
@@ -3536,7 +3654,7 @@ td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;mi
   .dlg .ds{padding:10px 2px}.dlg .free-opt{padding:8px 10px}
   .dlg .dx,.dlg .dbtn,.dlg .chk,.dlg .free-opt label{min-height:40px}.dlg .dx{min-width:40px}
   .dlg .fld{flex-wrap:wrap;white-space:normal;max-width:100%;margin-right:0}
-  .dlg input:not([type=checkbox]),.dlg select{min-height:36px;font-size:16px}
+  .dlg input:not([type=checkbox]),.dlg select{min-height:36px;font-size:16px;max-width:100%;min-width:0;box-sizing:border-box}
   .dlg .grp .gr{gap:4px;padding:5px}.dlg .grp .gr .gw{width:56px}
   .dlg .db{overscroll-behavior:contain}.dlg .df{padding-bottom:max(6px,env(safe-area-inset-bottom))}
   .dlg .tj{font-size:14px}
@@ -3585,6 +3703,7 @@ td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;mi
 <label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></section>
 <h3 id="set_api">New API</h3>
 <section class="ds"><h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
+<section class="ds"><h4>New API 并发限流</h4><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发（推荐）</option><option value="smooth">稳态少错（23b）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label><p class="dim">公平排队：自动探测并发上限、长流定时上探并按会话均摊；稳态少错（23b）：保守上探、最大限度减少上游 403；传统模式（22e）：不本地排队，直接换 key 退避。队列超时均回短 Retry-After 交客户端自动重试，保存即生效。</p></section>
 <section class="ds"><h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4><div id="s_groups" class="grp"></div><span class="dim">权重留空按 1 计算，填 0 暂停该组。保存只更新分组权重。</span></section>
 <h3 id="set_common">通用</h3>
 <section class="ds"><h4>会话</h4><label class="chk"><input id="s_route" type="checkbox">按时段分流（高峰窗口内的新会话走 GLM）</label><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">Flash 会话空闲 <input id="s_idle" type="number" min="0" max="1440" step="1"> 分钟后可转 GLM</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></section>
@@ -3628,7 +3747,7 @@ function serveHealth(req, res) {                          // 健康检查：进�
     keyPool: { file: SNAP.raw.key_pool_file || null, groupWeights: pool.GROUP_WEIGHTS, groupNotes: pool.GROUP_NOTES, keys: pool.keysOpenNow(), allowCount: pool.allow.length, pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000, sticky: SNAP.KEY_PICK === 'sticky' ? pool.holds() : {} },
     persist: persistInfo(), pid: process.pid, started: START.toISOString(),
     // 2026-12-17 起：跨模型策略、规则表、会话上限、资源预算、attempt 汇总、配置文件的热加载状态、能力注册表
-    policy: SNAP.policy, routing: routingInfo(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
+    policy: SNAP.policy, routing: routingInfo(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, adaptiveQueueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
   res.end(JSON.stringify(body));
 }
@@ -3657,7 +3776,7 @@ function settingsInfo() {                                 // 设置对话框里�
   c = isObj(c) ? c : {};
   const routing = {};
   for (const k of ROUTING_KEYS) if (hasOwn(c, k)) routing[k] = c[k];
-  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, groups: groupInfo().list, groupsHtml: groupHtml(), routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
+  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000) }, groups: groupInfo().list, groupsHtml: groupHtml(), routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
 }
 // New API 各分组的负载 = key 池文件（keys.json）里的 group_weights（组间分流比例）。对话框里按组填；保存时只改写文件里的这一项，key 本身不碰、也永远不会出现在接口和页面里
 function groupInfo() { return primary.pool.groupsInfo(); }   // key 池里现在有哪些组：各几把 key、组间权重（没配的按 1 算）、按权重占总流量多少。顺序同"分组负载"tab：先列配了权重的，再列其余的
@@ -3715,6 +3834,17 @@ async function saveSettingsNow(p) {
     if (!isObj(p.pool)) throw Error('pool 要是一个对象：{ "pick": "session-sticky" 或 "sticky", "holdSeconds": 300 }');
     if (p.pool.pick !== undefined) { if (p.pool.pick === 'random') throw Error('random 已经停用（2026-12-17 起）：选 key 的策略（pool.pick）只能是 session-sticky（会话粘住）或 sticky（最小时长）'); if (p.pool.pick !== 'session-sticky' && p.pool.pick !== 'sticky') throw Error('选 key 的策略（pool.pick）只能是 session-sticky（会话粘住）或 sticky（最小时长）'); put('key_pick', p.pool.pick); }
     if (p.pool.holdSeconds !== undefined) { if (!Number.isInteger(p.pool.holdSeconds) || p.pool.holdSeconds < 1 || p.pool.holdSeconds > 86400) throw Error('最小时长（pool.holdSeconds）要是 1 ~ 86400 之间的整数（秒）'); put('key_hold_seconds', p.pool.holdSeconds); }
+  }
+  if (p.concurrent !== undefined) {                       // 2026-12-23c：New API 并发限流模式（adaptive / smooth / legacy）与单次排队上限
+    if (!isObj(p.concurrent)) throw Error('concurrent 要是一个对象：{ "mode": "adaptive"、"smooth" 或 "legacy", "queueTimeoutS": 90 }');
+    if (p.concurrent.mode !== undefined) {
+      if (!['adaptive', 'smooth', 'legacy'].includes(p.concurrent.mode)) throw Error('限流策略（concurrent.mode）只能是 adaptive（公平动态并发）、smooth（稳态少错 23b）或 legacy（传统换 key 退避）');
+      put('concurrent_limit_mode', p.concurrent.mode);
+    }
+    if (p.concurrent.queueTimeoutS !== undefined) {
+      if (!Number.isInteger(p.concurrent.queueTimeoutS) || p.concurrent.queueTimeoutS < 1 || p.concurrent.queueTimeoutS > 600) throw Error('单次排队上限（concurrent.queueTimeoutS）要是 1 ~ 600 之间的整数（秒）');
+      put('adaptive_queue_timeout_s', p.concurrent.queueTimeoutS);
+    }
   }
   let weights = null;                                     // New API 各分组的组间权重（写进 key 池文件，见 saveGroupWeights）：{ 组: 权重 }，0 = 暂停该组（0% 流量），null = 删掉（按 1 算）
   if (p.groups !== undefined) {
