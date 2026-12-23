@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """gj-vision.py — 识图/识视频：公司中转 new-api + 视觉模型，返回文字。正确率优先（2026-11-15 用户拍板标准）。
-路由矩阵（2026-11-23 v3 质量 bench 定稿，正确率为唯一标准、速度仅参考）：
-  图片:            /v1/messages         + kimi-k3（默认）
-  视频:            /v1/chat/completions + kimi-k3（默认，video_url base64 原生逐帧理解）
-  视频 --frames N: ffmpeg 抽 N 帧 → 多图走 kimi-k3（丢声音/动态细节）
-  自动兜底:        主模型调用失败（kimi 通道 403 并发限流/超时/5xx）或正文为空 →
+路由矩阵（2026-12-22 用户拍板：kimi-k3 已被中转下架，默认换 kimi-k3.2-flash，思考档位固定 high）：
+  图片:            /v1/messages         + kimi-k3.2-flash（默认，output_config.effort=high）
+  视频:            /v1/chat/completions + kimi-k3.2-flash（默认，reasoning_effort=high，video_url base64 原生理解）
+  视频 --frames N: ffmpeg 抽 N 帧 → 多图走 kimi-k3.2-flash（丢声音/动态细节）
+  自动兜底:        主模型调用失败（kimi 通道 403 并发限流/超时/5xx/被中转改路由到别的模型）或正文为空 →
                    图片换 glm-5.4、视频换 minimax-m3 各重试一次，tag 标注来源；都失败则两边原因都报
-2026-11-23 质量排名（15 道合成题 + 3 张真实浏览器渲染截图 + 4 段合成视频，每题重复 2~5 轮，程序化打分，漏读与编造同罚；
-括号内为严格全对率）：
-  1. kimi-k3        合成 98.1(85%)  真实截图 99.8(82%)  视频 100% —— 三项均第一。
+2026-11-23 v3 质量 bench 历史排名（kimi-k3 已于 2026-12-22 下架，下表仅供横向参考；kimi-k3.2-flash 未跑全套 bench，
+2026-12-22 默认档冒烟实测：1200 宽 12px 30 行密集截图订单号/姓名/手机号 30/30 全对、约 20s）：
+  1. kimi-k3        合成 98.1(85%)  真实截图 99.8(82%)  视频 100% —— 三项均第一（已下架，勿再选；点名会被中转映射成 glm-5.4）。
                     密集真实截图（1920×1080、12px、30 行）上 16 位订单号 90 次、手机号 90 次读取零出错，人名 2%。
                     短板不是准确率而是可用性：kimi 通道 403 并发限流（与中转其他使用者共享，单独跑约 17% 调用需退避重试，
                     耐心重试后无最终失败）；带思考单次 20~90s。关闭思考会掉到 95.2，不能关。
@@ -29,14 +29,14 @@
   已死: minimax-h3、minimax-m3-highspeed、MiniMax-M3.1 —— 仍在 /v1/models 列表但调用即 unknown model (2013)，在列表≠能用
   已下架: minimax-m2.5、m2.5-highspeed、m2.7、m2.7-highspeed（2026-11-26 不在列表）
   看不见图: glm-5.3、glm-5.2（2026-11-26 复测仍如此；注意 glm-5.3-flash / 5.4 能看图）；恒429: glm-5.3-flashx(套餐未开)
-  模型清单（2026-11-26 实测，列表 14 个、能调用 10 个）见 SKILL.md「模型清单现状」。
+  模型清单（2026-12-22 实测，列表 9 个、能调用 6 个）见 SKILL.md「模型清单现状」。
 模型自检：每次运行先 GET /v1/models，所需模型不在列表则提示并 exit 2，不发起识别。
 凭证：自动读 ~/.claude/settings.json 的 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN，脚本不存密钥。
 用法:
   python gj-vision.py a.png b.jpg --ask "图里什么文字"
   python gj-vision.py clip.mp4 --ask "视频讲了什么"
   python gj-vision.py clip.mp4 --frames 6            # 抽 6 帧当多图
-  python gj-vision.py a.png --model glm-5.4          # 要快要稳时用（准确率略低于 kimi-k3）
+  python gj-vision.py a.png --model glm-5.4          # 要快要稳时用（密集小字准确率低于 kimi-k3.2-flash）
 注意：文件会经公司中转上传到上游模型厂商，敏感内容（医疗截图等）慎用。
 """
 import argparse, base64, datetime, glob, io, json, os, subprocess, sys, time, urllib.request, urllib.error
@@ -44,15 +44,18 @@ import argparse, base64, datetime, glob, io, json, os, subprocess, sys, time, ur
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DEFAULT_MODEL = "kimi-k3"         # 图片 / 抽帧（2026-11-23 质量 bench 第一：图片、真实截图、视频三项均最准）
-DEFAULT_VIDEO_MODEL = "kimi-k3"   # 视频原生理解（4 道合成视频题多轮全对）
+DEFAULT_MODEL = "kimi-k3.2-flash"         # 图片 / 抽帧（2026-12-22 用户拍板：原默认 kimi-k3 下架，换 kimi-k3.2-flash）
+DEFAULT_VIDEO_MODEL = "kimi-k3.2-flash"   # 视频原生理解（2026-12-22 用户拍板）
 FALLBACK_MODEL = "glm-5.4"        # 图片兜底：主模型调用失败或空答案时跨厂商重试（准确率第二，零限流，最快档）
 FALLBACK_VIDEO_MODEL = "minimax-m3"  # 视频兜底（glm 系收不到视频；m3 视频多数题全对且最快最稳）
+THINK_EFFORT_MODELS = {"kimi-k3.2-flash": "high"}  # 固定思考档位（2026-12-22 用户拍板：先试 max，因有超时顾虑改 high）。
+                                         # 两端点参数名不同（12-22 实测）：/v1/messages 用 output_config.effort，
+                                         # /v1/chat/completions 用 reasoning_effort；混传会被忽略退回默认档（默认即 high）。
+                                         # 该模型思考关不掉，档位只有 low / high / max（low 档实测简单计算题答错）。
 RETRY_WAITS = (10, 20, 30)        # 403/429/5xx/网络异常的退避重试；仍失败则交给跨厂商兜底
-MAX_TOKENS = 16000                # 输出 token 含思考过程：密集截图实测 kimi-k3 最多用到约 5900，额度要留足，否则正文被挤空
+MAX_TOKENS = 16000                # 图片输出 token 上限（含思考过程；high 档 30 行密集截图实测总输出约 3900）
 NO_THINK_MODELS = {"glm-5.4"}     # 这些模型显式关闭 thinking（2026-11-23 全量对照：准确率不变 96.5→96.5，耗时降到 2/3，
                                   # 且不会把额度全烧在思考上返回空答案；密集真实截图上开启时约 1/3 概率空答案）
-                                  # 注意 kimi-k3 不能关：关闭后 98.4→95.2（数图形、易混码明显变差）
 IMG_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
            "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}
 VID_EXT = {"mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm",
@@ -100,8 +103,22 @@ def check_models(models, required):
         sys.exit(2)
 
 def model_tag(model):
-    """结果里标注实际用的模型；关闭了 thinking 的模型加注，便于对照来源。"""
-    return f"{model}(免思考)" if model in NO_THINK_MODELS else model
+    """结果里标注实际用的模型与思考档位，便于对照来源。"""
+    if model in NO_THINK_MODELS:
+        return f"{model}(免思考)"
+    if model in THINK_EFFORT_MODELS:
+        return f"{model}({THINK_EFFORT_MODELS[model]}思考)"
+    return model
+
+
+def check_actual_model(r, model):
+    """防静默换模型：中转已把下线的 kimi-k3 映射成 glm-5.4（12-22 实证），返回的 model 与请求不符时按失败处理并交上层兜底。
+    只比对忽略大小写后的模型名（如 minimax-m3 会回显 MiniMax-M3）。"""
+    actual = str(r.get("model") or "")
+    if actual and actual.lower() != model.lower():
+        raise RuntimeError(f"模型被中转改路由：请求 {model}，实际返回 {actual}")
+    return r
+
 
 def ask_images(base, tok, imgs, prompt, model):
     """imgs: [(b64, media_type)]，一次 /v1/messages 多图。返回 (正文, 响应)。
@@ -111,7 +128,10 @@ def ask_images(base, tok, imgs, prompt, model):
     payload = {"model": model, "max_tokens": MAX_TOKENS, "messages": [{"role": "user", "content": content}]}
     if model in NO_THINK_MODELS:
         payload["thinking"] = {"type": "disabled"}
+    elif model in THINK_EFFORT_MODELS:
+        payload["output_config"] = {"effort": THINK_EFFORT_MODELS[model]}
     r = post_json(base, tok, "/v1/messages", payload)
+    check_actual_model(r, model)
     ans = "".join(c.get("text", "") for c in r.get("content") or [] if c.get("type") == "text").strip()
     return ans, r
 
@@ -135,7 +155,7 @@ def ask_images_fb(base, tok, imgs, prompt, model):
         raise RuntimeError(f"{model} 失败[{why}]；兜底 {FALLBACK_MODEL} 也失败[{str(e2)[:200]}]")
     if ans2:
         kind = "空答案" if why.startswith("空答案") else "失败"
-        return ans2, f"{model}{kind}→{model_tag(FALLBACK_MODEL)}兜底"
+        return ans2, f"{model_tag(model)}{kind}→{model_tag(FALLBACK_MODEL)}兜底"
     u2 = r2.get("usage") or {}
     raise RuntimeError(f"{model} {why}；兜底 {FALLBACK_MODEL} 也空答案(stop={r2.get('stop_reason')},out={u2.get('output_tokens')}tokens)")
 
@@ -145,8 +165,11 @@ def ask_video(base, tok, b64, mime, prompt, model):
     NO_TEXT = "[无正文，仅思考过程]"
     content = [{"type": "video_url", "video_url": {"url": f"data:{mime};base64,{b64}"}},
                {"type": "text", "text": prompt}]
-    r = post_json(base, tok, "/v1/chat/completions",
-                  {"model": model, "max_tokens": 4000, "messages": [{"role": "user", "content": content}]})
+    payload = {"model": model, "max_tokens": 4000, "messages": [{"role": "user", "content": content}]}
+    if model in THINK_EFFORT_MODELS:
+        payload["reasoning_effort"] = THINK_EFFORT_MODELS[model]
+    r = post_json(base, tok, "/v1/chat/completions", payload)
+    check_actual_model(r, model)
     br = r.get("base_resp") or {}
     if br.get("status_code") not in (0, None):
         raise RuntimeError(f"上游错误 {br.get('status_code')}: {br.get('status_msg')}")
@@ -165,13 +188,13 @@ def ask_video_fb(base, tok, b64, mime, prompt, model):
     try:
         ans, _ = ask_video(base, tok, b64, mime, prompt, model)
         if not ans.startswith(NO_TEXT):
-            return ans, model
+            return ans, model_tag(model)
         why = "无正文"
     except RuntimeError as e:
         why = str(e)[:200]
     if model == FALLBACK_VIDEO_MODEL:      # 已经是兜底模型，没有下一级
         if why == "无正文":
-            return ans, model              # 保留仅含思考过程的结果，交给调用方判断
+            return ans, model_tag(model)   # 保留仅含思考过程的结果，交给调用方判断
         raise RuntimeError(f"{model} {why}")
     try:
         ans2, _ = ask_video(base, tok, b64, mime, prompt, FALLBACK_VIDEO_MODEL)
@@ -180,7 +203,7 @@ def ask_video_fb(base, tok, b64, mime, prompt, model):
     if ans2.startswith(NO_TEXT):
         raise RuntimeError(f"{model} {why}；兜底 {FALLBACK_VIDEO_MODEL} 也无正文")
     kind = "无正文" if why == "无正文" else "失败"
-    return ans2, f"{model}{kind}→{FALLBACK_VIDEO_MODEL}兜底"
+    return ans2, f"{model_tag(model)}{kind}→{model_tag(FALLBACK_VIDEO_MODEL)}兜底"
 
 def extract_frames(video, n, outdir):
     """ffmpeg 均匀抽 n 帧（按时长算 fps），返回 jpg 路径列表。"""
@@ -202,7 +225,7 @@ def main():
     ap.add_argument("--ask", default=None, help="默认按文件类型给描述/提取提示词")
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"图片模型，默认 {DEFAULT_MODEL}（skill 默认自检它）")
     ap.add_argument("--video-model", default=DEFAULT_VIDEO_MODEL, help=f"视频原生理解模型，默认 {DEFAULT_VIDEO_MODEL}")
-    ap.add_argument("--frames", type=int, metavar="N", help="视频改走抽 N 帧多图（用 --model，默认 kimi-k3）")
+    ap.add_argument("--frames", type=int, metavar="N", help=f"视频改走抽 N 帧多图（用 --model，默认 {DEFAULT_MODEL}）")
     ap.add_argument("--out", help="结果写入文件(默认打印)")
     a = ap.parse_args()
 
