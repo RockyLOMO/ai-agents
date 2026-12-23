@@ -420,4 +420,217 @@ export class StreamBody {
     });
   }
 }
+// ---- 动态并发控制（AIMD + 最早到达优先 EAF 排队，2026-12-23a）----
+// 没撞过并发限流的模型 limit === Infinity，归零即删出 gates（零稳态开销）；
+// 撞过并发限流后：立即收紧到当时真实在途数（至少 1），按到达时间 t0 排队放行；
+// 持续成功满 probeIntervalMs 且 successSince >= max(2, limit) 后小步上探（<12 每次 +1，≥12 每次 +2）；
+// 只有真的并发拿到 2xx（confirmed > prevLimit）才算上探确认并重置探测间隔；上探再撞限流则退回并翻倍退避间隔；
+// 连续 idleResetMs 无限流或上探至 unlockLimit 确认无限流则自动解除上限。
+export class AdaptiveConcurrency {
+  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 20000, maxProbeMs = 120000, idleResetMs = 300000, unlockLimit = 32, maxLimit = 64 } = {}) {
+    this.now = now; this.log = log;
+    this.baseProbeMs = baseProbeMs; this.maxProbeMs = maxProbeMs; this.idleResetMs = idleResetMs;
+    this.unlockLimit = unlockLimit; this.maxLimit = maxLimit;
+    this.gates = new Map();
+  }
+  _getOrCreate(key) {
+    let s = this.gates.get(key);
+    if (!s) {
+      s = {
+        limit: Infinity, inFlight: 0, confirmed: 0, queue: [],
+        lastLimitAt: 0, lastChangeAt: 0, lastLogAt: 0, successSince: 0,
+        probeIntervalMs: this.baseProbeMs, probingUp: false, prevLimit: Infinity,
+        consecZeroFails: 0, pauseUntil: 0, resumeTimer: null,
+        peakInFlight: 0, peakConfirmed: 0, totalLimited: 0, totalQueued: 0, totalProbesUp: 0, totalProbeOk: 0,
+      };
+      this.gates.set(key, s);
+    }
+    return s;
+  }
+  isEngaged(key) { const s = this.gates.get(key); return !!(s && s.limit < Infinity); }
+  inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
+  limitOf(key) { const s = this.gates.get(key); return s ? s.limit : Infinity; }
+  _maybeDisengage(key, s, now) {
+    if (s.limit < Infinity && s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) {
+      s.limit = Infinity; s.probingUp = false; s.probeIntervalMs = this.baseProbeMs; s.consecZeroFails = 0; s.pauseUntil = 0;
+      if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
+      this.log(`动态并发 [${key}] 连续 ${Math.round(this.idleResetMs / 1000)}s 无限流，自动解除并发上限`);
+    }
+  }
+  _canProbeUp(s, now) {
+    return s.limit < this.maxLimit && !s.probingUp && now >= s.pauseUntil && now - Math.max(s.lastLimitAt, s.lastChangeAt) >= s.probeIntervalMs && s.successSince >= Math.max(2, s.limit);
+  }
+  _startProbeUp(key, s, now) {
+    s.prevLimit = s.limit;
+    const step = s.limit >= 12 ? 2 : 1;
+    s.limit = Math.min(this.maxLimit, s.limit + step);
+    s.probingUp = true; s.successSince = 0; s.lastChangeAt = now; s.totalProbesUp++;
+    this.log(`动态并发 [${key}] 连续成功，试探提升并发上限 ${s.prevLimit} → ${s.limit}`);
+  }
+  _drain(key, s, now) {
+    if (now < s.pauseUntil) return;
+    if (s.queue.length > 0 && s.inFlight >= s.limit && this._canProbeUp(s, now)) this._startProbeUp(key, s, now);
+    while (s.inFlight < s.limit && s.queue.length > 0) {
+      const waiter = s.queue.shift();
+      s.inFlight++;
+      if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
+      const probedForThis = s.probingUp && s.inFlight > s.prevLimit;
+      waiter.enter(probedForThis);
+    }
+  }
+  _cleanup(key, s) {
+    if (s.limit === Infinity && s.inFlight === 0 && s.queue.length === 0 && !s.resumeTimer) this.gates.delete(key);
+  }
+  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0 } = {}) {
+    const now = this.now(), s = this._getOrCreate(key);
+    this._maybeDisengage(key, s, now);
+    if (s.limit === Infinity || (s.inFlight < s.limit && now >= s.pauseUntil)) {
+      s.inFlight++;
+      if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: false });
+    }
+    if (s.limit < Infinity && s.inFlight >= s.limit && now >= s.pauseUntil && this._canProbeUp(s, now)) {
+      this._startProbeUp(key, s, now);
+      s.inFlight++;
+      if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: true });
+    }
+    if (signal?.aborted) { this._cleanup(key, s); return Promise.reject(new TransportError('aborted', 'client aborted while queued')); }
+    if (timeoutMs <= 0) { this._cleanup(key, s); return Promise.reject(new TransportError('adaptive-budget', 'retry budget exhausted before adaptive queue')); }
+    if (maxQueued && s.queue.length >= maxQueued) { this._cleanup(key, s); return Promise.reject(new TransportError('queue-full', 'adaptive model queue is full', { retryAfter: 2 })); }
+    const enqueuedAt = now, t0 = priorityT0 || now;
+    s.totalQueued++;
+    return new Promise((resolve, reject) => {
+      let settled = false, timer = null;
+      const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', waiter.cancel); fn(v); };
+      const removeWaiter = () => {
+        const idx = s.queue.indexOf(waiter);
+        if (idx < 0) return false;
+        s.queue.splice(idx, 1);
+        if (s.queue.length === 0 && s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; s.pauseUntil = 0; }
+        this._cleanup(key, s);
+        return true;
+      };
+      const waiter = {
+        t0,
+        enter: probedUp => done(resolve, { waitedMs: Math.max(0, this.now() - enqueuedAt), queued: true, probedUp: !!probedUp }),
+        cancel: () => { if (removeWaiter()) done(reject, new TransportError('aborted', 'client aborted while queued')); },
+      };
+      let at = s.queue.length;
+      while (at > 0 && s.queue[at - 1].t0 > t0) at--;
+      s.queue.splice(at, 0, waiter);
+      if (signal) signal.addEventListener('abort', waiter.cancel, { once: true });
+      timer = setTimeout(() => {
+        if (removeWaiter()) done(reject, new TransportError('adaptive-timeout', 'queued too long for adaptive concurrency slot', { retryAfter: Math.max(1, Math.ceil(timeoutMs / 1000)) }));
+      }, timeoutMs);
+      timer.unref?.();
+      if (signal?.aborted) waiter.cancel();
+    });
+  }
+  markConfirmed(key, { probedUp = false } = {}) {
+    const s = this.gates.get(key);
+    if (!s) return;
+    const now = this.now();
+    s.confirmed++;
+    if (s.confirmed > s.peakConfirmed) s.peakConfirmed = s.confirmed;
+    s.consecZeroFails = 0;
+    s.successSince++;
+    if (s.pauseUntil) {
+      s.pauseUntil = 0;
+      if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
+    }
+    if (s.probingUp) {
+      if (s.confirmed > s.prevLimit) {
+        s.probingUp = false; s.probeIntervalMs = this.baseProbeMs; s.totalProbeOk++; s.lastChangeAt = now;
+        this.log(`动态并发 [${key}] 上探确认：同时在途 ${s.confirmed} 路 200，上限维持 ${s.limit}`);
+        if (s.limit >= this.unlockLimit) {
+          s.limit = Infinity; s.lastChangeAt = now;
+          this.log(`动态并发 [${key}] 上限已探至 ${this.unlockLimit} 且无限流，自动解除并发上限`);
+          this._drain(key, s, now);
+        }
+      } else if (probedUp && s.inFlight <= s.prevLimit) {
+        s.probingUp = false;
+      }
+    }
+  }
+  release(key, { confirmed = false } = {}) {
+    const s = this.gates.get(key);
+    if (!s) return;
+    const now = this.now();
+    s.inFlight = Math.max(0, s.inFlight - 1);
+    if (confirmed) s.confirmed = Math.max(0, s.confirmed - 1);
+    if (s.probingUp && s.inFlight <= s.prevLimit && s.confirmed <= s.prevLimit) s.probingUp = false;
+    this._drain(key, s, now);
+    this._cleanup(key, s);
+  }
+  releaseOnLimit(key, { engage = true, paceWaits = null, probedUp = false } = {}) {
+    const s = this.gates.get(key);
+    if (!s) return { otherInFlight: 0, limit: Infinity, paced: false, paceMs: 0 };
+    const now = this.now();
+    s.inFlight = Math.max(0, s.inFlight - 1);
+    const otherInFlight = s.inFlight;
+    if (engage) {
+      const wasProbing = s.probingUp || !!probedUp;
+      s.probingUp = false;
+      if (wasProbing) s.probeIntervalMs = Math.min(this.maxProbeMs, s.probeIntervalMs * 2);
+      const target = wasProbing && s.prevLimit < Infinity ? Math.max(1, Math.min(s.prevLimit, otherInFlight)) : Math.max(1, otherInFlight);
+      const oldLimit = s.limit;
+      s.limit = Math.min(s.limit, target);
+      s.lastLimitAt = now; s.lastChangeAt = now; s.successSince = 0; s.totalLimited++;
+      if (s.limit !== oldLimit || now - s.lastLogAt >= 10000) {
+        s.lastLogAt = now;
+        this.log(`动态并发 [${key}] 触发并发限流，上限 ${oldLimit === Infinity ? '不限' : oldLimit} → ${s.limit}（在途 ${otherInFlight}，排队 ${s.queue.length}，下次上探间隔 ${Math.round(s.probeIntervalMs / 1000)}s）`);
+      }
+    }
+    if (engage && otherInFlight === 0 && s.queue.length > 0) {
+      s.consecZeroFails++;
+      const seq = Array.isArray(paceWaits) && paceWaits.length ? paceWaits : [1000, 2000, 3000];
+      const paceMs = Math.max(20, Math.round(seq[Math.min(s.consecZeroFails - 1, seq.length - 1)]));
+      s.pauseUntil = now + paceMs;
+      if (s.resumeTimer) clearTimeout(s.resumeTimer);
+      s.resumeTimer = setTimeout(() => {
+        s.resumeTimer = null; s.pauseUntil = 0;
+        this._drain(key, s, this.now());
+        this._cleanup(key, s);
+      }, paceMs);
+      s.resumeTimer.unref?.();
+      return { otherInFlight, limit: s.limit, paced: true, paceMs };
+    }
+    this._drain(key, s, now);
+    this._cleanup(key, s);
+    return { otherInFlight, limit: s.limit, paced: false, paceMs: 0 };
+  }
+  reset() {
+    let cleared = 0;
+    const now = this.now();
+    for (const [key, s] of [...this.gates]) {
+      if (s.limit < Infinity) cleared++;
+      if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
+      s.limit = Infinity; s.probingUp = false; s.probeIntervalMs = this.baseProbeMs;
+      s.consecZeroFails = 0; s.pauseUntil = 0; s.lastLimitAt = 0; s.successSince = 0;
+      this._drain(key, s, now);
+      this._cleanup(key, s);
+    }
+    return cleared;
+  }
+  snapshot(now = this.now()) {
+    const out = [];
+    for (const [key, s] of [...this.gates]) {
+      this._maybeDisengage(key, s, now);
+      if (s.limit < Infinity || s.queue.length > 0) {
+        const sep = key.indexOf('|');
+        out.push({
+          key, provider: sep >= 0 ? key.slice(0, sep) : '', model: sep >= 0 ? key.slice(sep + 1) : key,
+          limit: s.limit < Infinity ? s.limit : null, inFlight: s.inFlight, confirmed: s.confirmed, queued: s.queue.length,
+          probeIntervalS: Math.round(s.probeIntervalMs / 1000), probingUp: s.probingUp,
+          pausedMs: s.pauseUntil > now ? s.pauseUntil - now : 0,
+          peakConfirmed: s.peakConfirmed, totalLimited: s.totalLimited, totalQueued: s.totalQueued,
+          totalProbesUp: s.totalProbesUp, totalProbeOk: s.totalProbeOk,
+        });
+      }
+      this._cleanup(key, s);
+    }
+    return out;
+  }
+}
 export { sleep };

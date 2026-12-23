@@ -168,6 +168,20 @@ export class KeyPool {
     const g = this.smoothStep(this.gcur, [...groups.keys()], n => this.groupWeight(n));
     return this.pickInGroup(groups.get(g), now);
   }
+  // 单次并发限流临时换 key 用（2026-12-23a）：按组权重平滑加权轮询、组内按权重或顺序轮询，绝不读/改 sticky hold，也不打"不可用了"日志
+  pickAlternate(cands, now = this.now()) {
+    const active = cands.filter(i => i === NO_KEY || this.groupWeight(this.KEYS[i].group) > 0);
+    if (!active.length) return null;
+    if (active.length === 1) return active[0];
+    const groups = new Map();
+    for (const i of active) { const g = this.KEYS[i].group; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(i); }
+    const g = groups.size === 1 ? groups.keys().next().value : this.smoothStep(this.gcur, [...groups.keys()], n => this.groupWeight(n));
+    const members = groups.get(g), K = this.KEYS;
+    if (members.length === 1) return members[0];
+    const weighted = members.filter(i => K[i].weight > 0);
+    if (!weighted.length) { const n = this.rr.get(g) || 0; this.rr.set(g, n + 1); return members[n % members.length]; }
+    return this.smoothStep(this.cur, weighted, i => K[i].weight);
+  }
   // 给一个请求选 key。
   //   session-sticky：会话绑定的那把 key 还在候选里就用它（正常情况下固定 provider / 组 / key，不因为过了 300 秒就换）；否则按组权重分配一把新的。
   //   sticky（最小时长）：不认会话绑定 —— 这个策略下 key 是"组"盯着的，每条请求都走 组权重 → 组里此刻盯着的那把，用满 key_hold_seconds 才换（pickSticky）。

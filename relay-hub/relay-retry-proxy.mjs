@@ -220,6 +220,12 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-23b（修复 23a 线上抓到的两个 AIMD 上探时序细节）：① _canProbeUp 改用 now - max(lastLimitAt, lastChangeAt) >= probeIntervalMs，防止上探确认后 1s 内连探 1→2→3；② releaseOnLimit 接收 probedUp，避免先结束的普通请求清掉 probingUp 后漏翻倍上探退避间隔。
+// 2026-12-23a（动态并发控制 AIMD + EAF 排队，修复 kimi 并发限流雪崩与 sticky 抖动）：
+//   ① 按 provider|model 维护 AdaptiveConcurrency（未限流不介入、零开销）；撞 403/429 并发限流后立即收紧到真实在途数并按最早到达时间 t0 排队放行；
+//      持续成功满 20s 且 ≥ max(2, limit) 小步上探（<12 加 1，≥12 加 2），仅真并发 2xx（confirmed > prevLimit）算确认；连续 5 分钟无限流或探至 32 确认后自动解除；
+//      在途归零且队列非空时启用共享 pauseUntil 退避门控（防 0ms 乒乓）。② 并发限流临时换 key 改为非 sticky 的 KeyPool.pickAlternate()（最多 1 次，且不再改写 sticky hold 或刷“不可用了”日志），
+//      配合 3s 共享软繁忙提示 rgBusyUntil 优先避开刚限流的中转分组。③ 修复 403-concurrent 在 sends === maxAttempts 时仍白睡退避再报 429 的 bug。④ 健康检查/看板透出 adaptiveConcurrency，POST ?reset=1 一并清空。
 // 2026-12-22e（纯展示：模型名右边显示思考级别）：「调用」tab 每条记录的模型名右边加一个小标签显示这次请求的思考级别（会话强制的用强制的值并高亮，没强制的读客户端 output_config.effort）；
 // 「会话」tab 模型名右边也显示（优先当前强制思考，否则最近一次请求的思考级别）。只在请求结束时用 Buffer.lastIndexOf 读一次，不在热路径解析整份 JSON。不改路由 / 重试 / 选 key。
 // 2026-12-22d（403 并发限流也跨中转分组立即换 key）：线上 18:40 实测发现 new-api 对 kimi 并发限流有时回的是 HTTP 403（正文同样是 "concurrent request limit"），
@@ -247,7 +253,7 @@ import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileR
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
-import { Transport, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, ERR_MAX, makeEndpoint } from './core/transport.mjs';
+import { Transport, AdaptiveConcurrency, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, ERR_MAX, makeEndpoint } from './core/transport.mjs';
 import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
@@ -255,7 +261,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-22e';
+const BUILD = '2026-12-23b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -489,6 +495,8 @@ function plainChat(h, body) {
 }
 const primary = transport.addEndpoint(PRIMARY, cfg.upstream, cfg.max_concurrent);   // 主站 New API
 primary.spec = cfg;
+const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log });
+const rgBusyUntil = new Map();                            // 2026-12-23a：共享 3 秒软繁忙提示（provider|model|relayGroup → 到期毫秒），只用来优先挑没刚撞限流的中转分组，不熔断
 const UP = primary.url;
 const upstreams = [primary];                              // 页面和健康检查按这个顺序列各上游（主站永远排第一）
 checkModelUpstreams(cfg);
@@ -1094,6 +1102,7 @@ async function handle(clientReq, clientRes, rawBody) {
   const swapped = new Map();                              // 改过 model 的整份请求体（每种写法只做一份，都记进 Buffer 预算）
   const shunned = new Set();                              // 发送前发现已经不可用 / 被删掉的 key 的稳定 ID：这个请求里不再选它（2026-12-17e）。每被拒一次就少一把可选的，所以"本地重新选 key"的次数是有限的
   const concSkip = new Map();                             // 2026-12-22c：429 并发限流时本请求内短时避开的 key（key.id → 到期毫秒）。只存在这个请求里，不写池子冷却、不影响别的请求
+  let concSwitches = 0, concWaitMs = 0;                   // 2026-12-23a：单请求内快速跨组换 key 次数上限 1；在动态并发队列里累计等待的毫秒数
                                                           // 正常选 key、额度错误后的 key 轮换、half-open 回探都带着它（KeyPool 的 candidates / earliestKey / tryProbe 的 skip，2026-12-17f）
   let ui = 0, haveKey = false, keyIdx = NO_KEY, key = null, probing = false, probeChain = false, waits = 0, clearWaits = false, body = null, bodyFor = null, sentOnce = false, via = '', sends = 0, attempted = false, lastErr = null;
   let freeKeyRetried = null;                                // 已为某个真实 ID 用过一次 401 换 key 机会（惰性创建）
@@ -1595,16 +1604,21 @@ async function handle(clientReq, clientRes, rawBody) {
     const gone = () => pooled && !!key && keyIdx < 0;      // 这把 key 已经不在当前池里：冷却 / 限额这些不往池子里写（下标是 -1，写了也没人读）
     let prevSentOnce = false, prevAttempted = false, prevSentAt;   // 这一次发送之前的几个状态（发送前被准入拒绝时要原样退回去）
     let released = false, slot = false;                      // slot = 这个请求真的占到了并发槽（acquire 被拒 = 队列满 / 排队超时 / 排队时断开 时没有占到，不能 release，不然会把别人占着的槽放掉、把排队中的请求放进去）
+    let modelSlot = false, modelScopeKey = '', modelConfirmed = false, modelProbedUp = false;   // 2026-12-23a：动态并发槽（provider|model）
     let sendCounted = false, pendingFreeReject = null, admittedToken = null, admittedWsToken = null, admittedCoolGen = 0, admittedWsGen = 0, attemptHolder = null, attemptWsHolder = null;
     let attemptToken = null, attemptWsToken = null, attemptCoolGen = 0, attemptWsGen = 0;
-    const finish = () => {
+    const releaseEndpoint = () => {
       if (released) return;
       released = true; active.delete(tr);
       if (probing) home.probeDone(model);
       if (halfOpenTokens) for (const tok of halfOpenTokens) { try { goFreePool?.releaseHalfOpen(tok.model, tok.keyObj, tok); } catch { /* ignore */ } }
       if (wsProbeTokens) for (const wtok of wsProbeTokens) { try { goFreePool?.releaseWorkspaceProbe(wtok); } catch { /* ignore */ } }
-      if (slot) transport.release(dest);
+      if (slot) { slot = false; transport.release(dest); }
     };
+    const releaseModelSlot = () => {
+      if (modelSlot) { modelSlot = false; adaptive.release(modelScopeKey, { confirmed: modelConfirmed }); }
+    };
+    const finish = () => { releaseEndpoint(); releaseModelSlot(); };
     try {
       // 预选和排队前只读：先查工作区限制，再查模型冷却（不抢半开/恢复试请求令牌）
       if (isGoUnit && !isFlash && goFreePool) {
@@ -1634,6 +1648,13 @@ async function handle(clientReq, clientRes, rawBody) {
           }
           u.done = true; ui++; haveKey = false; continue;
         }
+      }
+      if (isMsg && !isGoUnit && !isFlash) {
+        modelScopeKey = providerId + '|' + model;
+        const waitTimeout = round === 0 ? snap.limits.queueTimeoutMs : Math.max(0, Math.min(snap.limits.queueTimeoutMs, snap.retry.budgetMs - (Date.now() - t0)));
+        const aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0 });
+        modelSlot = true; modelProbedUp = !!aq.probedUp;
+        if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
       }
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
       slot = true;
@@ -1771,11 +1792,18 @@ async function handle(clientReq, clientRes, rawBody) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
       } : isGoUnit ? () => { confirmFreeSuccess(); } : null;
-      if (!needBody) return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, probing, live: () => { const p = poolOf(providerId); return { pool: p, keyIdx: key ? p.indexOf(key.id) : pooled ? -1 : NO_KEY }; }, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）；回探成功 / 清限额证据 / 确认绑定都在它拿到有效应答的时候做（live() = 那一刻的池子和这把 key 的下标）
+      if (!needBody) {
+        if (modelSlot && status >= 200 && status < 300) {
+          adaptive.markConfirmed(modelScopeKey, { probedUp: modelProbedUp });
+          modelConfirmed = true;
+          if (concWaitMs >= 500 && !tr.reason) tr.reason = `动态并发排队 ${(concWaitMs / 1000).toFixed(1)}s`;
+        }
+        return passThrough(clientReq, clientRes, { req, res, status, model, via, providerId, key, probing, live: () => { const p = poolOf(providerId); return { pool: p, keyIdx: key ? p.indexOf(key.id) : pooled ? -1 : NO_KEY }; }, isMsg, sends, finish, tag, bind, tr, lv: lv(model) });   // 槽位和 active 由 passThrough 持有到响应流结束（P1-01）；回探成功 / 清限额证据 / 确认绑定都在它拿到有效应答的时候做（live() = 那一刻的池子和这把 key 的下标）
+      }
       const appliedScope = isGoUnit && !isFlash && (status === 403 || status === 429)
         ? goFreePool.applyWorkspaceFailure(key, status, classifyGoFailure({ status, headers: res.headers, now: at, truncated: true }), at) : '';
       const raw = await transport.readAll(res, { signal: clientReq.relaySignal, maxBytes: ERR_MAX, truncate: !isGoUnit });   // free 分支错误体超上限不截断，视为送达不明（T-03）
-      if (!isGoUnit) finish();                            // 普通错误响应已收完，并发槽放掉；free 分支先写冷却/工作区限制再释放槽（T-05）
+      if (!isGoUnit) releaseEndpoint();                   // 普通错误响应已收完，先释放上游并发槽；modelSlot 留到 classifyError 判完再决定收紧还是释放
       if (isGoUnit && res.complete === false) {
         finish();
         if (goFreeSegmentMeta) { goFreeSegmentMeta.nonRateTerminal = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
@@ -1876,34 +1904,107 @@ async function handle(clientReq, clientRes, rawBody) {
       const f = classifyError({ status, body: errText, pooled, primary: dest === primary, fbOn, patterns: { KEY: snap.KEY_PATTERN, FB: snap.FB_PATTERN }, now: at, cooldownMs: snap.FB_COOLDOWN_MS, coolUntil: b => coolUntil(b, at, snap.FB_COOLDOWN_MS) });
       tr.failures[f.kind] = (tr.failures[f.kind] || 0) + 1;
       clearWaits = f.kind !== 'concurrent';
-      if (f.kind === 'concurrent') {                      // 并发限流：403 按退避序列休眠后自动重试；429（2026-12-22c）先换别的 key 立即重试、换无可换再退避，不因它切兜底模型
-        if (status === 429) {                             // 429 并发数限流（如 kimi-k3.2-flash "concurrent request limit"）：不熔断 key、不记额度限制、不写 pairCool / keyCool
-          tr.reason = f.reason; concurrentMsg = errText;
-          const pickOther = nowC => {                     // 本请求里此刻还没在"避开期"的可用 key：优先挑中转分组和刚拒的那把不同的（限流常按令牌或中转分组算并发）
-            for (const [kid, untilC] of concSkip) if (untilC <= nowC) concSkip.delete(kid);
-            if (!pooled) return null;
-            const allU = pool.candidates(model, true, nowC, lv(model), shunned), freeNow = allU.filter(i => !concSkip.has(pool.KEYS[i].id));
-            const curRg = key ? (pool.relayGroupOf(key, keyIdx) || '') : '';
-            const otherRg = curRg ? freeNow.filter(i => (pool.relayGroupOf(pool.KEYS[i], i) || '') !== curRg) : freeNow;
-            const nxt = pool.weightedPick(otherRg.length ? otherRg : freeNow, nowC);
+      if (f.kind !== 'concurrent') releaseModelSlot();
+      if (f.kind === 'concurrent') {                      // 2026-12-23a：403/429 并发限流统一走动态并发控制（AIMD + EAF 排队）；最多 1 次非 sticky 跨组快切
+        const nowC = Date.now(), curRg = key ? (pool.relayGroupOf(key, keyIdx) || '') : '';
+        if (curRg) {
+          if (rgBusyUntil.size > 64) for (const [bk, bu] of rgBusyUntil) if (bu <= nowC) rgBusyUntil.delete(bk);
+          rgBusyUntil.set(providerId + '|' + model + '|' + curRg, at + 3000);
+        }
+        const raMs = parseRetryAfterMs(res.headers, errText, at), coolMs = raMs ? Math.min(raMs, 15000) : 3000;
+        if (key) concSkip.set(key.id, at + coolMs);
+        tr.reason = f.reason; concurrentMsg = errText;
+        if (status === 403) { tr.reason = '并发限流'; lastErrConcurrent = true; }
+        const pickConcAlt = ts => {
+          for (const [kid, untilC] of concSkip) if (untilC <= ts) concSkip.delete(kid);
+          if (!pooled) return null;
+          const allU = pool.candidates(model, true, ts, lv(model), shunned), freeNow = allU.filter(i => !concSkip.has(pool.KEYS[i].id));
+          if (!freeNow.length) return null;
+          const notBusy = i => { const rg = pool.relayGroupOf(pool.KEYS[i], i) || ''; return !rg || (rgBusyUntil.get(providerId + '|' + model + '|' + rg) || 0) <= ts; };
+          if (status === 403) {
+            if (!curRg) return null;
+            const others = freeNow.filter(i => { const rg = pool.relayGroupOf(pool.KEYS[i], i) || ''; return rg && rg !== curRg; });
+            if (!others.length) return null;
+            const cool = others.filter(notBusy);
+            const nxt = pool.pickAlternate(cool.length ? cool : others, ts);
             return nxt !== null && nxt !== undefined && nxt >= 0 ? nxt : null;
-          };
-          const raMs = parseRetryAfterMs(res.headers, errText, at), coolMs = raMs ? Math.min(raMs, 15000) : 3000;
-          if (key) concSkip.set(key.id, at + coolMs);     // 只让这个请求接下来几秒别再用刚报 429 的 key；别的请求不受任何影响
-          let nxt = pickOther(Date.now());
-          if (nxt !== null && sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs) {
-            const failed = key;
-            keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; tr.switches++;
-            log(`429-并发限流 换 key ${failed ? failed.label : '-'} → ${key.label} 立即重试 ${model}（不记熔断、不换模型）${clientReq.url}`);
+          }
+          const otherRg = curRg ? freeNow.filter(i => (pool.relayGroupOf(pool.KEYS[i], i) || '') !== curRg) : freeNow;
+          const otherCool = otherRg.filter(notBusy);
+          const best = otherCool.length ? otherCool : otherRg.length ? otherRg : freeNow;
+          const nxt = pool.pickAlternate(best, ts);
+          return nxt !== null && nxt !== undefined && nxt >= 0 ? nxt : null;
+        };
+        // 快速跨组换 key：每请求最多 1 次，上探请求不快切，且仅在动态并发未生效或低于当前上限时尝试（不改 sticky hold）
+        const canQuickSwitch = pooled && !modelProbedUp && concSwitches < 1
+          && (!modelSlot || !adaptive.isEngaged(modelScopeKey) || adaptive.inFlightOf(modelScopeKey) - 1 < adaptive.limitOf(modelScopeKey))
+          && sends < snap.retry.maxAttempts && nowC - t0 < snap.retry.budgetMs - (status === 403 ? 2000 : 0);
+        if (canQuickSwitch) {
+          const nxt = pickConcAlt(nowC);
+          if (nxt !== null) {
+            releaseModelSlot();
+            const failed = key, nextRg = pool.relayGroupOf(pool.KEYS[nxt], nxt) || '';
+            keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; concSwitches++; tr.switches++;
+            if (status === 429) log(`429-并发限流 换 key ${failed ? failed.label : '-'} → ${key.label} 立即重试 ${model}（不记熔断、不换模型）${clientReq.url}`);
+            else log(`403-concurrent 换中转分组立即重试（${curRg} → ${nextRg}）：key ${failed.label} → ${key.label} ${model}（不记熔断、不切模型）${clientReq.url}`);
             continue;
           }
+        }
+        // 收紧动态并发（严格先减 inFlight / 降 limit 再唤醒排队请求，防冷启动雪崩）
+        const lim = modelSlot
+          ? (modelSlot = false, adaptive.releaseOnLimit(modelScopeKey, { engage: true, paceWaits: snap.WAITS, probedUp: modelProbedUp }))
+          : { otherInFlight: 0, limit: 1, paced: false, paceMs: 0 };
+        // Branch A：本地有在途请求已达上限，或共享退避门控已启用 → 直接回到动态并发队列按到达顺序等待放行
+        if (lim.otherInFlight >= lim.limit || lim.paced) {
+          if (status === 403) {
+            const hasNext = await nextCandidate();
+            if (hasNext && (Date.now() - t0 > snap.retry.budgetMs - NEXT_RESERVE_MS || snap.retry.maxAttempts - sends < 2)) {
+              const next = units.slice(ui + 1).find(x => !x.done);
+              tr.errMsg = quotaMsg(errText, redact);
+              log(`403-concurrent ${clientReq.method} ${clientReq.url} → 动态并发下预算/次数要留给下一层（已发 ${sends} 次），${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
+              concurrentGaveUp = true; outerConcurrent = true; yielded.add('concurrent');
+              u.done = true; pool.noteLevelDone(model, at, lv(model));
+              waits = 0; ui++;
+              continue;
+            }
+            if (sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs - 500) {
+              haveKey = false;
+              log(`动态并发 [${modelScopeKey}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
+              continue;
+            }
+            if (hasNext) {
+              const next = units.slice(ui + 1).find(x => !x.done);
+              tr.errMsg = quotaMsg(errText, redact);
+              log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽，${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
+              concurrentGaveUp = true; outerConcurrent = true; yielded.add('concurrent');
+              u.done = true; pool.noteLevelDone(model, at, lv(model));
+              waits = 0; ui++;
+              continue;
+            }
+            tr.errMsg = quotaMsg(errText, redact);
+            log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽（已发 ${sends} 次/${Date.now() - t0}ms），转 429 交给客户端重试${kLabel()}`);
+            concurrent429();
+            return;
+          }
+          if (sends < snap.retry.maxAttempts && Date.now() - t0 < snap.retry.budgetMs - 500) {
+            haveKey = false;
+            log(`动态并发 [${modelScopeKey}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
+            continue;
+          }
+          tr.errMsg = quotaMsg(errText, redact);
+          log(`429-并发限流 ${clientReq.method} ${clientReq.url} → 本地重试预算 / 次数用完（已发 ${sends} 次，历时 ${Date.now() - t0}ms），把上游 429 交回客户端按 Retry-After 重试${kLabel()}`);
+          passError(clientRes, lastErr, tr, { 'retry-after': String(snap.retry.finalRetryAfterS) });
+          return;
+        }
+        // Branch B：本地在途低于上限且无共享退避门控（外部限流或单请求场景）→ 走原退避逻辑（已修复 403 在 sends === maxAttempts 时仍白睡的 bug）
+        if (status === 429) {
           const w0 = snap.WAITS.length ? snap.WAITS[Math.min(waits, snap.WAITS.length - 1)] : 1000;
-          const w = Math.max(200, Math.round(w0 * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))));   // 退避序列用完就按最后一档接着等，直到总预算 / 次数用完（用户定：限流要自动重试、不能丢）
+          const w = Math.max(200, Math.round(w0 * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))));
           if (sends < snap.retry.maxAttempts && Date.now() + w - t0 <= snap.retry.budgetMs - 500) {
             waits++;
             log(`429-并发限流 ${clientReq.method} ${clientReq.url} → 可选 key 刚报过限流，退避 ${w}ms 后重试（第 ${waits} 次退避，已发 ${sends} 次）${kLabel()}`);
             if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;
-            nxt = pickOther(Date.now());
+            const nxt = pickConcAlt(Date.now());
             if (nxt !== null) { keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; } else haveKey = false;
             continue;
           }
@@ -1912,37 +2013,14 @@ async function handle(clientReq, clientRes, rawBody) {
           passError(clientRes, lastErr, tr, { 'retry-after': String(snap.retry.finalRetryAfterS) });
           return;
         }
-        // 2026-12-22d：上游也用 HTTP 403 回并发限流（"concurrent request limit"）。先在本次请求内换到"中转分组不同、还没在避开期"的可用 key 立即重试（不冷却池子 key、不切模型）；
-        // 没有跨组可换的 key 时，下面 16h 以来的 403 退避 / 让给下一层 / concurrent429 归一逻辑原样执行（单组池或测试里 relayGroup 未知的池照旧走原退避，旧契约不破）。
-        if (pooled && key) {
-          const curRg = pool.relayGroupOf(key, keyIdx) || '', nowC = Date.now();
-          if (curRg) {
-            for (const [kid, untilC] of concSkip) if (untilC <= nowC) concSkip.delete(kid);
-            const raMs = parseRetryAfterMs(res.headers, errText, at), coolMs = raMs ? Math.min(raMs, 15000) : 3000;
-            concSkip.set(key.id, nowC + coolMs);
-            const others = pool.candidates(model, true, nowC, lv(model), shunned).filter(i => { const rg = pool.relayGroupOf(pool.KEYS[i], i) || ''; return rg && rg !== curRg && !concSkip.has(pool.KEYS[i].id); });
-            if (others.length && sends < snap.retry.maxAttempts && nowC - t0 < snap.retry.budgetMs - 2000) {
-              const nxt = pool.weightedPick(others, nowC);
-              if (nxt !== null && nxt !== undefined && nxt >= 0) {
-                const failed = key, nextRg = pool.relayGroupOf(pool.KEYS[nxt], nxt) || '';
-                keyIdx = nxt; key = pool.KEYS[nxt]; haveKey = true; tr.switches++;
-                tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;
-                log(`403-concurrent 换中转分组立即重试（${curRg} → ${nextRg}）：key ${failed.label} → ${key.label} ${model}（不记熔断、不切模型）${clientReq.url}`);
-                continue;
-              }
-            }
-          }
-        }
-        tr.reason = '并发限流'; lastErrConcurrent = true; concurrentMsg = errText;   // 不记熔断、不算额度耗尽：换一把 key 也一样，是这条通道此刻的并发满了
-        // 本地退避要不要接着等：后面还有能用的候选（兜底规则给的别的模型、同模型的别的 provider）时，给它留出至少 1 次尝试和 NEXT_RESERVE_MS 的时间 ——
-        // 退避序列等完了、或者再等这一次就要吃掉这份预留，这一层就不试了，直接换下一层（这个请求里不再回来）。没有下一层照旧把整个序列等完再回 429
-        // 次数按真实发送数算（sends）：再等这一次 = 本层还要发 1 次，下一层至少还剩 1 次 → 剩余（maxAttempts − sends）≥ 2 才等；只剩 1 次就直接让给下一层
         const hasNext = await nextCandidate(), w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
-        const keepWaiting = !hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2);   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
+        const canWaitBudget = sends < snap.retry.maxAttempts && Date.now() + w - t0 <= snap.retry.budgetMs;
+        const keepWaiting = canWaitBudget && (!hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2));   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
         if (waits < snap.WAITS.length && keepWaiting) {
           waits++;
           log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${sends} 次，休眠 ${w}ms${kLabel()}`);
           if (!(await transport.sleep(w, clientReq.relaySignal)) || clientRes.destroyed) return;   // 等的过程中客户端断了就不重发
+          haveKey = false;
           continue;
         }
         if (hasNext) {
@@ -2199,6 +2277,16 @@ async function handle(clientReq, clientRes, rawBody) {
         tr.reason = '发送前准入复核不通过';
         log(`发送前准入复核不通过（${providerId} ${model}），回 503 ${clientReq.url}${tag()}`);
         return replyJson(clientRes, 503, errorBody('api_error', 'relay-retry-proxy: upstream admission denied'), { 'retry-after': String(snap.retry.finalRetryAfterS) });
+      }
+      if (e instanceof TransportError && e.code === 'adaptive-budget') {
+        if (await budgetOut()) return;
+        continue;
+      }
+      if (e instanceof TransportError && e.code === 'adaptive-timeout') {
+        if (round > 0) { if (await budgetOut()) return; continue; }
+        tr.reason = '动态并发排队超时';
+        log(`动态并发排队超时（${modelScopeKey}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued}`);
+        return replyJson(clientRes, 429, errorBody('rate_limit_error', 'Upstream concurrent limit queue timed out (relay-retry-proxy).'), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS), 'x-relay-proxy': 'concurrent-limit-exhausted' });
       }
       if (e instanceof TransportError && ['queue-full', 'queue-timeout', 'budget'].includes(e.code)) {   // 过载：明确拒绝 + Retry-After，不挤掉正在生成的请求
         tr.reason = (e.code === 'budget' ? '缓冲预算已满' : e.code === 'queue-full' ? '上游排队已满' : '排队超时').slice(0, 60);
@@ -2493,7 +2581,7 @@ function recentData() {
   for (const [m, c] of modelColorMap([...usage.models.map(s => s.model).filter(m => m !== OTHER), ...usage.quota.rows.map(r => r.model)])) colors.models[m] = c;   // 走势图和"额度限制"里有的模型：图例、最近记录、额度限制用同一个颜色（用量里有的先排，它们的后排，不会挤掉前者）
   const relayByTail = new Map(out.flatMap(g => g.keys.map(k => [scoped(g.upstream, keyTail(k.label)), k.relayGroup || ''])));   // 启动刚进来时还没探到的记录：后台探到后刷新就能补上中转分组
   const recent = [...RECENT].reverse().map(r => (r.key && !r.relayGroup && relayByTail.get(scoped(r.upstream, keyTail(r.key))) ? { ...r, relayGroup: relayByTail.get(scoped(r.upstream, keyTail(r.key))) } : r));
-  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
+  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, adaptiveConcurrency: adaptive.snapshot(Date.now()), inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
     policy: SNAP.policy, sessionsMax: SNAP.SESSION_MAX, sessionTtlMinutes: SNAP.SESSION_TTL_MS / 60000, tele: tele.view(), resources: transport.stats(), config: config.status(), routing: routingInfo(true) };
 }
 // 看板、日志和测试直接消费这一份，不在别处重复计算规则：此刻生效的规则（按阶段）和每个源模型的有效兜底链
@@ -2656,7 +2744,9 @@ function pageParts(d, cur) {                            // 页面的三段：顶
       const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
       return `<details class="gfp" data-gf-state="${esc(gf.state)}" data-gf-leader="${esc(gf.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gf.state)}">${esc(stLbl)}</span><span>首选 <b>${esc(gf.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gf.eligibleCount}/${gf.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gf.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gf.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gf.probeUsed}/${gf.probeLimit}</span>${gf.workspaceRestrictions?.count ? `<span class="err">受限 ${gf.workspaceRestrictions.count} · 拒绝 ${gf.workspaceRestrictions.blocked403} · 限流 ${gf.workspaceRestrictions.cooling429}（${gf.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gf.refreshing || !gf.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gf.lastErrorCode || stLbl)}）</div>`}</div></details>`;
     })() : '';
-    return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${gfHtml}</section>`;
+    const adItems = (d.adaptiveConcurrency || []).filter(a => a.provider === name);
+    const adHtml = adItems.length ? `<div class="upq"><span class="qlabel">动态并发</span><span class="qna" title="检测到上游并发限流后自动按 AIMD 限流并排队放行，5 分钟无限流自动解除">${adItems.map(a => `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}`).join('；')}</span></div>` : '';
+    return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${adHtml}${gfHtml}</section>`;
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
   const forcedN = [...sessions.values()].filter(e => e.force && e.stats).length;   // 强制了模型的会话数（"会话"tab 里设的，2026-12-16f）
@@ -2677,7 +2767,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const ok = r.status < 300, type = ok ? (r.via ? 'fb' : 'ok') : 'er', name = { ok: '正常', fb: '兜底', er: '错误' }[type];
     // 说明一栏的头一段：兜底 / 会话分流 / 强制（以前就有）；夜间规则改发的（2026-12-16h）写"原模型 → 实际发的模型（夜间规则…）"，并写明哪一样安排暂不生效
     const nWhy = r.night === 2 ? "，强制暂不生效" : r.night === 3 ? "：按会话分流本该走 glm-5.4，暂不生效" : "", rNote = (d.notes || {})[r.session] || "";
-    const detail = [r.night ? (r.night === 3 || !r.requested ? r.model : r.requested + " → " + r.model) + "（夜间规则" + nWhy + "）" : r.requested && r.requested !== r.model ? r.requested + " → " + r.model + (r.forced ? "（强制）" : "（会话分流）") : r.forced ? "强制 " + r.model : "", r.reason, r.switches ? `换 key ${r.switches} 次` : ''].filter(Boolean).join('，') + (ok && r.reason ? '，重试后成功' : '');
+    const detail = [r.night ? (r.night === 3 || !r.requested ? r.model : r.requested + " → " + r.model) + "（夜间规则" + nWhy + "）" : r.requested && r.requested !== r.model ? r.requested + " → " + r.model + (r.forced ? "（强制）" : "（会话分流）") : r.forced ? "强制 " + r.model : "", r.reason, r.switches ? `换 key ${r.switches} 次` : ''].filter(Boolean).join('，') + (ok && r.reason && !r.reason.startsWith('动态并发排队') ? '，重试后成功' : '');
     const ki = r.key ? relayOfTail.get(scoped(r.upstream, keyTail(r.key))) : null;
     const rgTip = r.key ? (ki && (!r.relayGroup || ki.relayGroup === r.relayGroup) ? relayTitle(ki) : r.relayGroup ? `中转分组 ${r.relayGroup}` : relayTitle(null)) : '';
     const sidCell = r.session ? `<code class="sid">${esc(r.session)}</code>${rNote ? `<span class="sn" title="备注：${esc(rNote)}">${esc(rNote)}</span>` : ''}` : '<span class="dim">无</span>';   // 会话摘要：和"会话"tab 里的是同一个（会话 ID 的 sha256 前 12 位）；后面灰色的是备注（2026-12-16h，在"会话"tab 里写）
@@ -3538,7 +3628,7 @@ function serveHealth(req, res) {                          // 健康检查：进�
     keyPool: { file: SNAP.raw.key_pool_file || null, groupWeights: pool.GROUP_WEIGHTS, groupNotes: pool.GROUP_NOTES, keys: pool.keysOpenNow(), allowCount: pool.allow.length, pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000, sticky: SNAP.KEY_PICK === 'sticky' ? pool.holds() : {} },
     persist: persistInfo(), pid: process.pid, started: START.toISOString(),
     // 2026-12-17 起：跨模型策略、规则表、会话上限、资源预算、attempt 汇总、配置文件的热加载状态、能力注册表
-    policy: SNAP.policy, routing: routingInfo(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
+    policy: SNAP.policy, routing: routingInfo(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
   res.end(JSON.stringify(body));
 }
@@ -3691,9 +3781,10 @@ function serveWrite(req, res) {
     res.end(JSON.stringify(r));
     return true;
   }
-  if (kind === 'reset') {                                 // 清空所有池子的熔断 / 回探状态（测试和排障用；key 池热加载不再清熔断）
+  if (kind === 'reset') {                                 // 清空所有池子的熔断 / 回探状态与动态并发限流（测试和排障用；key 池热加载不再清熔断）
     let n = 0;
     for (const p of pools.values()) { n += p.keyCool.size + p.pairCool.size; p.reset(); }
+    n += adaptive.reset(); rgBusyUntil.clear();
     log(`管理：已清空熔断状态（${n} 项）`);
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
     res.end(JSON.stringify({ ok: true, cleared: n }));

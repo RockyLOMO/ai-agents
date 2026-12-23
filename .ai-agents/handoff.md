@@ -3,7 +3,23 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
-## 22e / 22d / 22c / 22b 晚间发布（2026-12-22 19:02 起线上 = `2026-12-22e`）
+## 23b / 23a 动态并发控制上线（2026-12-23 22:19:30 起线上 = `2026-12-23b`）
+
+- **线上当前代码 = `2026-12-23b`**（入口 SHA-256 前 16 位 `8173B186E411C6FA`，pid `9284`，2026-12-23 22:19:30 启动，`QUIET waitedPolls=50 inFlight=0`、`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8、`verify_page` 44/46 只剩 #7/#9 两把 401 失效 key 老问题）。回滚备份：`D:\relay-dashboard\backup-20261223-pre23a\`（退 `23a`）、`backup-20261223-pre22e\`（退 `22e`）。
+- **改了什么**：
+  - `23a`（`415617CB674C65B4`）：`AdaptiveConcurrency`（AIMD + EAF 排队、共享 `pauseUntil` 退避、20s 起小步上探、300s 无限流或探至 32 自动解除）+ `KeyPool.pickAlternate()`（不改 `sticky hold`、不刷「不可用了」）+ 单请求最多 1 次跨组快切与 3s `rgBusyUntil` + 修复 403-concurrent 在 `sends === maxAttempts` 时白睡退避再报 429 + `POST ?reset=1` 清空动态并发 + 健康检查和看板透出 `adaptiveConcurrency`。
+  - `23b`（`8173B186E411C6FA`）：修 `23a` 线上复查抓到的两个 AIMD 上探时序细节 —— `_canProbeUp` 改为 `Math.max(lastLimitAt, lastChangeAt)`（防确认 `1→2` 后 1.1s 连探 `2→3`），`releaseOnLimit` 传入 `probedUp: modelProbedUp`（防普通请求先结束清 `probingUp` 后漏翻倍探测间隔）。
+- **线上配套配置热改（备份 `.bak-20261223-conc`）**：`retry_waits_ms` → `[1000,2000,3000,6000,12000,20000]`，`retry_jitter` → `0.15`；其余保留项不变。
+- **验证与效果**：本机改动范围 `test_routing_core` 656、`test_force` 91 全过（`23a` 另有 `resources` 331、`release_routing` 494、`chain` 31、`sticky` 37 全过；`22e` 基线证实 `15a/b/d/e` FAIL）。线上对比 `22e`（13 分钟 `200=109 / gaveUp=125 / 403sw=1897`），`23a`（`14:13:56–14:19:20Z`）`200=43 / gaveUp=0 / 403sw=12 / stickyUnavail=0`，`23b`（`14:19:30–14:20:19Z`）`200=5 / gaveUp=0 / 403sw=0 / stickyUnavail=0`（合计 **`48/48` = 100% HTTP 200**，0 `uncaught`）。其余 10 套及 `run_all.ps1` / `tplcheck` / `guardtest` / `mirror_local` 未跑。明细见 [部署与回滚.md](relay-hub/部署与回滚.md) 和 [测试套件.md](relay-hub/测试套件.md)。
+
+## 23a 动态并发控制历史记录（已由 23b 取代）
+
+- **线上当前代码 = `2026-12-23a`**（入口 SHA-256 前 16 位 `415617CB674C65B4`，pid `3732`，2026-12-23 22:13:56 启动，`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8、`verify_page` 44/46 只剩 #7/#9 两把 401 失效 key 老问题）。回滚备份：`D:\relay-dashboard\backup-20261223-pre22e\`。
+- **解决了什么**：实测 new-api 上 `kimi-k3.2-flash` 的 6 个中转分组当时共享上游并发上限 2（`22e` 13 分钟窗口 `200=109` vs `gaveUp=125`）。`23a` 新增 `AdaptiveConcurrency`（AIMD + EAF 排队、共享 `pauseUntil` 退避、20s 起小步上探、300s 无限流或探至 32 自动解除）、`KeyPool.pickAlternate()`（不改 `sticky hold`、不刷「不可用了」）、单请求最多 1 次跨组快切 + 3s `rgBusyUntil`、修复 403-concurrent 在 `sends === maxAttempts` 时白睡退避再报 429、`POST ?reset=1` 清空动态并发、健康检查和看板上游卡透出 `adaptiveConcurrency`。
+- **线上配套配置热改（备份 `.bak-20261223-conc`）**：`retry_waits_ms` → `[1000,2000,3000,6000,12000,20000]`，`retry_jitter` → `0.15`；保留 `fallbacks` 两条、`session_max: 100`、`session_ttl_minutes: 4320`、`go_free`、`key_pick: sticky`、`key_hold_seconds: 120`。
+- **验证**：本机改动范围 6 套全过（`routing_core` 654、`force` 91、`resources` 331、`release_routing` 494、`chain` 31、`sticky` 37；`22e` 基线证实 `15a/b/d/e` FAIL）；线上首分钟（`14:13:56.6–14:14:57.2Z`）`200=7, gaveUp/429=0, sticky-unavail=0, 403-switch=4`，动态并发实测平滑收敛 `不限→3→2→1` 并自动上探 `1→2` / `2→3→2→1`（`probeIntervalS` 翻倍至 `40s`，`peakConfirmed=2`）。其余 10 套及 `run_all.ps1` / `tplcheck` / `guardtest` / `mirror_local` 未跑。明细见 [部署与回滚.md](relay-hub/部署与回滚.md) 和 [测试套件.md](relay-hub/测试套件.md) 23a 一节。
+
+## 22e / 22d / 22c / 22b 晚间发布（历史记录，已由 23a 取代）
 
 - **线上当前代码 = `2026-12-22e`**（入口 SHA-256 前 16 位 `5F6A1BE718340D0A`，pid 10748，2026-12-22 19:02:15 启动，`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8、`verify_page` 复测稳定 44/46 只剩 #7/#9 两项）。今天傍晚依次上线：
   - `22e`（19:02，`5F6A1BE718340D0A`）：纯展示 —— 调用 tab 和会话 tab 的模型名右边加思考级别小标签 `<span class="ef">`（客户端 `output_config.effort` 或会话强制的值；会话强制带 `on` 高亮；没有 effort 不显示；两个 tab 都仍是 13 列，不加列）。`noteRecent` 取一次 `bodyEffort`（`lastIndexOf` 后只看 512 字节）+ `forceEffortOf`，落盘白名单 `recentOf` / `sessionStatsOf` 放行四档值。本机最小测试 `test_routing_core` 638、`test_sessions` 180 全过（其它套件未跑；`test_force` / `test_settings` / `test_upstreams` / `test_perf.ps1` / `test_recent.ps1` 仅版本字面量改 `22e`）。线上 `live_22e_tags.mjs` 5/5 PASS（两个 tab 都渲染出 `max` 标签、都 `th=13`）。发布当场 Verify 额外出现过 OpenCode 额度 `stale` 2 项（后自行恢复 `stale:false`；直连上游 200、额度代码跨版本未改，失败无日志未回溯到具体错误码）和 1 项 `?ajax=1` 首屏竞态（复测 3 次均过）。回滚脚本 `D:\relay-dashboard\backup-20261222-pre22d\rollback-to-2026-12-22d.ps1`。本地已单独提交（未推送，哈希见 `git log -1`）。

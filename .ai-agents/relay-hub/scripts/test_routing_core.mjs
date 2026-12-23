@@ -431,6 +431,16 @@ try {
   eq([pSb.choose(GLM, [0, 1], null, nowK), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 1000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 300000), pSb.choose(GLM, [0, 1], { keyId: sid }, nowK + 600000)],
     [0, 0, 1, 0], 'D4e sticky + 会话绑定：没到 key_hold_seconds 还是组盯着的那把，用满就换下一把、再用满绕回 —— 会话绑定不把 key 钉死');
   eq(pSb.holds(nowK + 600000).a.key, '#1(*1111)', 'D4f 换过两轮以后组 a 又盯回 #1（每次换都重新计时）');
+  // 2026-12-23a：并发限流临时换 key 用 pickAlternate，sticky 下绝不改 hold、也不打"不可用了"日志
+  {
+    const logsAlt = [];
+    const pAlt = new KP.KeyPool({ providerId: 'new-api', isPrimary: true, now: () => nowK, log: m => logsAlt.push(m), hot: () => hot({ KEY_PICK: 'sticky' }) })
+      .load({ group_weights: { a: 2, b: 1 }, keys: [{ key: 'main-1111', group: 'a' }, { key: 'main-2222', group: 'a' }, { key: 'main-3333', group: 'b' }] });
+    pAlt.choose(GLM, [0, 1, 2], null, nowK);
+    const holdBefore = JSON.stringify(pAlt.holds(nowK));
+    const altSeq = [pAlt.pickAlternate([1, 2], nowK), pAlt.pickAlternate([1], nowK), pAlt.pickAlternate([0, 1], nowK)];
+    eq([altSeq.every(i => i >= 0 && i <= 2), JSON.stringify(pAlt.holds(nowK)), logsAlt.some(m => m.includes('不可用了'))], [true, holdBefore, false], 'D4g pickAlternate（2026-12-23a）：sticky 下跨组/同组临时换 key 不改 hold、不刷“不可用了”日志');
+  }
   hotNow = hot();
   // adopt：重排 / 增删 key 按稳定 ID 保留状态
   nowK = 5_000_000;
@@ -1014,6 +1024,120 @@ try {
     eq([okBody.toString(), admittedCalls, hitsC4], ['ok', 1, 1], 'C04d admitted 返回真：照常创建并发送请求');
     await srvC4.close();
   }
+  // ---- I2 动态并发控制（AdaptiveConcurrency，2026-12-23a）----
+  {
+    let fakeT = 1_000_000;
+    const adLogs = [];
+    const ad = new TR.AdaptiveConcurrency({ now: () => fakeT, log: m => adLogs.push(m), baseProbeMs: 20000, maxProbeMs: 120000, idleResetMs: 300000, unlockLimit: 4, maxLimit: 8 });
+    const K = 'new-api|kimi-k3.2-flash';
+    // 1) 未限流快路径：不限并发，归零即删出 gates
+    const g0 = await ad.acquire(K, null);
+    eq([g0.queued, g0.probedUp, ad.isEngaged(K), ad.inFlightOf(K), ad.gates.size], [false, false, false, 1, 1], 'AC1 未限流时直接放行（limit=Infinity）');
+    ad.release(K);
+    eq([ad.inFlightOf(K), ad.gates.size], [0, 0], 'AC2 未限流归零后自动清理 gate（零稳态残留）');
+    // 2) 冷启动 8 并发撞限流：6 个失败后收紧到 2，不提前放行排队者
+    for (let i = 0; i < 8; i++) await ad.acquire(K, null, { priorityT0: fakeT + i });
+    ad.releaseOnLimit(K); // 首撞：8 → 7（limit=7），后续到达请求进入排队
+    let woke = false;
+    const qLate = ad.acquire(K, null, { priorityT0: fakeT + 100 }).then(r => { woke = true; return r; });
+    for (let i = 0; i < 5; i++) ad.releaseOnLimit(K);
+    await new Promise(r => setTimeout(r, 10));
+    eq([ad.limitOf(K), ad.inFlightOf(K), woke, ad.snapshot(fakeT)[0]?.queued], [2, 2, false, 1], 'AC3 冷启动 8 并发连报 6 次限流：上限精准收紧到 2，不提前唤醒排队者');
+    // 3) EAF 优先级：较早 t0 的重试请求插到较晚新人前面
+    const order = [];
+    const qEarly = ad.acquire(K, null, { priorityT0: fakeT - 500 }).then(() => order.push('early'));
+    const qLate2 = ad.acquire(K, null, { priorityT0: fakeT + 200 }).then(() => order.push('late2'));
+    qLate.then(() => order.push('late1'));
+    ad.release(K); ad.release(K);
+    await Promise.all([qEarly, qLate]);
+    ad.release(K);
+    await qLate2;
+    eq(order, ['early', 'late1', 'late2'], 'AC4 EAF 排队：t0 更早的重试请求优先于新到达请求');
+    ad.release(K);
+    // 4) AIMD 上探失败：翻倍退避探测间隔并退回 prevLimit
+    fakeT += 21000;
+    ad.markConfirmed(K); ad.release(K, { confirmed: true });
+    ad.markConfirmed(K); ad.release(K, { confirmed: true });
+    // 上述 2 次 2xx 后 successSince=2 >= max(2,2)，距 lastLimitAt >= 20s → 第 3 路触发上探 2→3
+    const p1 = await ad.acquire(K, null), p2 = await ad.acquire(K, null), p3 = await ad.acquire(K, null);
+    eq([p1.probedUp, p2.probedUp, p3.probedUp, ad.limitOf(K)], [false, false, true, 3], 'AC5 满 20s 且连续成功 ≥ 2 次后小步上探 2 → 3');
+    ad.releaseOnLimit(K);
+    eq([ad.limitOf(K), ad.snapshot(fakeT)[0]?.probeIntervalS], [2, 40], 'AC6 上探撞限流：退回 2 并把上探间隔翻倍（20s → 40s）');
+    ad.release(K); ad.release(K);
+    // 4b) 2026-12-23b：先结束的普通请求清掉 probingUp 后，上探请求自身撞限流（probedUp: true）仍必须翻倍退避
+    {
+      const K2 = 'new-api|probe-test';
+      await ad.acquire(K2, null); await ad.acquire(K2, null); await ad.acquire(K2, null);
+      ad.releaseOnLimit(K2); ad.release(K2); ad.release(K2); // limit = 2
+      fakeT += 21000;
+      ad.markConfirmed(K2); ad.release(K2, { confirmed: true });
+      ad.markConfirmed(K2); ad.release(K2, { confirmed: true });
+      await ad.acquire(K2, null); await ad.acquire(K2, null); const b3 = await ad.acquire(K2, null);
+      ad.release(K2); // 模拟普通请求先结束，inFlight 降到 prevLimit(2) 清掉 s.probingUp
+      ad.releaseOnLimit(K2, { probedUp: b3.probedUp });
+      eq([b3.probedUp, ad.limitOf(K2) <= 2, ad.snapshot(fakeT).find(x => x.key === K2)?.probeIntervalS], [true, true, 40], 'AC6b 普通请求先结束清掉 probingUp 后，上探请求撞限流仍翻倍退避间隔（20s → 40s）');
+      ad.release(K2);
+      ad.gates.delete(K2);
+    }
+    // 5) AIMD 上探真并发确认：重置探测间隔为 20s，达 unlockLimit=4 后自动解除
+    fakeT += 41000;
+    ad.markConfirmed(K); ad.release(K, { confirmed: true });
+    ad.markConfirmed(K); ad.release(K, { confirmed: true });
+    const u1 = await ad.acquire(K, null), u2 = await ad.acquire(K, null), u3 = await ad.acquire(K, null);
+    ad.markConfirmed(K, { probedUp: u1.probedUp }); ad.markConfirmed(K, { probedUp: u2.probedUp }); ad.markConfirmed(K, { probedUp: u3.probedUp });
+    eq([ad.limitOf(K), ad.snapshot(fakeT)[0]?.probeIntervalS, ad.snapshot(fakeT)[0]?.totalProbeOk], [3, 20, 1], 'AC7 上探 3 路同时拿到 2xx（confirmed > prevLimit）：维持 3 且间隔重置 20s');
+    ad.release(K, { confirmed: true }); ad.release(K, { confirmed: true }); ad.release(K, { confirmed: true });
+    // 5b) 2026-12-23b：上探确认更新 lastChangeAt 后，1s 内即使凑够 successSince 也不能立刻连探 3→4
+    {
+      const K3 = 'new-api|probe-cooldown';
+      await ad.acquire(K3, null); await ad.acquire(K3, null); await ad.acquire(K3, null);
+      ad.releaseOnLimit(K3); ad.release(K3); ad.release(K3); // limit = 2
+      fakeT += 21000;
+      ad.markConfirmed(K3); ad.release(K3, { confirmed: true });
+      ad.markConfirmed(K3); ad.release(K3, { confirmed: true });
+      const c1 = await ad.acquire(K3, null), c2 = await ad.acquire(K3, null), c3 = await ad.acquire(K3, null);
+      ad.markConfirmed(K3, { probedUp: c1.probedUp }); ad.markConfirmed(K3, { probedUp: c2.probedUp }); ad.markConfirmed(K3, { probedUp: c3.probedUp });
+      ad.release(K3, { confirmed: true }); ad.release(K3, { confirmed: true }); ad.release(K3, { confirmed: true });
+      fakeT += 1000; // 距 lastLimitAt 已 22s，但距 lastChangeAt 仅 1s
+      for (let i = 0; i < 3; i++) { ad.markConfirmed(K3); ad.release(K3, { confirmed: true }); }
+      await ad.acquire(K3, null); await ad.acquire(K3, null); await ad.acquire(K3, null);
+      const q4 = await ad.acquire(K3, null, { timeoutMs: 25 }).catch(e => e.code);
+      eq([ad.limitOf(K3), q4], [3, 'adaptive-timeout'], 'AC7b 上探确认后 1s 内不连探（必须等满 probeIntervalMs 自 lastChangeAt 起）');
+      ad.release(K3); ad.release(K3); ad.release(K3);
+      ad.gates.delete(K3);
+    }
+    fakeT += 21000;
+    for (let i = 0; i < 3; i++) { ad.markConfirmed(K); ad.release(K, { confirmed: true }); }
+    const v1 = await ad.acquire(K, null), v2 = await ad.acquire(K, null), v3 = await ad.acquire(K, null), v4 = await ad.acquire(K, null);
+    ad.markConfirmed(K, { probedUp: v1.probedUp }); ad.markConfirmed(K, { probedUp: v2.probedUp }); ad.markConfirmed(K, { probedUp: v3.probedUp }); ad.markConfirmed(K, { probedUp: v4.probedUp });
+    eq([ad.isEngaged(K), ad.limitOf(K)], [false, Infinity], 'AC8 上探至 unlockLimit（4）并真并发确认后自动解除上限');
+    for (let i = 0; i < 4; i++) ad.release(K, { confirmed: true });
+    // 6) 空闲 idleResetMs 后自动解除 + 外部限流共享 pace 门控 + reset + cancel
+    await ad.acquire(K, null); ad.releaseOnLimit(K);
+    eq(ad.limitOf(K), 1, 'AC9a 单路限流收紧到 1');
+    fakeT += 300000;
+    eq([ad.snapshot(fakeT).length, ad.isEngaged(K)], [0, false], 'AC9b 连续 300s 无限流自动解除上限');
+    await ad.acquire(K, null); ad.releaseOnLimit(K); // 重新进入限流 limit=1，让 pw 真实排队
+    await ad.acquire(K, null);
+    const pw = ad.acquire(K, null);
+    const pr = ad.releaseOnLimit(K, { engage: true, paceWaits: [30, 60] });
+    eq([pr.otherInFlight, pr.paced, pr.paceMs], [0, true, 30], 'AC10 在途归零且队列非空：触发共享 pace 门控（30ms）防 0ms 乒乓');
+    await pw; ad.release(K);
+    // 取消和超时清理零泄漏
+    await ad.acquire(K, null);
+    const ac = new AbortController();
+    const qa = ad.acquire(K, ac.signal, { timeoutMs: 5000 }).catch(e => e.code);
+    ac.abort();
+    eq(await qa, 'aborted', 'AC11a 排队中被 abort 立即拒绝且清理 waiter');
+    const qt = ad.acquire(K, null, { timeoutMs: 30 }).catch(e => e.code);
+    eq(await qt, 'adaptive-timeout', 'AC11b 排队超时抛 adaptive-timeout');
+    const qr = ad.acquire(K, null, { timeoutMs: 5000 });
+    eq(ad.reset(), 1, 'AC12a reset 解除 1 个限流 gate');
+    await qr; ad.release(K); ad.release(K);
+    eq(ad.gates.size, 0, 'AC12b 结束后 gate 零残留');
+    // 防止上一测试未释放确认计数
+    void adLogs;
+  }
   await srv.close();
   // ================= J 静态结构 / 构建清单 / 旧单文件 build =================
   console.log('=== J 结构 / 构建 / 旧 build ===');
@@ -1021,7 +1145,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-22e', '2026-12-22e'], 'J2b buildOf 从入口读出当前版本号（2026-12-22e）');
+  eq([buildOf(), buildIdEntry], ['2026-12-23b', '2026-12-23b'], 'J2b buildOf 从入口读出当前版本号（2026-12-23b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

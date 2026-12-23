@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-22e`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-23b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,22 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-23b 修复 AIMD 上探两个时序细节（23a 线上日志复查）
+
+- **① 防止上探确认后立即连探**：`_canProbeUp()` 改为 `now - Math.max(s.lastLimitAt, s.lastChangeAt) >= s.probeIntervalMs`，避免 `1 → 2` 确认后（`lastLimitAt` 已旧）在 1.1s 内立刻连探 `2 → 3` 碰撞跌回 `1`。
+- **② 避免漏翻倍上探退避间隔**：`releaseOnLimit()` 新增 `probedUp` 参数（入口传 `modelProbedUp`），即使普通请求先结束把 `s.probingUp` 清掉，上探请求自身撞限流时仍翻倍 `probeIntervalMs`（`20s → 40s → … → 120s`）。
+- **版本 / 快照**：`BUILD = '2026-12-23b'`，入口 SHA-256 前 16 位 `8173B186E411C6FA`，快照 `builds\relay-retry-proxy.2026-12-23b\`（保留 `23a` 快照未改）。
+
+## 2026-12-23a 动态并发控制（AIMD + EAF 排队，修复 kimi 并发限流雪崩与 sticky 抖动）
+
+- **起因（2026-12-23 21:25–21:40 线上实测）**：new-api 上 `kimi-k3.2-flash` 的多个中转分组（`jszt` / `zhmd` / `huyi` / `zhgyl` / `yunwei` / `fuwuduan`）当时实际共用上游并发上限 **2**（120 个成功请求中流式重叠最大值均为 2，3+ 为 0）。`22e` 没有动态并发门控，6–9 个请求同时打上去，且 3 秒 `concSkip` 在 500KB–1MB 上传耗时里过期导致单请求循环撞完 `max_attempts=12`（13 分钟窗口 `200=109` vs `gaveUp/429=125`，失败率 >50%）；同时 `403-concurrent` 在 `sends === maxAttempts` 时仍多睡一轮退避再报 429，且 `weightedPick` 在 `sticky` 下改写 `pool.hold` 狂刷「不可用了」日志。
+- **改了什么（不增加 core 模块，保持 9 模块 DAG）**：
+  - `core/transport.mjs` 新增 **`AdaptiveConcurrency`**（按 `providerId|model` 维度的 AIMD + 最早到达优先 EAF 排队）：未限流模型 `limit === Infinity` 且归零即删（零稳态开销）；撞 403/429 并发限流时**先减 `inFlight`、收紧 `limit` 到当时真实在途数（至少 1），再按到达时间 `t0` 排队放行**（防止冷启动雪崩提前唤醒）；持续成功满 `20s` 且连续成功 ≥ `max(2, limit)` 小步上探（`<12` 加 `1`，`≥12` 加 `2`），仅真并发 2xx（`confirmed > prevLimit`）算确认并重置探测间隔，`probingUp` 撞限流退回并翻倍退避间隔（封顶 `120s`）；连续 `300s` 无限流或探至 `32` 确认后自动解除；在途归零且队列非空时启用共享 `pauseUntil` 退避门控（防 0ms 乒乓）。
+  - `core/key-pool.mjs` 新增非 sticky 的 **`pickAlternate()`**：并发限流临时换 key 不读/不改 `pool.hold`，也不刷「不可用了」日志。
+  - `relay-retry-proxy.mjs`：403/429 并发限流统一走动态并发；单请求快速跨组换 key 最多 **1** 次，配合 3 秒共享软繁忙提示 `rgBusyUntil` 优先避开刚限流的中转分组；修复 403-concurrent 在 `sends === maxAttempts` 时仍白睡退避再报 429 的 bug；健康检查 / `?json=1` 透出 `adaptiveConcurrency`，看板上游卡片在限流生效时显示「动态并发」摘要行；`POST ?reset=1` 一并重置动态并发状态。
+- **线上配套热配置**：`retry_waits_ms` 由 `[3000,6000,12000,24000,30000]` 调为 `[1000,2000,3000,6000,12000,20000]`，`retry_jitter` 设 `0.15`（备份 `relay-proxy.config.json.bak-20261223-conc`）。
+- **版本 / 快照**：`BUILD = '2026-12-23a'`，入口 SHA-256 前 16 位 `415617CB674C65B4`，快照 `builds\relay-retry-proxy.2026-12-23a\`。
 
 ## 2026-12-22e 模型名右边显示思考级别（纯展示：调用 tab + 会话 tab）
 

@@ -29,6 +29,7 @@ const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha
 const USER = 'tester', PW = 's3cret', ADMIN = { authorization: 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64') };   // 管理口令：2026-12-17 起管理端点一律要（本机也一样）
 const hits = [], mode = { glm: 'up', kimi: 'up', go: 'up' };
 const conc = { model: '', status: 429, times: 0, calls: 0, failAuths: null, stepMs: 0, body: '', retryAfter: '' };   // 2026-12-22c 第 14 段：按模型 / key 注入 HTTP 429 并发限流
+const cap = { model: '', limit: 0, holdMs: 0, active: 0, peak: 0, rejectAllUntil: 0 };   // 2026-12-23a 第 15 段：模拟上游严格并发上限与短暂全拒
 const CONC_BODY = JSON.stringify({ error: { message: "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: test-conc-0001)", type: 'rate_limit_error' } });   // 各模型在中转那头此刻的状态：up / down（429 + 1308 额度错误）；minimax-m4 一直是 down
 const advertised = ['minimax-m4', 'glm-5.4', 'kimi-k3', 'MiniMax-M3.1-Flash'];   // 代理探测 key 清单（GET /v1/models）时中转报出来的模型，大小写原样
 const mock = http.createServer(async (req, res) => {
@@ -49,6 +50,22 @@ const mock = http.createServer(async (req, res) => {
     if (conc.stepMs) { try { write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + conc.stepMs)); } catch { /* ignore */ } }
     res.writeHead(conc.status || 429, { 'content-type': 'application/json', ...(conc.retryAfter ? { 'retry-after': conc.retryAfter } : {}) });
     res.end(conc.body || CONC_BODY); return;
+  }
+  if (cap.model && body.model === cap.model) {
+    if (Date.now() < cap.rejectAllUntil) {
+      res.writeHead(403, { 'content-type': 'application/json' }); res.end(CONC_BODY); return;
+    }
+    if (cap.limit > 0 && cap.active >= cap.limit) {
+      res.writeHead(403, { 'content-type': 'application/json' }); res.end(CONC_BODY); return;
+    }
+    cap.active++;
+    if (cap.active > cap.peak) cap.peak = cap.active;
+    try {
+      if (cap.holdMs > 0) await delay(cap.holdMs);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ model: body.model, usage: { input_tokens: 10, output_tokens: 2 } }));
+    } finally { cap.active--; }
+    return;
   }
   if (site === 'opencode' ? mode.go === 'down' : (body.model === glm || body.model === glm + '[1m]') ? mode.glm === 'down' : body.model === kimi ? mode.kimi === 'down' : body.model === m4) {
     res.writeHead(429); res.end('[1308] quota'); return;
@@ -457,7 +474,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-22e'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-23b'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -467,6 +484,61 @@ try {
   await resetCool();
   await reload({ max_attempts: 12, retry_waits_ms: [] }, async () => (await health()).retry.maxAttempts === 12);
   check('14e 对照：429 [1308] 额度错误照旧按原规则切兜底 glm-5.4（model-quota 行为没变）', cQ4.status === 200 && cQ4.sent.some(h => h.model === kimi) && cQ4.sent.some(h => h.model === glm), models(cQ4));
+
+  console.log('=== 15 动态并发控制 AIMD + EAF（2026-12-23a）：冷启动雪崩收敛、上探扩并发、外部限流共享退避、sticky 不抖动、max_attempts 不白睡 ===');
+  const offCap = () => { cap.model = ''; cap.limit = 0; cap.holdMs = 0; cap.active = 0; cap.peak = 0; cap.rejectAllUntil = 0; };
+  await reload({ key_pick: 'sticky', max_attempts: 12, retry_waits_ms: [150, 200, 300] }, async () => (await health()).keyPool.pick === 'sticky' && (await health()).retry.maxAttempts === 12);
+  await resetCool();
+  const logPath = path.join(root, 'proxy.log'), logOff15a = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+  const h15a = hits.length;
+  Object.assign(cap, { model: kimi, limit: 2, holdMs: 250, active: 0, peak: 0, rejectAllUntil: 0 });
+  const wave15a = await Promise.all(Array.from({ length: 6 }, () => call(randomUUID(), kimi)));
+  const hits15a = hits.length - h15a, peak15a = cap.peak;
+  offCap();
+  const log15a = fs.existsSync(logPath) ? fs.readFileSync(logPath).subarray(logOff15a).toString('utf8') : '';
+  const ad15a = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  check('15a 6 并发打向 cap=2 的 kimi（sticky + 双中转组）：全部 200、动态并发精准收敛到 limit=2、上游峰值=2、无大量 retries、sticky 无“不可用了”刷屏',
+    wave15a.every(r => r.status === 200) && ad15a?.limit === 2 && peak15a === 2 && hits15a <= 18 && !log15a.includes('不可用了'),
+    `statuses=${wave15a.map(r => r.status).join(',')} limit=${ad15a?.limit} peak=${peak15a} hits=${hits15a} unavailableLog=${log15a.includes('不可用了')}`);
+
+  // 15b：上游扩容 cap 2→4，假时钟前进超过 20s → 自动上探提升并发上限到 ≥ 3 且真并发 ≥ 3
+  write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + 25000));
+  Object.assign(cap, { model: kimi, limit: 4, holdMs: 250, active: 0, peak: 0, rejectAllUntil: 0 });
+  const wave15b = await Promise.all(Array.from({ length: 4 }, () => call(randomUUID(), kimi)));
+  const peak15b = cap.peak;
+  offCap();
+  const ad15b = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  check('15b 上游扩容 cap 2→4 且满 20s：动态并发自动上探到 ≥3 且实际并发峰值 ≥3，全部 200',
+    wave15b.every(r => r.status === 200) && (ad15b?.limit || 0) >= 3 && peak15b >= 3,
+    `statuses=${wave15b.map(r => r.status).join(',')} limit=${ad15b?.limit} peak=${peak15b} probesOk=${ad15b?.totalProbeOk}`);
+
+  // 15c：模拟外部同事占满通道（前 250ms 全部回 403 并发）→ 共享 pace 门控平滑重试，全部 200 且不疯狂乒乓
+  await resetCool();
+  const h15c = hits.length;
+  Object.assign(cap, { model: kimi, limit: 0, holdMs: 50, active: 0, peak: 0, rejectAllUntil: Date.now() + 250 });
+  const wave15c = await Promise.all(Array.from({ length: 3 }, () => call(randomUUID(), kimi)));
+  const hits15c = hits.length - h15c;
+  offCap();
+  check('15c 外部占满通道（前 250ms 全拒 403）：3 并发共享退避后全部 200，无疯狂乒乓风暴',
+    wave15c.every(r => r.status === 200) && hits15c <= 18,
+    `statuses=${wave15c.map(r => r.status).join(',')} hits=${hits15c}`);
+
+  // 15d：修复 sends === maxAttempts 时仍白睡退避再报 429 的 bug
+  await resetCool();
+  await reload({ max_attempts: 2, retry_waits_ms: [2000], key_pick: 'sticky' }, async () => (await health()).retry.maxAttempts === 2 && json((await getSettings()).routing.retry_waits_ms) === '[2000]');
+  const loopOpen = [{ role: 'user', content: 'go' }, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'f', input: {} }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }];
+  Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
+  const t15d = Date.now(), c15d = await call(randomUUID(), kimi, { msgs: loopOpen }), ms15d = Date.now() - t15d;
+  offConc();
+  check('15d 403 并发在 max_attempts=2 耗尽且无可用兜底时立刻返回 429（不再白睡 2000ms）',
+    c15d.status === 429 && c15d.sent.length === 2 && ms15d < 1500,
+    `status=${c15d.status} sends=${c15d.sent.length} ms=${ms15d}`);
+
+  // 15e：POST ?reset=1 一并清空动态并发限流
+  const adBeforeReset = ((await health()).adaptiveConcurrency || []).length;
+  await resetCool();
+  const adAfterReset = ((await health()).adaptiveConcurrency || []).length;
+  check('15e POST ?reset=1 清空动态并发限流状态', adBeforeReset >= 1 && adAfterReset === 0, `before=${adBeforeReset} after=${adAfterReset}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);
