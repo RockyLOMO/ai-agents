@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-23c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,15 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24a 压榨并发（探测基准 + 可配超发槽位）+ 移除 23b 改留 23c 稳态模式
+
+- **起因（2026-12-24 上午线上复盘）**：`23c` 在 `kimi-k3.2-flash` 上做到 0 客户端 429，但真并行 2 路流式占比从 `22e` 的 **73.4%** 被压到 **3.0%** —— 单次外部 403 就把上限砸成 `1`、低并发时无法触发上探而挂 `上限 1 · 在途 0` 整整 5 分钟、无超发余量吃不到上传重叠也抢不过外部调用方。用户定：`23b` 策略移除，稳态少错保留 `23c`；新增压榨模式默认启用。
+- **改了什么（保持 9 个 core 模块与 DAG 不变，不改 `ROUTING_KEYS` 27 项）**：
+  - `core/config-store.mjs`：新增热加载项 **`adaptive_concurrency_boost`**（整数 `0–16`，默认 **`2`**）。
+  - `core/transport.mjs`：`AdaptiveConcurrency` 拆出探测基准 `limit` 与实际放行上限 `effectiveLimit = Math.min(maxLimit, limit + boost)`；`adaptive`（压榨，默认）使用 `8s / 30s / 120s` 节奏 + 超发带短节流（`1.5s → 3s → 5s`，`500ms` 合并，不压低基准、不影响基准槽 0ms 放行）+ 超发证实真并发 2xx 立即拉升基准并清节流 + 稳态基准槽毛刺保护（10s 内第 2 次才降 1）+ 0 排队连续成功自动回弹至已证实峰值；`smooth` 改为 **`23c` 稳态公平排队**（`boost=0`、`fair=true`、`timerProbe=true`、`15s / 60s / 300s`，无毛刺保护与自动回弹）。
+  - `relay-retry-proxy.mjs`：接入 `CONC_BOOST`，低剩余重试次数（`maxAttempts - sends <= 2`）禁用超发只走安全基准槽；超发请求不触发 `canQuickSwitch`；看板上游卡展示 `放行 X（基准 Y+超发 Z）` 与 `超发歇 Ns`；「设置 → New API → New API 并发限流」新增「并发超发」输入框（仅 `adaptive` 可编辑），`smooth` 文案改为「稳态少错（公平排队 23c）」。
+- **版本 / 快照**：`BUILD = '2026-12-24a'`，入口 SHA-256 前 16 位 `C8775CE46B4C676F`，快照 `builds\relay-retry-proxy.2026-12-24a\`（保留 `23a` / `23b` / `23c` 快照未改）。
 
 ## 2026-12-23c 公平动态并发 + 短 Retry-After 防 Claude CLI 停机 + 设置页三种限流策略切换
 

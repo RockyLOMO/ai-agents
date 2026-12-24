@@ -420,37 +420,54 @@ export class StreamBody {
     });
   }
 }
-// ---- 动态并发控制（AIMD + 按会话公平排队 + 定时上探 + 重试保位，2026-12-23c）----
+// ---- 动态并发控制（压榨基准+超发 / 稳态公平排队 23c / 重试保位，2026-12-24a）----
 // 没撞过并发限流的模型 limit === Infinity，归零即删出 gates（零稳态开销）；
-// 撞过并发限流后：立即收紧到当时真实在途数（至少 1），按会话公平排队（先让当前无在途槽位的会话，再按带衰减忙时惩罚的到达时间）；
-// 持续成功满 probeIntervalMs 且（successSince >= max(2, limit) 或队列非空且当前在途均已拿到 2xx）后小步上探（<12 每次 +1，≥12 每次 +2）；
-// 队列等待且当前已满时自动挂上 probeTimer，避免长流独占时卡死在 limit=1；
-// 排队超时返回短 Retry-After（默认 ≤5s），并保留会话原排队 t0 信用供重连保位，避免客户端停下；
-// 连续 idleResetMs 无限流或上探至 unlockLimit 确认无限流则自动解除上限。
+// 压榨模式（adaptive）：把探测到的基准上限 limit 与实际放行上限 effectiveLimit = limit + boost 拆开；
+//   超发槽位撞 403 不压低基准、仅对超发带按 1.5s→3s→5s（500ms 内合并）短节流，基准槽仍 0ms 放行；
+//   超发拿到真并发 2xx（confirmed > limit）立刻拉升基准并清掉超发节流；
+//   稳态基准槽抗单次毛刺（10s 内第 2 次才降 1）；连续成功满 baseProbeMs 自动向 peakConfirmed 回弹；
+// 稳态模式（smooth = 23c）：boost=0、fair=true、timerProbe=true、15s/60s/300s、无毛刺保护与自动回弹；
+// 排队超时返回短 Retry-After（默认 ≤5s），并保留会话原排队 t0 信用供重连保位，避免客户端停下。
 export class AdaptiveConcurrency {
-  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 15000, maxProbeMs = 60000, idleResetMs = 300000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true } = {}) {
+  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 8000, maxProbeMs = 30000, idleResetMs = 120000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true, boost = 0, boostPacesMs = [1500, 3000, 5000], boostCoalesceMs = 500, spikeGuard = false, spikeWindowMs = 10000, autoRecover = false } = {}) {
     this.now = now; this.log = log;
-    this._defaultBaseProbeMs = baseProbeMs; this._defaultMaxProbeMs = maxProbeMs;
+    this._defaultBaseProbeMs = baseProbeMs; this._defaultMaxProbeMs = maxProbeMs; this._defaultIdleResetMs = idleResetMs;
+    this._defaultBoost = Math.max(0, Math.min(16, Number(boost) || 0));
     this.baseProbeMs = baseProbeMs; this.maxProbeMs = maxProbeMs; this.idleResetMs = idleResetMs;
     this.unlockLimit = unlockLimit; this.maxLimit = maxLimit;
     this.fairPenaltyCapMs = fairPenaltyCapMs; this.fairHalfLifeMs = fairHalfLifeMs; this.retryCreditTtlMs = retryCreditTtlMs;
     this.fair = !!fair; this.timerProbe = !!timerProbe;
+    this.mode = 'adaptive';
+    this.boost = this._defaultBoost;
+    this.boostPacesMs = Array.isArray(boostPacesMs) && boostPacesMs.length ? boostPacesMs : [1500, 3000, 5000];
+    this.boostCoalesceMs = Math.max(0, Number(boostCoalesceMs) || 500);
+    this.spikeGuard = !!spikeGuard;
+    this.spikeWindowMs = Math.max(0, Number(spikeWindowMs) || 10000);
+    this.autoRecover = !!autoRecover;
     this.gates = new Map();
   }
-  setMode(mode) {
+  setMode(mode, { boost } = {}) {
+    const now = this.now();
     if (mode === 'smooth') {
-      this.fair = false; this.timerProbe = false; this.baseProbeMs = 20000; this.maxProbeMs = 120000;
-      for (const s of this.gates.values()) {
-        this._clearProbeTimer(s);
+      this.mode = 'smooth'; this.boost = 0; this.fair = true; this.timerProbe = true; this.spikeGuard = false; this.autoRecover = false;
+      this.baseProbeMs = 15000; this.maxProbeMs = 60000; this.idleResetMs = 300000;
+      for (const [key, s] of this.gates) {
+        this._clearBoostTimer(s);
+        s.boostPauseUntil = 0; s.boostConsecFails = 0; s.lastBoostLimitAt = 0;
+        s.spikeCount = 0; s.spikeAt = 0;
         if (s.probeIntervalMs < this.baseProbeMs) s.probeIntervalMs = this.baseProbeMs;
+        if (s.queue.length > 0 && s.inFlight >= s.limit) this._scheduleProbe(key, s, now);
       }
       return;
     }
-    this.fair = true; this.timerProbe = true; this.baseProbeMs = this._defaultBaseProbeMs; this.maxProbeMs = this._defaultMaxProbeMs;
-    const now = this.now();
+    this.mode = 'adaptive';
+    this.boost = Number.isInteger(boost) && boost >= 0 ? Math.min(16, boost) : this._defaultBoost;
+    this.fair = true; this.timerProbe = true; this.spikeGuard = true; this.autoRecover = true;
+    this.baseProbeMs = this._defaultBaseProbeMs; this.maxProbeMs = this._defaultMaxProbeMs; this.idleResetMs = this._defaultIdleResetMs;
     for (const [key, s] of this.gates) {
       if (s.probeIntervalMs > this.maxProbeMs) s.probeIntervalMs = this.maxProbeMs;
-      if (s.queue.length > 0 && s.inFlight >= s.limit) this._scheduleProbe(key, s, now);
+      if (this.boost > 0) this._clearProbeTimer(s);
+      this._drain(key, s, now);
     }
   }
   _getOrCreate(key) {
@@ -458,21 +475,42 @@ export class AdaptiveConcurrency {
     if (!s) {
       s = {
         limit: Infinity, inFlight: 0, confirmed: 0, queue: [],
-        lastLimitAt: 0, lastChangeAt: 0, lastLogAt: 0, successSince: 0,
+        lastLimitAt: 0, lastChangeAt: 0, lastLogAt: 0, successSince: 0, engagedAt: 0,
         probeIntervalMs: this.baseProbeMs, probingUp: false, prevLimit: Infinity,
         consecZeroFails: 0, pauseUntil: 0, resumeTimer: null, probeTimer: null,
+        boostPauseUntil: 0, boostResumeTimer: null, boostConsecFails: 0, lastBoostLimitAt: 0,
+        spikeCount: 0, spikeAt: 0,
         sessionActive: new Map(), sessionBusy: new Map(), sessionRetryT0: new Map(),
         peakInFlight: 0, peakConfirmed: 0, totalLimited: 0, totalQueued: 0, totalProbesUp: 0, totalProbeOk: 0,
+        totalBoosted: 0, totalBoostLimited: 0,
       };
       this.gates.set(key, s);
     }
     return s;
   }
+  _effectiveLimit(s) { return s.limit < Infinity ? Math.min(this.maxLimit, s.limit + this.boost) : Infinity; }
   isEngaged(key) { const s = this.gates.get(key); return !!(s && s.limit < Infinity); }
   inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
   limitOf(key) { const s = this.gates.get(key); return s ? s.limit : Infinity; }
+  effectiveLimitOf(key) { const s = this.gates.get(key); return s ? this._effectiveLimit(s) : Infinity; }
   _clearProbeTimer(s) {
     if (s.probeTimer) { clearTimeout(s.probeTimer); s.probeTimer = null; }
+  }
+  _clearBoostTimer(s) {
+    if (s.boostResumeTimer) { clearTimeout(s.boostResumeTimer); s.boostResumeTimer = null; }
+  }
+  _scheduleBoostResume(key, s, now) {
+    this._clearBoostTimer(s);
+    if (!(this.boost > 0) || s.limit === Infinity || s.boostPauseUntil <= now || s.queue.length === 0 || !s.queue.some(w => w.allowBoost)) return;
+    const waitMs = Math.max(10, s.boostPauseUntil - now);
+    s.boostResumeTimer = setTimeout(() => {
+      s.boostResumeTimer = null;
+      const t = this.now();
+      if (t >= s.boostPauseUntil) s.boostPauseUntil = 0;
+      this._drain(key, s, t);
+      this._cleanup(key, s);
+    }, waitMs);
+    s.boostResumeTimer.unref?.();
   }
   _incSession(s, sid) {
     if (!sid) return;
@@ -514,12 +552,17 @@ export class AdaptiveConcurrency {
       for (const [k, rec] of s.sessionRetryT0) if (rec.expiresAt <= now) s.sessionRetryT0.delete(k);
     }
   }
-  _popFairWaiter(s, now) {
+  _popFairWaiter(s, now, requireBoost = false) {
     if (!s.queue.length) return null;
-    if (!this.fair) return s.queue.shift();
-    let bestIdx = 0, bestActive = Infinity, bestEffT0 = Infinity;
+    if (!this.fair) {
+      if (!requireBoost) return s.queue.shift();
+      const idx = s.queue.findIndex(w => w.allowBoost);
+      return idx >= 0 ? s.queue.splice(idx, 1)[0] : null;
+    }
+    let bestIdx = -1, bestActive = Infinity, bestEffT0 = Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       const w = s.queue[i];
+      if (requireBoost && !w.allowBoost) continue;
       const active = w.session ? (s.sessionActive.get(w.session) || 0) : 0;
       const busy = w.session ? this._decayedBusy(s, w.session, now) : 0;
       const effT0 = w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5);
@@ -527,13 +570,15 @@ export class AdaptiveConcurrency {
         bestIdx = i; bestActive = active; bestEffT0 = effT0;
       }
     }
-    return s.queue.splice(bestIdx, 1)[0];
+    return bestIdx >= 0 ? s.queue.splice(bestIdx, 1)[0] : null;
   }
   _maybeDisengage(key, s, now) {
     if (s.limit < Infinity && s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) {
       s.limit = Infinity; s.probingUp = false; s.probeIntervalMs = this.baseProbeMs; s.consecZeroFails = 0; s.pauseUntil = 0;
+      s.engagedAt = 0; s.boostPauseUntil = 0; s.boostConsecFails = 0; s.lastBoostLimitAt = 0; s.spikeCount = 0; s.spikeAt = 0;
       if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
       this._clearProbeTimer(s);
+      this._clearBoostTimer(s);
       this.log(`动态并发 [${key}] 连续 ${Math.round(this.idleResetMs / 1000)}s 无限流，自动解除并发上限`);
     }
   }
@@ -572,37 +617,63 @@ export class AdaptiveConcurrency {
   }
   _drain(key, s, now) {
     if (now < s.pauseUntil) return;
-    if (s.queue.length > 0 && s.inFlight >= s.limit && this._canProbeUp(s, now)) this._startProbeUp(key, s, now);
+    if (this.boost === 0 && s.queue.length > 0 && s.inFlight >= s.limit && this._canProbeUp(s, now)) this._startProbeUp(key, s, now);
     while (s.inFlight < s.limit && s.queue.length > 0) {
-      const waiter = this._popFairWaiter(s, now);
+      const waiter = this._popFairWaiter(s, now, false);
       if (!waiter) break;
       s.inFlight++;
       this._incSession(s, waiter.session);
       if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
       const probedForThis = s.probingUp && s.inFlight > s.prevLimit;
-      waiter.enter(probedForThis, now);
+      waiter.enter(probedForThis, false, now);
     }
-    if (s.queue.length > 0) this._scheduleProbe(key, s, now);
-    else this._clearProbeTimer(s);
+    const effLimit = this._effectiveLimit(s);
+    if (this.boost > 0 && s.limit < Infinity && now >= s.boostPauseUntil) {
+      while (s.inFlight < effLimit && s.queue.length > 0) {
+        const waiter = this._popFairWaiter(s, now, true);
+        if (!waiter) break;
+        s.inFlight++; s.totalBoosted++;
+        this._incSession(s, waiter.session);
+        if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
+        waiter.enter(false, true, now);
+      }
+    }
+    if (s.queue.length > 0) {
+      if (this.boost > 0 && s.limit < Infinity) {
+        this._clearProbeTimer(s);
+        if (s.boostPauseUntil > now && s.queue.some(w => w.allowBoost)) this._scheduleBoostResume(key, s, now);
+      } else {
+        this._scheduleProbe(key, s, now);
+      }
+    } else {
+      this._clearProbeTimer(s);
+      this._clearBoostTimer(s);
+    }
   }
   _cleanup(key, s) {
-    if (s.limit === Infinity && s.inFlight === 0 && s.queue.length === 0 && !s.resumeTimer && !s.probeTimer) this.gates.delete(key);
+    if (s.limit === Infinity && s.inFlight === 0 && s.queue.length === 0 && !s.resumeTimer && !s.probeTimer && !s.boostResumeTimer) this.gates.delete(key);
   }
-  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', retryAfterS = 5 } = {}) {
+  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', retryAfterS = 5, allowBoost = true } = {}) {
     const now = this.now(), s = this._getOrCreate(key);
     this._maybeDisengage(key, s, now);
     if (s.limit === Infinity || (s.inFlight < s.limit && now >= s.pauseUntil)) {
       s.inFlight++;
       this._incSession(s, session);
       if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
-      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: false, enteredAt: now });
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: false, boosted: false, enteredAt: now });
     }
-    if (s.limit < Infinity && s.inFlight >= s.limit && now >= s.pauseUntil && this._canProbeUp(s, now)) {
+    if (allowBoost && this.boost > 0 && s.limit < Infinity && s.inFlight < this._effectiveLimit(s) && now >= s.pauseUntil && now >= s.boostPauseUntil) {
+      s.inFlight++; s.totalBoosted++;
+      this._incSession(s, session);
+      if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: false, boosted: true, enteredAt: now });
+    }
+    if (this.boost === 0 && s.limit < Infinity && s.inFlight >= s.limit && now >= s.pauseUntil && this._canProbeUp(s, now)) {
       this._startProbeUp(key, s, now);
       s.inFlight++;
       this._incSession(s, session);
       if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
-      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: true, enteredAt: now });
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: true, boosted: false, enteredAt: now });
     }
     if (signal?.aborted) { this._cleanup(key, s); return Promise.reject(new TransportError('aborted', 'client aborted while queued')); }
     if (timeoutMs <= 0) { this._cleanup(key, s); return Promise.reject(new TransportError('adaptive-budget', 'retry budget exhausted before adaptive queue')); }
@@ -622,6 +693,7 @@ export class AdaptiveConcurrency {
         if (s.queue.length === 0) {
           if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; s.pauseUntil = 0; }
           this._clearProbeTimer(s);
+          this._clearBoostTimer(s);
         }
         this._cleanup(key, s);
         return true;
@@ -629,13 +701,15 @@ export class AdaptiveConcurrency {
       const waiter = {
         t0,
         session,
-        enter: (probedUp, enteredAt = this.now()) => done(resolve, { waitedMs: Math.max(0, enteredAt - enqueuedAt), queued: true, probedUp: !!probedUp, enteredAt }),
+        allowBoost: !!allowBoost,
+        enter: (probedUp, boosted = false, enteredAt = this.now()) => done(resolve, { waitedMs: Math.max(0, enteredAt - enqueuedAt), queued: true, probedUp: !!probedUp, boosted: !!boosted, enteredAt }),
         cancel: () => { if (removeWaiter()) done(reject, new TransportError('aborted', 'client aborted while queued')); },
       };
       let at = s.queue.length;
       while (at > 0 && s.queue[at - 1].t0 > t0) at--;
       s.queue.splice(at, 0, waiter);
-      this._scheduleProbe(key, s, now);
+      if (this.boost > 0 && s.limit < Infinity && s.boostPauseUntil > now && allowBoost) this._scheduleBoostResume(key, s, now);
+      else if (this.boost === 0) this._scheduleProbe(key, s, now);
       if (signal) signal.addEventListener('abort', waiter.cancel, { once: true });
       timer = setTimeout(() => {
         if (removeWaiter()) {
@@ -647,7 +721,8 @@ export class AdaptiveConcurrency {
       if (signal?.aborted) waiter.cancel();
     });
   }
-  markConfirmed(key, { probedUp = false } = {}) {
+  markConfirmed(key, { probedUp = false, boosted = false } = {}) {
+    void boosted;
     const s = this.gates.get(key);
     if (!s) return;
     const now = this.now();
@@ -659,12 +734,26 @@ export class AdaptiveConcurrency {
       s.pauseUntil = 0;
       if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
     }
+    if (s.limit < Infinity && !s.probingUp && s.confirmed > s.limit) {
+      const prev = s.limit;
+      s.limit = Math.min(this.maxLimit, s.confirmed);
+      s.probeIntervalMs = this.baseProbeMs; s.boostConsecFails = 0; s.boostPauseUntil = 0;
+      this._clearBoostTimer(s); s.spikeCount = 0; s.spikeAt = 0;
+      s.lastChangeAt = now; s.successSince = 0; s.totalProbeOk++;
+      this.log(`动态并发 [${key}] 超发证实：同时在途 ${s.confirmed} 路 200，基准上限 ${prev} → ${s.limit}`);
+      if (s.limit >= this.unlockLimit) {
+        s.limit = Infinity; s.engagedAt = 0; s.lastChangeAt = now;
+        this.log(`动态并发 [${key}] 上限已探至 ${this.unlockLimit} 且无限流，自动解除并发上限`);
+      }
+      this._drain(key, s, now);
+      return;
+    }
     if (s.probingUp) {
       if (s.confirmed > s.prevLimit) {
         s.probingUp = false; s.probeIntervalMs = this.baseProbeMs; s.totalProbeOk++; s.lastChangeAt = now;
         this.log(`动态并发 [${key}] 上探确认：同时在途 ${s.confirmed} 路 200，上限维持 ${s.limit}`);
         if (s.limit >= this.unlockLimit) {
-          s.limit = Infinity; s.lastChangeAt = now;
+          s.limit = Infinity; s.engagedAt = 0; s.lastChangeAt = now;
           this.log(`动态并发 [${key}] 上限已探至 ${this.unlockLimit} 且无限流，自动解除并发上限`);
           this._drain(key, s, now);
           return;
@@ -673,7 +762,15 @@ export class AdaptiveConcurrency {
         s.probingUp = false;
       }
     }
-    if (s.queue.length > 0 && s.inFlight >= s.limit) {
+    if (this.autoRecover && s.limit < Infinity && s.peakConfirmed > s.limit && s.successSince >= Math.max(2, s.limit) && now - Math.max(s.lastLimitAt, s.lastChangeAt) >= this.baseProbeMs) {
+      const prev = s.limit;
+      s.limit = Math.min(s.peakConfirmed, s.limit + 1);
+      s.successSince = 0; s.lastChangeAt = now; s.spikeCount = 0; s.spikeAt = 0;
+      this.log(`动态并发 [${key}] 连续成功无并发限流，基准上限回弹 ${prev} → ${s.limit}（已证实峰值 ${s.peakConfirmed}）`);
+      this._drain(key, s, now);
+      return;
+    }
+    if (s.queue.length > 0 && s.inFlight >= s.limit && this.boost === 0) {
       if (this._canProbeUp(s, now)) this._drain(key, s, now);
       else this._scheduleProbe(key, s, now);
     }
@@ -692,25 +789,73 @@ export class AdaptiveConcurrency {
     this._drain(key, s, now);
     this._cleanup(key, s);
   }
-  releaseOnLimit(key, { engage = true, paceWaits = null, probedUp = false, session = '' } = {}) {
+  releaseOnLimit(key, { engage = true, paceWaits = null, probedUp = false, boosted = false, session = '' } = {}) {
     const s = this.gates.get(key);
-    if (!s) return { otherInFlight: 0, limit: Infinity, paced: false, paceMs: 0 };
+    if (!s) return { otherInFlight: 0, limit: Infinity, effectiveLimit: Infinity, paced: false, boostPaced: false, spikeGuarded: false, paceMs: 0 };
     const now = this.now();
     s.inFlight = Math.max(0, s.inFlight - 1);
     this._decSession(s, session);
     const otherInFlight = s.inFlight;
     if (engage) {
       const wasProbing = s.probingUp || !!probedUp;
+      if ((boosted || (this.boost > 0 && s.limit < Infinity && otherInFlight >= s.limit)) && !wasProbing && s.limit < Infinity) {
+        if (s.lastBoostLimitAt && now - s.lastBoostLimitAt >= this.maxProbeMs) s.boostConsecFails = 0;
+        if (!s.lastBoostLimitAt || now - s.lastBoostLimitAt >= this.boostCoalesceMs) {
+          s.boostConsecFails++;
+          s.lastBoostLimitAt = now;
+        } else if (s.boostConsecFails === 0) {
+          s.boostConsecFails = 1;
+        }
+        const boostPaceMs = Math.max(20, Math.round(this.boostPacesMs[Math.min(s.boostConsecFails - 1, this.boostPacesMs.length - 1)]));
+        s.boostPauseUntil = Math.max(s.boostPauseUntil, now + boostPaceMs);
+        s.lastLimitAt = now; s.totalLimited++; s.totalBoostLimited++;
+        if (now - s.lastLogAt >= 10000) {
+          s.lastLogAt = now;
+          this.log(`动态并发 [${key}] 超发槽位触发限流，维持基准 ${s.limit}（放行 ${this._effectiveLimit(s)}，在途 ${otherInFlight}，排队 ${s.queue.length}，超发暂歇 ${(boostPaceMs / 1000).toFixed(1)}s）`);
+        }
+        this._drain(key, s, now);
+        this._cleanup(key, s);
+        return { otherInFlight, limit: s.limit, effectiveLimit: this._effectiveLimit(s), paced: false, boostPaced: true, spikeGuarded: false, paceMs: boostPaceMs };
+      }
+      const coldStart = s.limit === Infinity;
+      const inColdWindow = !coldStart && s.engagedAt > 0 && s.peakConfirmed < s.limit && (now - s.engagedAt < 3000);
+      const canSpikeGuard = this.spikeGuard && !coldStart && !inColdWindow && !wasProbing && s.limit > 1;
+      if (canSpikeGuard && !(s.spikeAt > 0 && now - s.spikeAt <= this.spikeWindowMs)) {
+        s.spikeAt = now; s.spikeCount = 1; s.lastLimitAt = now; s.totalLimited++;
+        if (this.boost > 0) s.boostPauseUntil = Math.max(s.boostPauseUntil, now + this.boostPacesMs[0]);
+        const paceMs = otherInFlight === 0 ? Math.max(20, Math.round(Array.isArray(paceWaits) && paceWaits.length ? paceWaits[0] : 1000)) : 1000;
+        s.pauseUntil = Math.max(s.pauseUntil, now + paceMs);
+        if (s.resumeTimer) clearTimeout(s.resumeTimer);
+        s.resumeTimer = setTimeout(() => {
+          s.resumeTimer = null; s.pauseUntil = 0;
+          const t = this.now();
+          this._drain(key, s, t);
+          if (s.queue.length > 0 && this.boost === 0) this._scheduleProbe(key, s, t);
+          this._cleanup(key, s);
+        }, paceMs);
+        s.resumeTimer.unref?.();
+        if (now - s.lastLogAt >= 10000) {
+          s.lastLogAt = now;
+          this.log(`动态并发 [${key}] 偶发并发限流，暂保基准 ${s.limit}（在途 ${otherInFlight}，暂停 ${(paceMs / 1000).toFixed(1)}s 后复试）`);
+        }
+        return { otherInFlight, limit: s.limit, effectiveLimit: this._effectiveLimit(s), paced: true, boostPaced: false, spikeGuarded: true, paceMs };
+      }
       s.probingUp = false;
       this._clearProbeTimer(s);
+      s.spikeCount = 0; s.spikeAt = 0;
+      if (coldStart) s.engagedAt = now;
       if (wasProbing) s.probeIntervalMs = Math.min(this.maxProbeMs, s.probeIntervalMs * 2);
-      const target = wasProbing && s.prevLimit < Infinity ? Math.max(1, Math.min(s.prevLimit, otherInFlight)) : Math.max(1, otherInFlight);
+      const target = canSpikeGuard
+        ? (otherInFlight > 0 ? Math.max(1, Math.min(s.limit - 1, otherInFlight)) : Math.max(1, s.limit - 1))
+        : (wasProbing && s.prevLimit < Infinity ? Math.max(1, Math.min(s.prevLimit, otherInFlight)) : Math.max(1, otherInFlight));
       const oldLimit = s.limit;
       s.limit = Math.min(s.limit, target);
       s.lastLimitAt = now; s.lastChangeAt = now; s.successSince = 0; s.totalLimited++;
+      if (this.boost > 0) s.boostPauseUntil = Math.max(s.boostPauseUntil, now + this.boostPacesMs[0]);
       if (s.limit !== oldLimit || now - s.lastLogAt >= 10000) {
         s.lastLogAt = now;
-        this.log(`动态并发 [${key}] 触发并发限流，上限 ${oldLimit === Infinity ? '不限' : oldLimit} → ${s.limit}（在途 ${otherInFlight}，排队 ${s.queue.length}，下次上探间隔 ${Math.round(s.probeIntervalMs / 1000)}s）`);
+        const effStr = this.boost > 0 ? `，放行 ${this._effectiveLimit(s)}` : '';
+        this.log(`动态并发 [${key}] 触发并发限流，上限 ${oldLimit === Infinity ? '不限' : oldLimit} → ${s.limit}${effStr}（在途 ${otherInFlight}，排队 ${s.queue.length}，下次上探间隔 ${Math.round(s.probeIntervalMs / 1000)}s）`);
       }
     }
     if (engage && otherInFlight === 0 && s.queue.length > 0) {
@@ -723,15 +868,15 @@ export class AdaptiveConcurrency {
         s.resumeTimer = null; s.pauseUntil = 0;
         const t = this.now();
         this._drain(key, s, t);
-        if (s.queue.length > 0) this._scheduleProbe(key, s, t);
+        if (s.queue.length > 0 && this.boost === 0) this._scheduleProbe(key, s, t);
         this._cleanup(key, s);
       }, paceMs);
       s.resumeTimer.unref?.();
-      return { otherInFlight, limit: s.limit, paced: true, paceMs };
+      return { otherInFlight, limit: s.limit, effectiveLimit: this._effectiveLimit(s), paced: true, boostPaced: false, spikeGuarded: false, paceMs };
     }
     this._drain(key, s, now);
     this._cleanup(key, s);
-    return { otherInFlight, limit: s.limit, paced: false, paceMs: 0 };
+    return { otherInFlight, limit: s.limit, effectiveLimit: this._effectiveLimit(s), paced: false, boostPaced: false, spikeGuarded: false, paceMs: 0 };
   }
   reset() {
     let cleared = 0;
@@ -740,8 +885,10 @@ export class AdaptiveConcurrency {
       if (s.limit < Infinity) cleared++;
       if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; }
       this._clearProbeTimer(s);
-      s.limit = Infinity; s.probingUp = false; s.probeIntervalMs = this.baseProbeMs;
+      this._clearBoostTimer(s);
+      s.limit = Infinity; s.engagedAt = 0; s.probingUp = false; s.probeIntervalMs = this.baseProbeMs;
       s.consecZeroFails = 0; s.pauseUntil = 0; s.lastLimitAt = 0; s.successSince = 0;
+      s.boostPauseUntil = 0; s.boostConsecFails = 0; s.lastBoostLimitAt = 0; s.spikeCount = 0; s.spikeAt = 0;
       s.sessionBusy.clear(); s.sessionRetryT0.clear();
       this._drain(key, s, now);
       this._cleanup(key, s);
@@ -756,11 +903,16 @@ export class AdaptiveConcurrency {
         const sep = key.indexOf('|');
         out.push({
           key, provider: sep >= 0 ? key.slice(0, sep) : '', model: sep >= 0 ? key.slice(sep + 1) : key,
-          limit: s.limit < Infinity ? s.limit : null, inFlight: s.inFlight, confirmed: s.confirmed, queued: s.queue.length,
+          limit: s.limit < Infinity ? s.limit : null,
+          effectiveLimit: s.limit < Infinity ? this._effectiveLimit(s) : null,
+          boost: this.boost,
+          inFlight: s.inFlight, confirmed: s.confirmed, queued: s.queue.length,
           probeIntervalS: Math.round(s.probeIntervalMs / 1000), probingUp: s.probingUp,
           pausedMs: s.pauseUntil > now ? s.pauseUntil - now : 0,
+          boostPausedMs: s.boostPauseUntil > now ? s.boostPauseUntil - now : 0,
           peakConfirmed: s.peakConfirmed, totalLimited: s.totalLimited, totalQueued: s.totalQueued,
           totalProbesUp: s.totalProbesUp, totalProbeOk: s.totalProbeOk,
+          totalBoosted: s.totalBoosted, totalBoostLimited: s.totalBoostLimited,
         });
       }
       this._cleanup(key, s);

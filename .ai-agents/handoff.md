@@ -3,7 +3,13 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
-## 23c 公平动态并发 + 短 Retry-After + 设置页三种限流策略切换（2026-12-24 00:07:10 起线上 = `2026-12-23c`）
+## 24a 压榨动态并发（基准 + 可配超发槽位）+ 移除 23b 改留 23c 稳态（2026-12-24 10:59:16 起线上 = `2026-12-24a`）
+
+- **线上当前代码 = `2026-12-24a`**（入口 SHA-256 前 16 位 `C8775CE46B4C676F`，pid `940`，2026-12-24T02:59:16Z 启动，`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8、`verify_page` 复测稳定 44/46 只剩 #7/#9 两把 401 失效 key 老问题，日志尾 30 行 `ERRORS: 0`）。回滚备份：`D:\relay-dashboard\backup-20261224-pre23c\`（退 `23c`）、`backup-20261224-pre23b\`（退 `23b`）、`backup-20261223-pre23a\`（退 `23a`）、`backup-20261223-pre22e\`（退 `22e`）。
+- **改了什么**：`23c` 线上把 `kimi-k3.2-flash` 的真并行 2 路占比从 `73.4%` 压到 `3.0%`。`24a` 新增热加载项 `adaptive_concurrency_boost`（`0–16`，默认 `2`）：① `adaptive`（压榨，默认）拆分探测基准 `limit` 与放行上限 `limit+boost`（`8s/30s/120s`），超发撞 403 不降基准仅短节流 `1.5s→3s→5s`（500ms 合并），超发真并发 2xx 立即拉升基准，稳态基准 10s 毛刺保护，0 排队自动回弹，低剩余重试（≤2 次）只走基准槽；② `smooth` 改为 **`23c` 稳态公平排队**（移除 `23b`）；③ `legacy`（`22e`）不变。看板 `L1` 即时渲染 `动态并发（压榨） kimi-k3.2-flash 放行 4（基准 2+超发 2）`。
+- **验证**：改动范围 7 套全过（`routing_core` 682、`force` 95、`settings` 140、`resources` 331、`release_routing` 494、`sticky` 37、`chain` 31 串行），`23c` 基线 FAIL 证明通过。未跑：`ajax` / `go_free` / `keys` / `model_switch` / `perf` / `persist` / `recent` / `sessions` / `upstreams` 及 `run_all.ps1` / `tplcheck` / `guardtest` / `mirror_local`。明细见 [部署与回滚.md](relay-hub/部署与回滚.md) 和 [测试套件.md](relay-hub/测试套件.md)。
+
+## 23c 公平动态并发 + 短 Retry-After + 设置页三种限流策略切换（已由 24a 取代）
 
 - **线上当前代码 = `2026-12-23c`**（入口 SHA-256 前 16 位 `38D5C21596A0A817`，pid `2924`，2026-12-23T16:07:10Z 启动，`SWITCH_END ok`、`GUARD ok`、`test_live` 8/8、`verify_page` 44/46 只剩 #7/#9 两把 401 失效 key 老问题，日志尾 24 行 `ERRORS: 0`）。回滚备份：`D:\relay-dashboard\backup-20261224-pre23b\`（退 `23b`）、`backup-20261223-pre23a\`（退 `23a`）、`backup-20261223-pre22e\`（退 `22e`）。
 - **解决了什么**：23b 线上 `23:32–23:38` 复盘确认 4 处问题 —— ① `adaptive-timeout` 返回 `Retry-After: 120` 导致 Claude CLI 停机；② 长流（158s / 135s）独占 `limit=1` 无 `probeTimer` 卡死；③ `canQuickSwitch` 提前释放 `modelSlot` 且 `round > 0` 误落 `budgetOut()` 回 15s；④ 缺会话公平与超时重试保位。23c 全部修复，并在 **「设置 → New API → New API 并发限流」** 保留 3 种热切换策略：`adaptive`（公平动态并发，默认）/ `smooth`（稳态少错 23b）/ `legacy`（传统换 key 退避 22e），配合 `adaptive_queue_timeout_s`（默认 90s）。

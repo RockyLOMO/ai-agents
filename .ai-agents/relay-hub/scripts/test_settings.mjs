@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-23c', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24a', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -144,14 +144,14 @@ try {
   check('1a 健康检查：build 2026-12-17f；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 100, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-hub 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-hub 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-hub 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
-  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_wait', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
+  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_boost', 's_conc_wait', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
   check('1d tab 栏在 .bar 里、页头右上角有「设置」按钮；设置对话框（<dialog>）和它的 20 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
   check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
   check('1h 「会话」tab：还是 13 列；「会话摘要」表头的说明里讲了 ✎；小标题里提了备注', (s0.match(/<th[ >]/g) || []).length === 13 && s0.includes('<th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注') && s0.includes('· 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>'), '');
   check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
-  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
+  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒、超发 2）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90, boost: 2 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
   check('1k routing 里没有口令的哈希、key 池 / 令牌文件的路径、上游地址、端口、注释项这些不该给页面的', ['recent_page_pass_sha256', 'recent_page_user', 'key_pool_file', 'upstream', 'port', 'host', '_test_comment', 'log_file'].every(k => !(k in g0.j.routing)) && !g0.body.includes('_test_comment') && !/pass_sha256|"upstream":"http/.test(g0.body), '');
 
   console.log('=== 2 夜间规则（默认 23:00–08:59）：改发 OpenCode；边界；不转发的几种；OpenCode 挂了也不回 New API ===');
@@ -329,14 +329,18 @@ try {
   check('7k 策略和时长的 6 种错误写法 → 都是 400，说明里点了哪一项', badPool.every(r => r.status === 400 && /pool/.test(r.j.error) && !/^\s*$/.test(r.j.error)), badPool.map(r => r.status + ' ' + r.j.error).join(' | '));
   const sc1 = await setPost({ concurrent: { mode: 'legacy', queueTimeoutS: 120 } }), hsc1 = await health(), cfgLeg = cfgObj();
   const scSm = await setPost({ concurrent: { mode: 'smooth', queueTimeoutS: 150 } }), hscSm = await health(), cfgSm = cfgObj();
-  const sc2 = await setPost({ concurrent: { mode: 'adaptive', queueTimeoutS: 90 } }), hsc2 = await health();
-  const badConc = [await setPost({ concurrent: 'x' }), await setPost({ concurrent: { mode: 'bogus' } }), await setPost({ concurrent: { queueTimeoutS: 0 } }), await setPost({ concurrent: { queueTimeoutS: 601 } }), await setPost({ concurrent: { queueTimeoutS: 1.5 } }), await setPost({ concurrent: { queueTimeoutS: 'x' } }), await setPost({ routing: { concurrent_limit_mode: 'legacy' } }), await setPost({ routing: { adaptive_queue_timeout_s: 30 } })];
-  check('7k2 并发限流三种策略与排队上限热切换及校验：legacy/120s、smooth/150s 均生效且落盘，切回 adaptive/90s 生效；6 种错误写法及 routing 白名单外传入均回 400',
+  const sc2 = await setPost({ concurrent: { mode: 'adaptive', queueTimeoutS: 90, boost: 4 } }), hsc2 = await health(), cfgB4 = cfgObj();
+  const scB0 = await setPost({ concurrent: { boost: 0 } }), hscB0 = await health();
+  const scB2 = await setPost({ concurrent: { boost: 2 } }), hscB2 = await health();
+  const badConc = [await setPost({ concurrent: 'x' }), await setPost({ concurrent: { mode: 'bogus' } }), await setPost({ concurrent: { queueTimeoutS: 0 } }), await setPost({ concurrent: { queueTimeoutS: 601 } }), await setPost({ concurrent: { queueTimeoutS: 1.5 } }), await setPost({ concurrent: { queueTimeoutS: 'x' } }), await setPost({ concurrent: { boost: -1 } }), await setPost({ concurrent: { boost: 17 } }), await setPost({ concurrent: { boost: 1.5 } }), await setPost({ concurrent: { boost: 'x' } }), await setPost({ routing: { concurrent_limit_mode: 'legacy' } }), await setPost({ routing: { adaptive_queue_timeout_s: 30 } }), await setPost({ routing: { adaptive_concurrency_boost: 3 } })];
+  check('7k2 并发限流三种策略、排队上限与超发槽位热切换及校验：legacy/120s、smooth/150s、boost 4/0/2 均生效且落盘；非法写法及 routing 白名单外传入均回 400',
     sc1.status === 200 && eq(sc1.j.changed, ['concurrent_limit_mode', 'adaptive_queue_timeout_s']) && hsc1.concurrentMode === 'legacy' && hsc1.adaptiveQueueTimeoutS === 120 && cfgLeg.concurrent_limit_mode === 'legacy' && cfgLeg.adaptive_queue_timeout_s === 120
     && scSm.status === 200 && hscSm.concurrentMode === 'smooth' && hscSm.adaptiveQueueTimeoutS === 150 && cfgSm.concurrent_limit_mode === 'smooth' && cfgSm.adaptive_queue_timeout_s === 150
-    && sc2.status === 200 && hsc2.concurrentMode === 'adaptive' && hsc2.adaptiveQueueTimeoutS === 90
+    && sc2.status === 200 && hsc2.concurrentMode === 'adaptive' && hsc2.adaptiveQueueTimeoutS === 90 && hsc2.adaptiveConcurrencyBoost === 4 && cfgB4.adaptive_concurrency_boost === 4
+    && scB0.status === 200 && hscB0.adaptiveConcurrencyBoost === 0
+    && scB2.status === 200 && hscB2.adaptiveConcurrencyBoost === 2
     && badConc.every(r => r.status === 400),
-    json([sc1.j?.changed, hsc1.concurrentMode, hscSm.concurrentMode, hsc2.concurrentMode, badConc.map(r => r.status)]));
+    json([sc1.j?.changed, hsc1.concurrentMode, hscSm.concurrentMode, hsc2.concurrentMode, hsc2.adaptiveConcurrencyBoost, hscB0.adaptiveConcurrencyBoost, hscB2.adaptiveConcurrencyBoost, badConc.map(r => r.status)]));
   const t7l = cfgText(), s7l = await setPost({ routing: { bogus_key: 1 } });
   check('7l 路由配置里不是白名单的项 → 400，说明里点了名；配置文件一个字节没动', s7l.status === 400 && /不认识这一项：bogus_key/.test(s7l.j.error) && cfgText() === t7l, s7l.body);
   const oc = config.model_upstreams.opencode, tok = oc.token_file;
@@ -537,20 +541,24 @@ try {
     const h9h3 = await health(), d9h3 = JSON.parse(await dlgState()), pool9b = JSON.parse(fs.readFileSync(poolFile, 'utf8'));
     check('9h3 在对话框把 c 组权重改成 0、保存：group_weights.c = 0（暂停），输入框仍是 0 且显示 0% · 暂停', eq(h9h3.keyPool.groupWeights, { a: 7, c: 0 }) && eq(pool9b.group_weights, { a: 7, c: 0 }) && d9h3.msg === '已保存：group_weights.c' && (await ev(`document.querySelector('#s_groups input.gw[data-g="c"]').value + '|' + document.getElementById('s_groups').textContent.includes('0% · 暂停')`)) === '0|true', d9h3.msg);
     await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'smooth'; m.dispatchEvent(new Event('change')); return 1; })()`);
-    const disSm = await ev(`document.getElementById('s_conc_wait').disabled`);
+    const disSm = await ev(`document.getElementById('s_conc_wait').disabled`), disSmB = await ev(`document.getElementById('s_conc_boost').disabled`);
     await saveDlg(``);
     const h9h4s = await health();
     await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'legacy'; m.dispatchEvent(new Event('change')); return 1; })()`);
-    const disLeg = await ev(`document.getElementById('s_conc_wait').disabled`);
+    const disLeg = await ev(`document.getElementById('s_conc_wait').disabled`), disLegB = await ev(`document.getElementById('s_conc_boost').disabled`);
     await saveDlg(``);
     const h9h4a = await health();
     await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'adaptive'; m.dispatchEvent(new Event('change')); return 1; })()`);
-    const disAd = await ev(`document.getElementById('s_conc_wait').disabled`);
-    await saveDlg(``);
+    const disAd = await ev(`document.getElementById('s_conc_wait').disabled`), disAdB = await ev(`document.getElementById('s_conc_boost').disabled`);
+    await saveDlg(`document.getElementById('s_conc_boost').value = '3';`);
     const h9h4b = await health();
-    check('9h4 对话框切换三种限流策略：smooth 保持排队上限可编辑并生效；legacy 禁用排队上限并生效；adaptive 恢复可编辑并生效',
-      disSm === false && h9h4s.concurrentMode === 'smooth' && disLeg === true && h9h4a.concurrentMode === 'legacy' && disAd === false && h9h4b.concurrentMode === 'adaptive',
-      json([disSm, h9h4s.concurrentMode, disLeg, h9h4a.concurrentMode, disAd, h9h4b.concurrentMode]));
+    await saveDlg(`document.getElementById('s_conc_boost').value = '2';`);
+    const h9h4c = await health();
+    check('9h4 对话框切换三种限流策略与超发槽位：smooth 禁超发、留排队上限；legacy 全禁；adaptive 全开并支持热改超发 3→2',
+      disSm === false && disSmB === true && h9h4s.concurrentMode === 'smooth'
+      && disLeg === true && disLegB === true && h9h4a.concurrentMode === 'legacy'
+      && disAd === false && disAdB === false && h9h4b.concurrentMode === 'adaptive' && h9h4b.adaptiveConcurrencyBoost === 3 && h9h4c.adaptiveConcurrencyBoost === 2,
+      json([disSm, disSmB, h9h4s.concurrentMode, disLeg, disLegB, h9h4a.concurrentMode, disAd, disAdB, h9h4b.concurrentMode, h9h4b.adaptiveConcurrencyBoost, h9h4c.adaptiveConcurrencyBoost]));
     await setPost({ groups: { weights: { a: 2, c: 4 } } });
     await key('Escape', 'Escape', 27); await delay(3600);
     const d9i = await ev(`JSON.stringify({ open: document.getElementById('dlg').open, head: document.getElementById('head').textContent })`), d9j = JSON.parse(d9i);

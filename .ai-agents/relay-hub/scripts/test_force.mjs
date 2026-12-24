@@ -62,8 +62,9 @@ const mock = http.createServer(async (req, res) => {
     if (cap.active > cap.peak) cap.peak = cap.active;
     try {
       if (cap.stepMs > 0) { try { write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + cap.stepMs)); } catch { /* ignore */ } }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
       if (cap.holdMs > 0) await delay(cap.holdMs);
-      res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ model: body.model, usage: { input_tokens: 10, output_tokens: 2 } }));
     } finally { cap.active--; }
     return;
@@ -475,7 +476,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-23c'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24a'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -579,7 +580,7 @@ try {
     gBlk.status === 200 && gA2.status === 200 && gB1.status === 200 && order15g.indexOf(sLight) >= 0 && order15g.indexOf(sLight) < order15g.indexOf(sHeavy),
     `order=${order15g.map(x => x === sHeavy ? 'A' : 'B').join(',')} statuses=${gBlk.status},${gA2.status},${gB1.status}`);
 
-  // 15h：设置接口在 legacy → smooth（23b）→ adaptive（23c）间热切换
+  // 15h：设置接口在 legacy → smooth（23c 稳态）→ adaptive（24a 压榨）间热切换
   const swLeg = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'legacy', queueTimeoutS: 90 } }) });
   const hLeg = await health();
   Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
@@ -592,13 +593,33 @@ try {
   const c15hs = await call(randomUUID(), kimi);
   offConc();
   const adSm = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
-  const swAd = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'adaptive', queueTimeoutS: 90 } }) });
+  const swAd = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'adaptive', queueTimeoutS: 90, boost: 2 } }) });
   const hAd = await health();
-  check('15h 设置热切换 legacy → smooth → adaptive：legacy 清空动态并发并走 22e 退避；smooth 启用 20s 探测动态并发；adaptive 正常切回',
+  const swB3 = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 3 } }) });
+  const hB3 = await health();
+  await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 2 } }) });
+  check('15h 设置热切换 legacy → smooth(23c) → adaptive(24a)：legacy 清空动态并发并走 22e 退避；smooth 启用 15s/boost=0 公平排队；adaptive 恢复 boost=2 且支持热改 boost=3',
     swLeg.status === 200 && hLeg.concurrentMode === 'legacy' && (hLeg.adaptiveConcurrency || []).length === 0 && c15h.status === 200 && c15h.sent.length === 3 && adLeg === 0
-    && swSm.status === 200 && hSm.concurrentMode === 'smooth' && c15hs.status === 200 && adSm?.probeIntervalS === 20
-    && swAd.status === 200 && hAd.concurrentMode === 'adaptive',
-    `leg=${swLeg.status}/${hLeg.concurrentMode}/${c15h.status}/${c15h.sent.length}/ad=${adLeg} sm=${swSm.status}/${hSm.concurrentMode}/${c15hs.status}/iv=${adSm?.probeIntervalS} ad=${swAd.status}/${hAd.concurrentMode}`);
+    && swSm.status === 200 && hSm.concurrentMode === 'smooth' && c15hs.status === 200 && adSm?.probeIntervalS === 15 && adSm?.boost === 0
+    && swAd.status === 200 && hAd.concurrentMode === 'adaptive' && hAd.adaptiveConcurrencyBoost === 2
+    && swB3.status === 200 && hB3.adaptiveConcurrencyBoost === 3,
+    `leg=${swLeg.status}/${hLeg.concurrentMode}/${c15h.status}/${c15h.sent.length}/ad=${adLeg} sm=${swSm.status}/${hSm.concurrentMode}/${c15hs.status}/iv=${adSm?.probeIntervalS}/b=${adSm?.boost} ad=${swAd.status}/${hAd.concurrentMode}/b=${hAd.adaptiveConcurrencyBoost}/b3=${hB3.adaptiveConcurrencyBoost}`);
+
+  // 15i：24a 压榨并发 E2E —— detected=1 后上游扩到 cap=3，只前进 2s（远小于 15s/8s 定时上探），凭超发槽立即放行 3 路 200 并把基准拉升到 >=2
+  await resetCool();
+  await reload({ adaptive_queue_timeout_s: 10, adaptive_concurrency_boost: 2, max_attempts: 12, retry_waits_ms: [150, 200], key_pick: 'sticky' }, async () => (await health()).adaptiveConcurrencyBoost === 2 && (await health()).concurrentMode === 'adaptive');
+  Object.assign(cap, { model: kimi, limit: 1, holdMs: 200, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
+  await Promise.all([call(randomUUID(), kimi), call(randomUUID(), kimi)]);
+  const ad15i0 = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + 2000));
+  Object.assign(cap, { model: kimi, limit: 3, holdMs: 250, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
+  const wave15i = await Promise.all([call(randomUUID(), kimi), call(randomUUID(), kimi), call(randomUUID(), kimi)]);
+  const peak15i = cap.peak;
+  offCap();
+  const ad15i1 = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  check('15i 压榨并发 E2E：基准=1 后上游扩到 cap=3，仅过 2s（远小于 8s/15s）凭超发槽全部 200、峰值≥2 且基准自动拉升≥2',
+    ad15i0?.limit === 1 && wave15i.every(r => r.status === 200) && peak15i >= 2 && (ad15i1?.limit || 0) >= 2,
+    `initLimit=${ad15i0?.limit} statuses=${wave15i.map(r => r.status).join(',')} peak=${peak15i} finalLimit=${ad15i1?.limit}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

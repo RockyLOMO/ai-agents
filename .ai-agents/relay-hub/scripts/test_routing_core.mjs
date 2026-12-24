@@ -840,7 +840,7 @@ try {
   console.log('=== H ConfigStore ===');
   const def = CS.validateConfig({});
   eq([def.model_switch_policy, def.key_pick, def.night_opencode_enabled, def.night_switch_grace_seconds, def.session_max, def.session_ttl_minutes], ['aggressive', 'session-sticky', true, 300, 100, 4320], 'H1 默认值：策略 aggressive、key_pick session-sticky、夜间开 300s 宽限、会话 100（22b 起，此前 10000）/ 4320 分钟（3 天）');
-  eq([def.concurrent_limit_mode, def.adaptive_queue_timeout_s], ['adaptive', 90], 'H1c 并发限流默认值：concurrent_limit_mode = adaptive、adaptive_queue_timeout_s = 90');
+  eq([def.concurrent_limit_mode, def.adaptive_queue_timeout_s, def.adaptive_concurrency_boost], ['adaptive', 90, 2], 'H1c 并发限流默认值：concurrent_limit_mode = adaptive、adaptive_queue_timeout_s = 90、adaptive_concurrency_boost = 2');
   eq([def.max_request_bytes, def.max_buffered_bytes, def.max_queued, def.queue_timeout_ms, def.upload_idle_timeout_ms, def.retry_budget_ms, def.max_attempts, def.persist_interval_s], [64 * 1024 * 1024, 512 * 1024 * 1024, 128, 120000, 120000, 120000, 12, 300], 'H1b 资源 / 重试默认值：64MiB / 512MiB / 128 / 120s / 120s / 120s / 12 次 / 300s');
   const rnd = CS.validateConfig({ key_pick: 'random' });
   ok(rnd.key_pick === 'session-sticky' && rnd.warnings.some(w => /random/.test(w)), 'H2 key_pick = random：迁移成 session-sticky 并告警一次');
@@ -873,9 +873,12 @@ try {
     [{ adaptive_queue_timeout_s: 0 }, /adaptive_queue_timeout_s/, 'H4s adaptive_queue_timeout_s < 1'],
     [{ adaptive_queue_timeout_s: 601 }, /adaptive_queue_timeout_s/, 'H4t adaptive_queue_timeout_s > 600'],
     [{ adaptive_queue_timeout_s: 1.5 }, /adaptive_queue_timeout_s/, 'H4u adaptive_queue_timeout_s 非整数'],
+    [{ adaptive_concurrency_boost: -1 }, /adaptive_concurrency_boost/, 'H4w adaptive_concurrency_boost < 0'],
+    [{ adaptive_concurrency_boost: 17 }, /adaptive_concurrency_boost/, 'H4x adaptive_concurrency_boost > 16'],
+    [{ adaptive_concurrency_boost: 1.5 }, /adaptive_concurrency_boost/, 'H4y adaptive_concurrency_boost 非整数'],
   ];
   for (const [cc, re, what] of cfgErrs) throws(() => CS.validateConfig(cc), re, what);
-  eq([CS.validateConfig({ concurrent_limit_mode: 'legacy', adaptive_queue_timeout_s: 30 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'smooth', adaptive_queue_timeout_s: 60 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 30 }).adaptive_queue_timeout_s], ['legacy', 'smooth', 30], 'H4v concurrent_limit_mode = legacy/smooth/adaptive 与 adaptive_queue_timeout_s 校验通过');
+  eq([CS.validateConfig({ concurrent_limit_mode: 'legacy', adaptive_queue_timeout_s: 30 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'smooth', adaptive_queue_timeout_s: 60 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 30 }).adaptive_queue_timeout_s, CS.validateConfig({ adaptive_concurrency_boost: 0 }).adaptive_concurrency_boost, CS.validateConfig({ adaptive_concurrency_boost: 16 }).adaptive_concurrency_boost], ['legacy', 'smooth', 30, 0, 16], 'H4v concurrent_limit_mode = legacy/smooth/adaptive、adaptive_queue_timeout_s 与 adaptive_concurrency_boost（0/16）校验通过');
   const fb2 = CS.validateConfig({ fallbacks: { 'GLM-5.4': 'kimi-k3', 'kimi-k3': ['glm-5.4'], 'MiniMax-M3.1-Flash': ['glm-5.3-flash'] } });
   eq([fb2.fallbacks['glm-5.4'], fb2.fallbacks['kimi-k3'], fb2.fallbacks['minimax-m3.1-flash'], fb2.warnings.length], [['kimi-k3'], ['glm-5.4'], ['glm-5.3-flash'], 0], 'H4n4 双向兜底（glm-5.4 ↔ kimi-k3）合法：2026-12-17c 起不再当成环；值保留上游那边的写法');
   eq(Object.keys(CS.validateConfig({ fallbacks: {} }).fallbacks), [], 'H4n5 fallbacks 里不写 minimax-m4 = 它没有兜底链（模型本身照常能请求、照常换 key）');
@@ -1218,12 +1221,12 @@ try {
       eq([timed.code, timed.retryAfter, qOrder4], ['adaptive-timeout', 3, ['vip', 'newcomer']], 'AC14d 排队超时后重连恢复原 t0 信用，排在新到达会话前面');
       adF.gates.delete(KF); adF.gates.delete(KF2); adF.gates.delete(KF3); adF.gates.delete(KF4);
     }
-    // 9) 2026-12-23c：smooth 模式（23b 策略：20s/120s、纯 EAF FIFO、不定时上探长流）与切回 adaptive
+    // 9) 2026-12-24a：smooth 模式改为 23c 稳态公平排队（15s/60s/300s、boost=0、fair=true、timerProbe=true、无毛刺保护与自动回弹）与切回 adaptive（压榨）
     {
       let ft = 8_000_000;
-      const adS = new TR.AdaptiveConcurrency({ now: () => ft, baseProbeMs: 60, maxProbeMs: 240, idleResetMs: 300000, unlockLimit: 8, maxLimit: 8 });
+      const adS = new TR.AdaptiveConcurrency({ now: () => ft, baseProbeMs: 60, maxProbeMs: 240, idleResetMs: 120000, unlockLimit: 8, maxLimit: 8 });
       adS.setMode('smooth');
-      eq([adS.baseProbeMs, adS.maxProbeMs, adS.fair, adS.timerProbe], [20000, 120000, false, false], 'AC15a setMode(smooth)：退避间隔恢复 20s/120s，关闭会话公平惩罚与定时上探');
+      eq([adS.baseProbeMs, adS.maxProbeMs, adS.idleResetMs, adS.boost, adS.fair, adS.timerProbe, adS.spikeGuard, adS.autoRecover], [15000, 60000, 300000, 0, true, true, false, false], 'AC15a setMode(smooth)：23c 稳态参数（15s/60s/300s、boost=0、fair=true、timerProbe=true、spikeGuard=false、autoRecover=false）');
       const KS = 'p|smooth-model';
       await adS.acquire(KS, null, { session: 'boot' }); adS.releaseOnLimit(KS, { session: 'boot' }); // limit = 1
       const hA = await adS.acquire(KS, null, { session: 'heavy', priorityT0: ft });
@@ -1234,17 +1237,100 @@ try {
       const qHeavy = adS.acquire(KS, null, { session: 'heavy', priorityT0: ft + 1 }).then(() => oS.push('heavy'));
       const qLight = adS.acquire(KS, null, { session: 'light', priorityT0: ft + 2 }).then(() => oS.push('light'));
       adS.release(KS, { session: 'blocker' });
-      await qHeavy; adS.release(KS, { session: 'heavy' });
       await qLight; adS.release(KS, { session: 'light' });
-      eq(oS, ['heavy', 'light'], 'AC15b smooth 模式纯按到达时间 t0 排队（不对重会话加罚）');
+      await qHeavy; adS.release(KS, { session: 'heavy' });
+      eq(oS, ['light', 'heavy'], 'AC15b smooth 模式保留 23c 按会话公平排队（空闲轻会话先于重会话）');
       const longS = await adS.acquire(KS, null, { session: 's1' });
       adS.markConfirmed(KS, { probedUp: longS.probedUp });
-      const qLong = adS.acquire(KS, null, { session: 's2', timeoutMs: 120 }).catch(e => e.code);
-      eq([await qLong, adS.limitOf(KS)], ['adaptive-timeout', 1], 'AC15c smooth 模式长流独占时不触发定时上探（保持 limit=1，减少上游 403）');
       adS.release(KS, { confirmed: true, session: 's1' });
-      adS.setMode('adaptive');
-      eq([adS.baseProbeMs, adS.maxProbeMs, adS.fair, adS.timerProbe], [60, 240, true, true], 'AC15d setMode(adaptive) 恢复公平排队与定时上探配置');
+      const adST = new TR.AdaptiveConcurrency({ baseProbeMs: 15000, maxProbeMs: 60000, idleResetMs: 300000, unlockLimit: 8, maxLimit: 8 });
+      adST.setMode('smooth');
+      const KST = 'p|smooth-long';
+      await adST.acquire(KST, null, { session: 's1' }); adST.releaseOnLimit(KST, { session: 's1' });
+      const longST = await adST.acquire(KST, null, { session: 's1' });
+      adST.markConfirmed(KST, { probedUp: longST.probedUp });
+      adST._getOrCreate(KST).probeIntervalMs = 60;
+      const rLong = await adST.acquire(KST, null, { session: 's2', timeoutMs: 1000 });
+      eq([rLong.queued, rLong.probedUp, adST.limitOf(KST)], [true, true, 2], 'AC15c smooth 模式保留 23c 长流定时上探（probeTimer 触发 1→2）');
+      adST.release(KST, { confirmed: true, session: 's1' });
+      adST.release(KST, { session: 's2' });
+      adST.gates.delete(KST);
+      adS.setMode('adaptive', { boost: 2 });
+      eq([adS.baseProbeMs, adS.maxProbeMs, adS.idleResetMs, adS.boost, adS.fair, adS.timerProbe, adS.spikeGuard, adS.autoRecover], [60, 240, 120000, 2, true, true, true, true], 'AC15d setMode(adaptive, { boost: 2 }) 恢复压榨模式参数');
       adS.gates.delete(KS);
+    }
+    // 10) 2026-12-24a：压榨并发（基准+超发、超发节流不降基准、500ms 合并、证实即拉升、毛刺保护、自动回弹、低重试禁用超发、热切换）
+    {
+      let ft = 9_000_000;
+      const adB = new TR.AdaptiveConcurrency({ now: () => ft, baseProbeMs: 8000, maxProbeMs: 30000, idleResetMs: 120000, unlockLimit: 32, maxLimit: 64 });
+      adB.setMode('adaptive', { boost: 2 });
+      const KB = 'new-api|squeeze';
+      // AC16a: 超发槽撞 403 不压低基准 + 500ms 合并节流 + 基准槽仍 0ms 放行
+      await adB.acquire(KB, null); adB.releaseOnLimit(KB); // limit = 1, boost = 2, eff = 3
+      eq([adB.limitOf(KB), adB.effectiveLimitOf(KB)], [1, 3], 'AC16a0 探测基准=1、超发=2 时放行上限=3');
+      ft += 1600;
+      const b1 = await adB.acquire(KB, null), b2 = await adB.acquire(KB, null), b3 = await adB.acquire(KB, null);
+      const bl1 = adB.releaseOnLimit(KB, { boosted: b2.boosted });
+      ft += 100;
+      const bl2 = adB.releaseOnLimit(KB, { boosted: b3.boosted });
+      adB.release(KB);
+      const b4 = await adB.acquire(KB, null);
+      eq([b1.boosted, b2.boosted, b3.boosted, adB.limitOf(KB), bl1.boostPaced, bl1.paceMs, bl2.paceMs, b4.queued, b4.boosted],
+        [false, true, true, 1, true, 1500, 1500, false, false],
+        'AC16a 超发槽撞 403 不压低基准、500ms 内合并节流为 1500ms，且基准槽仍 0ms 放行');
+      // AC16b: 超发证实真并发 2xx 立即拉升基准并清掉超发节流、唤醒排队者
+      ft += 2000;
+      const pSlot = await adB.acquire(KB, null); // boosted slot after boostPauseUntil elapsed
+      const qPromo = adB.acquire(KB, null, { timeoutMs: 5000 }); // waits? Wait: eff=3 so b4+pSlot=2 < 3 -> enters directly; fill 3rd first
+      const qPromoDone = await qPromo;
+      adB.markConfirmed(KB, { boosted: b4.boosted });
+      adB.markConfirmed(KB, { boosted: pSlot.boosted });
+      const snapB = adB.snapshot(ft).find(x => x.key === KB);
+      eq([pSlot.boosted, qPromoDone.queued, adB.limitOf(KB), snapB?.boostPausedMs, snapB?.effectiveLimit],
+        [true, false, 2, 0, 4],
+        'AC16b 超发 2xx 确认（confirmed=2 > limit=1）立即拉升基准 1→2、放行上限 3→4 并清空超发节流');
+      adB.release(KB, { confirmed: true }); adB.release(KB, { confirmed: true }); adB.release(KB);
+      // AC16c: 毛刺保护 spikeGuard（稳态基准=2 扛住 1 次 403，10s 内第 2 次才降 2→1）
+      await adB.acquire(KB, null); await adB.acquire(KB, null);
+      const sp1 = adB.releaseOnLimit(KB);
+      ft += 3000;
+      await adB.acquire(KB, null);
+      const sp2 = adB.releaseOnLimit(KB);
+      eq([sp1.spikeGuarded, sp1.paced, sp1.paceMs, sp1.limit, sp2.spikeGuarded, sp2.limit],
+        [true, true, 1000, 2, false, 1],
+        'AC16c spikeGuard：稳态基准=2 扛住首次 403（暂停 1s 保基准），10s 内第 2 次才降为 1');
+      adB.release(KB);
+      // AC16d: 低并发自动回弹（0 排队下连续成功满 baseProbeMs 自动向 peakConfirmed=2 回弹）
+      ft += 8500;
+      adB.markConfirmed(KB); adB.release(KB, { confirmed: true });
+      adB.markConfirmed(KB); adB.release(KB, { confirmed: true });
+      eq([adB.limitOf(KB), adB.effectiveLimitOf(KB)], [2, 4], 'AC16d autoRecover：连续成功满 8s（0 排队）后基准自动回弹 1→2');
+      // AC16e: allowBoost: false 只等基准槽、不抢超发槽
+      const KH = 'new-api|safe-only';
+      await adB.acquire(KH, null); adB.releaseOnLimit(KH); // limit=1, eff=3
+      ft += 10000;
+      await adB.acquire(KH, null); // holds baseline
+      let safeDone = false;
+      const qSafe = adB.acquire(KH, null, { allowBoost: false, timeoutMs: 2000 }).then(r => { safeDone = true; return r; });
+      await new Promise(r => setTimeout(r, 10));
+      const queuedWhileBoostFree = !safeDone;
+      adB.release(KH);
+      const rSafe = await qSafe;
+      eq([queuedWhileBoostFree, rSafe.queued, rSafe.boosted], [true, true, false], 'AC16e allowBoost=false 跳过超发槽，只等安全基准槽');
+      adB.release(KH);
+      // AC16f: 热切 smooth 清零超发与定时器；热切回 adaptive(+3) 立即按新超发上限唤醒排队者
+      adB.setMode('smooth');
+      const smBoost = adB.boost;
+      await adB.acquire(KH, null);
+      const qs = [
+        adB.acquire(KH, null, { timeoutMs: 2000 }),
+        adB.acquire(KH, null, { timeoutMs: 2000 }),
+        adB.acquire(KH, null, { timeoutMs: 2000 }),
+      ];
+      adB.setMode('adaptive', { boost: 3 });
+      const rs = await Promise.all(qs);
+      eq([smBoost, adB.inFlightOf(KH), rs.every(r => r.boosted === true)], [0, 4, true], 'AC16f 热切 smooth 清零 boost，切回 adaptive(+3) 立即唤醒 3 个超发排队请求');
+      adB.reset();
     }
     // 防止上一测试未释放确认计数
     void adLogs;
@@ -1256,7 +1342,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-23c', '2026-12-23c'], 'J2b buildOf 从入口读出当前版本号（2026-12-23c）');
+  eq([buildOf(), buildIdEntry], ['2026-12-24a', '2026-12-24a'], 'J2b buildOf 从入口读出当前版本号（2026-12-24a）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

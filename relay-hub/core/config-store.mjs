@@ -13,7 +13,7 @@ export const DEFAULTS = Object.freeze({
   // claude_session_idle_minutes = 高峰规则 weekday-peak 的 switch.idleMinutes（既有 Flash 会话空闲满这么多分钟、而且到了安全点才迁到 GLM）；routing_rules 里显式改了同样以规则为准
   claude_session_routing: false, claude_session_force: true, claude_session_idle_minutes: 10,
   key_pick: 'session-sticky', key_hold_seconds: 300,             // 组内选 key 的策略；sticky 的保持时长
-  concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 90,   // 2026-12-23c：New API 并发限流模式（adaptive=动态并发公平排队 / legacy=传统换 key 退避）；单次排队上限（秒）
+  concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 90, adaptive_concurrency_boost: 2,   // 2026-12-24a：New API 并发限流模式（adaptive=压榨公平动态并发 / smooth=稳态少错 23c / legacy=传统换 key 退避）；单次排队上限（秒）；压榨超发槽位（0–16）
   session_max: 100, session_ttl_minutes: 4320,                   // 路由里的会话最多留多少个（2026-12-22b 起默认 100，此前 10000）、多久没活动算过期（默认 4320 分钟 = 3 天；和 recent_page_count 无关）
   model_switch_policy: 'aggressive',                             // strict / compatible / aggressive
   max_request_bytes: 64 * 1024 * 1024, max_buffered_bytes: 512 * 1024 * 1024,   // 单个请求体上限；全局留住的 Buffer 预算（请求体、改写副本、gzip 副本都算）
@@ -110,9 +110,9 @@ export function validateGoFreeConfig(raw) {
 }
 // 命令行里写 --xxx=false 是真的 false（其它项按字符串处理）
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled']);
-const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
+const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。upstream / port / host / max_concurrent / model_upstreams / model_providers 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free'];
 const KNOWN = new Set([...Object.keys(DEFAULTS), ...BOOL_KEYS, ...NUM_KEYS, ...HOT_KEYS, 'host', 'upstream', 'log_file', 'model_upstreams', 'model_providers']);   // model_upstreams / model_providers 是启动时读取的结构性配置，由入口的 checkModelUpstreams 查
@@ -167,6 +167,7 @@ export function validateConfig(c) {
   if (!['adaptive', 'smooth', 'legacy'].includes(concMode)) throw Error('invalid concurrent_limit_mode（只能是 adaptive、smooth 或 legacy）');
   n.concurrent_limit_mode = concMode;
   int('adaptive_queue_timeout_s', DEFAULTS.adaptive_queue_timeout_s, 1, 600, '要是 1 ~ 600 之间的整数（秒）');
+  int('adaptive_concurrency_boost', DEFAULTS.adaptive_concurrency_boost, 0, 16, '要是 0 ~ 16 之间的整数');
   int('session_max', DEFAULTS.session_max, 1, 100000); int('session_ttl_minutes', DEFAULTS.session_ttl_minutes, 1, 43200);
   const policy = c.model_switch_policy === undefined || c.model_switch_policy === null ? DEFAULTS.model_switch_policy : String(c.model_switch_policy).trim();
   if (!['strict', 'compatible', 'aggressive'].includes(policy)) throw Error('invalid model_switch_policy（只能是 strict / compatible / aggressive）');
