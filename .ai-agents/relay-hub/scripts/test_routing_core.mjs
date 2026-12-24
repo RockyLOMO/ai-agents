@@ -1276,8 +1276,8 @@ try {
       adB.release(KB);
       const b4 = await adB.acquire(KB, null);
       eq([b1.boosted, b2.boosted, b3.boosted, adB.limitOf(KB), bl1.boostPaced, bl1.paceMs, bl2.paceMs, b4.queued, b4.boosted],
-        [false, true, true, 1, true, 1500, 1500, false, false],
-        'AC16a 超发槽撞 403 不压低基准、500ms 内合并节流为 1500ms，且基准槽仍 0ms 放行');
+        [false, true, true, 1, true, 800, 800, false, false],
+        'AC16a 超发槽撞 403 不压低基准、500ms 内合并节流为 800ms，且基准槽仍 0ms 放行');
       // AC16b: 超发证实真并发 2xx 立即拉升基准并清掉超发节流、唤醒排队者
       ft += 2000;
       const pSlot = await adB.acquire(KB, null); // boosted slot after boostPauseUntil elapsed
@@ -1297,8 +1297,8 @@ try {
       await adB.acquire(KB, null);
       const sp2 = adB.releaseOnLimit(KB);
       eq([sp1.spikeGuarded, sp1.paced, sp1.paceMs, sp1.limit, sp2.spikeGuarded, sp2.limit],
-        [true, true, 1000, 2, false, 1],
-        'AC16c spikeGuard：稳态基准=2 扛住首次 403（暂停 1s 保基准），10s 内第 2 次才降为 1');
+        [true, true, 500, 2, false, 1],
+        'AC16c spikeGuard：稳态基准=2 扛住首次 403（暂停 0.5s 保基准），10s 内第 2 次才降为 1');
       adB.release(KB);
       // AC16d: 低并发自动回弹（0 排队下连续成功满 baseProbeMs 自动向 peakConfirmed=2 回弹）
       ft += 8500;
@@ -1332,6 +1332,134 @@ try {
       eq([smBoost, adB.inFlightOf(KH), rs.every(r => r.boosted === true)], [0, 4, true], 'AC16f 热切 smooth 清零 boost，切回 adaptive(+3) 立即唤醒 3 个超发排队请求');
       adB.reset();
     }
+    // 11) 2026-12-24b：小体超发保队头、双态超发封顶与节流、boosted && otherInFlight < limit 回归修复、饱和态单人大体保护、wouldQueue()
+    {
+      let ft = 10_000_000;
+      const adL = new TR.AdaptiveConcurrency({ now: () => ft, baseProbeMs: 8000, maxProbeMs: 30000, idleResetMs: 120000, unlockLimit: 32, maxLimit: 64 });
+      adL.setMode('adaptive', { boost: 2 });
+      // AC17a: _popBoostWaiter 跳过公平队头并优先选最小 bodyBytes；基准 release 仍先唤醒公平队头
+      const KL1 = 'new-api|boost-small';
+      await adL.acquire(KL1, null, { session: 'boot' }); adL.releaseOnLimit(KL1, { session: 'boot' }); // limit=1
+      ft += 1000;
+      await adL.acquire(KL1, null, { session: 'hold' });
+      const bTmp = await adL.acquire(KL1, null, { session: 'bt' });
+      adL.releaseOnLimit(KL1, { boosted: bTmp.boosted, session: 'bt' }); // other=1 >= 1 -> boostPauseUntil = ft + 800
+      const order17a = [];
+      const qHead = adL.acquire(KL1, null, { session: 'sHead', priorityT0: ft + 1, bodyBytes: 1_200_000, timeoutMs: 5000 }).then(r => { order17a.push(['head', r.boosted]); return r; });
+      const qMed = adL.acquire(KL1, null, { session: 'sMed', priorityT0: ft + 2, bodyBytes: 600_000, timeoutMs: 5000 }).then(r => { order17a.push(['med', r.boosted]); return r; });
+      const qSmall = adL.acquire(KL1, null, { session: 'sSmall', priorityT0: ft + 3, bodyBytes: 200_000, timeoutMs: 5000 }).then(r => { order17a.push(['small', r.boosted]); return r; });
+      ft += 900;
+      adL._getOrCreate(KL1).boostPauseUntil = 0;
+      adL._drain(KL1, adL._getOrCreate(KL1), ft);
+      const rSmall = await qSmall;
+      const rMed = await qMed;
+      // 此时队里只剩 head；在超发暂停期内释放两个超发槽和 hold（inFlight 3→0 < 1），基准槽释放应以 boosted=false 唤醒 head
+      adL._getOrCreate(KL1).boostPauseUntil = ft + 5000;
+      adL.release(KL1, { session: 'sSmall' });
+      adL.release(KL1, { session: 'sMed' });
+      adL.release(KL1, { session: 'hold' });
+      const rHead = await qHead;
+      eq([order17a, rSmall.boosted, rMed.boosted, rHead.boosted],
+        [[['small', true], ['med', true], ['head', false]], true, true, false],
+        'AC17a _popBoostWaiter 跳过公平队头并优先选最小 bodyBytes，基准槽释放时仍先唤醒队头');
+      adL.release(KL1, { session: 'sHead' });
+      adL._clearBoostTimer(adL._getOrCreate(KL1));
+      adL.gates.delete(KL1);
+
+      // AC17b: 双态超发封顶与节流（饿态 limit=1: 0.8s/1.5s/2.5s + full boost；饱和态 limit=2, confirmed=2, fails>=1: 封顶 limit+1=3 + 2s/4s/6s）
+      const KL2 = 'new-api|two-regime';
+      await adL.acquire(KL2, null); adL.releaseOnLimit(KL2); // limit=1, eff=3
+      ft += 1000;
+      await adL.acquire(KL2, null);
+      const hb1 = await adL.acquire(KL2, null); const hbl1 = adL.releaseOnLimit(KL2, { boosted: hb1.boosted });
+      ft += 1000;
+      const hb2 = await adL.acquire(KL2, null); const hbl2 = adL.releaseOnLimit(KL2, { boosted: hb2.boosted });
+      ft += 1800;
+      const hb3 = await adL.acquire(KL2, null); const hbl3 = adL.releaseOnLimit(KL2, { boosted: hb3.boosted });
+      // 拉升到 limit=2 且 confirmed=2（先释放前面 hb1–hb3 共用的基准占位）
+      adL.release(KL2);
+      ft += 3000;
+      const g2 = adL._getOrCreate(KL2);
+      g2.boostConsecFails = 0; g2.lastBoostLimitAt = 0; g2.boostPauseUntil = 0;
+      const s2a = await adL.acquire(KL2, null);
+      adL.markConfirmed(KL2, { probedUp: s2a.probedUp }); // confirmed=1
+      const s2b = await adL.acquire(KL2, null);
+      adL.markConfirmed(KL2, { boosted: s2b.boosted }); // confirmed=2 > limit=1 -> limit=2, boostConsecFails=0
+      const sb1 = await adL.acquire(KL2, null);
+      const sbl1 = adL.releaseOnLimit(KL2, { boosted: sb1.boosted }); // saturated fail #1 -> 2000ms
+      const satCapAfter1 = adL._boostMaxInFlight(g2);
+      ft += 2500;
+      const sb2 = await adL.acquire(KL2, null); const sbl2 = adL.releaseOnLimit(KL2, { boosted: sb2.boosted }); // #2 -> 4000ms
+      ft += 4500;
+      const sb3 = await adL.acquire(KL2, null); const sbl3 = adL.releaseOnLimit(KL2, { boosted: sb3.boosted }); // #3 -> 6000ms
+      eq([[hbl1.paceMs, hbl2.paceMs, hbl3.paceMs], [sbl1.paceMs, sbl2.paceMs, sbl3.paceMs], satCapAfter1, adL.effectiveLimitOf(KL2)],
+        [[800, 1500, 2500], [2000, 4000, 6000], 3, 4],
+        'AC17b 双态节流与封顶：饿态 0.8/1.5/2.5s；饱和态（limit=2, confirmed=2, fails≥1）封顶 limit+1=3（effectiveLimit 仍为 4）且节流 2/4/6s');
+      adL.release(KL2, { confirmed: true }); adL.release(KL2, { confirmed: true });
+      adL.gates.delete(KL2);
+
+      // AC17c: releaseOnLimit 在 boosted=true 但 otherInFlight < limit 时回落 Case B（spikeGuarded=true, paceMs=500），不再误入 boostPaced
+      const KL3 = 'new-api|boost-fallthrough';
+      await adL.acquire(KL3, null); adL.releaseOnLimit(KL3); // limit=1
+      ft += 1000;
+      const c3a = await adL.acquire(KL3, null); adL.markConfirmed(KL3);
+      const c3b = await adL.acquire(KL3, null); adL.markConfirmed(KL3); // limit=2, confirmed=2, peakConfirmed=2
+      adL.release(KL3, { confirmed: true }); // inFlight=1, confirmed=1
+      // 此时只有 c3a 在途，但一个曾经 boosted 的请求迟到了 403 -> otherInFlight=0? 再补 1 路让 otherInFlight=1 < limit=2
+      const c3c = await adL.acquire(KL3, null); // inFlight=2 (c3a, c3c)
+      const fl3 = adL.releaseOnLimit(KL3, { boosted: true }); // otherInFlight=1 < limit=2!
+      eq([fl3.otherInFlight, fl3.limit, fl3.boostPaced, fl3.spikeGuarded, fl3.paceMs],
+        [1, 2, false, true, 500],
+        'AC17c boosted=true 但 otherInFlight(1) < limit(2) 时回落 spikeGuard（boostPaced=false, spikeGuarded=true, paceMs=500）');
+      void c3b; void c3c;
+      adL.release(KL3, { confirmed: true });
+      adL.gates.delete(KL3);
+
+      // AC17d: 饱和态单人大请求（>512 KiB）不被 Fast Path 2 或 _drain 踢去超发，基准释放时立刻以 boosted=false 放行
+      const KL4 = 'new-api|sat-large';
+      await adL.acquire(KL4, null); adL.releaseOnLimit(KL4); // limit=1
+      ft += 1000;
+      const l4a = await adL.acquire(KL4, null); adL.markConfirmed(KL4);
+      const l4b = await adL.acquire(KL4, null); adL.markConfirmed(KL4); // limit=2, confirmed=2
+      const l4p = await adL.acquire(KL4, null);
+      adL.releaseOnLimit(KL4, { boosted: l4p.boosted }); // boostConsecFails=1 -> saturated
+      ft += 3000;
+      adL._getOrCreate(KL4).boostPauseUntil = 0;
+      const wqLarge = adL.wouldQueue(KL4, { allowBoost: true, bodyBytes: 1_200_000 });
+      const wqSmall = adL.wouldQueue(KL4, { allowBoost: true, bodyBytes: 200_000 });
+      let largeEntered = false;
+      const qLarge = adL.acquire(KL4, null, { bodyBytes: 1_200_000, timeoutMs: 2000 }).then(r => { largeEntered = true; return r; });
+      await new Promise(r => setTimeout(r, 10));
+      const stayedQueued = !largeEntered;
+      adL._drain(KL4, adL._getOrCreate(KL4), ft);
+      await new Promise(r => setTimeout(r, 10));
+      const stillQueuedAfterDrain = !largeEntered;
+      adL.release(KL4, { confirmed: true });
+      const rLarge = await qLarge;
+      eq([wqLarge, wqSmall, stayedQueued, stillQueuedAfterDrain, rLarge.queued, rLarge.boosted],
+        [true, false, true, true, true, false],
+        'AC17d 饱和态下 >512 KiB 单人大请求不被超发踢出（wouldQueue=true、drain 仍留在队头），释放基准槽立即以 boosted=false 放行');
+      void l4a; void l4b;
+      adL.release(KL4, { confirmed: true }); adL.release(KL4);
+      adL.gates.delete(KL4);
+
+      // AC17e: wouldQueue() 在未限流、基准空闲、饿态超发空闲时均返回 false，满槽排队或节流时返回 true
+      const KL5 = 'new-api|would-queue';
+      const wqUn = adL.wouldQueue(KL5);
+      await adL.acquire(KL5, null); adL.releaseOnLimit(KL5); // limit=1, eff=3
+      ft += 1000;
+      const wqBase = adL.wouldQueue(KL5);
+      await adL.acquire(KL5, null); // inFlight=1 == limit
+      const wqHungryBoost = adL.wouldQueue(KL5, { allowBoost: true, bodyBytes: 1_500_000 });
+      const wqNoBoost = adL.wouldQueue(KL5, { allowBoost: false });
+      const bp5 = await adL.acquire(KL5, null);
+      adL.releaseOnLimit(KL5, { boosted: bp5.boosted }); // boostPauseUntil active
+      const wqPaused = adL.wouldQueue(KL5, { allowBoost: true });
+      eq([wqUn, wqBase, wqHungryBoost, wqNoBoost, wqPaused],
+        [false, false, false, true, true],
+        'AC17e wouldQueue() 精确匹配 acquire 快路径与排队条件');
+      adL.reset();
+    }
     // 防止上一测试未释放确认计数
     void adLogs;
   }
@@ -1342,7 +1470,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-24a', '2026-12-24a'], 'J2b buildOf 从入口读出当前版本号（2026-12-24a）');
+  eq([buildOf(), buildIdEntry], ['2026-12-24b', '2026-12-24b'], 'J2b buildOf 从入口读出当前版本号（2026-12-24b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

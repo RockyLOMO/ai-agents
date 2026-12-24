@@ -476,7 +476,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24a'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24b'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -564,8 +564,8 @@ try {
   Object.assign(cap, { model: kimi, limit: 1, holdMs: 120, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
   // 先并发触发 limit=1 进入动态并发限流态（保持 gate 与 sessionBusy）
   await Promise.all([call(randomUUID(), kimi), call(randomUUID(), kimi)]);
-  cap.stepMs = 800;
-  await call(sHeavy, kimi); // 限流态内推进假时钟 800ms，真实记录 A 的忙时（penalty = 400ms）
+  cap.stepMs = 500;
+  await call(sHeavy, kimi); // 限流态内推进假时钟 500ms，真实记录 A 的忙时（penalty = 250ms；保持 < 800ms 让 boostPauseUntil 未过期）
   cap.stepMs = 0; cap.holdMs = 300;
   const h15gStart = hits.length;
   const pBlock = call(sBlock, kimi);
@@ -620,6 +620,18 @@ try {
   check('15i 压榨并发 E2E：基准=1 后上游扩到 cap=3，仅过 2s（远小于 8s/15s）凭超发槽全部 200、峰值≥2 且基准自动拉升≥2',
     ad15i0?.limit === 1 && wave15i.every(r => r.status === 200) && peak15i >= 2 && (ad15i1?.limit || 0) >= 2,
     `initLimit=${ad15i0?.limit} statuses=${wave15i.map(r => r.status).join(',')} peak=${peak15i} finalLimit=${ad15i1?.limit}`);
+
+  // 15j：24b 惰性 nextCandidate() —— 预算与次数充足时 403 并发重试不提前校验兜底模型（不刷“跨模型校验没有通过”日志）
+  await resetCool();
+  await reload({ adaptive_queue_timeout_s: 10, adaptive_concurrency_boost: 2, max_attempts: 12, retry_waits_ms: [150, 200], key_pick: 'sticky' }, async () => (await health()).retry.maxAttempts === 12 && (await health()).concurrentMode === 'adaptive');
+  const logOff15j = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+  Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
+  const c15j = await call(randomUUID(), kimi, { msgs: loopOpen });
+  offConc();
+  const log15j = fs.existsSync(logPath) ? fs.readFileSync(logPath).subarray(logOff15j).toString('utf8') : '';
+  check('15j 惰性 nextCandidate()：预算与次数充足时 2 次 403 并发重试后成功 200，且日志不含“跨模型校验没有通过”刷屏',
+    c15j.status === 200 && c15j.sent.length === 3 && !log15j.includes('跨模型校验没有通过'),
+    `status=${c15j.status} sends=${c15j.sent.length} crossLog=${log15j.includes('跨模型校验没有通过')}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

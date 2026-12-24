@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,14 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24b 压缩等待与 TTFB + 调用 tab「真实速率」列
+
+- **起因（2026-12-24 上午 `24a` 线上 10 分钟日志复盘）**：`24a` 把 `kimi-k3.2-flash` 真并行 2 路占比从 `7.0%` 抬到 `57.3%`，但 96.4% 超发请求撞 403 且 1.13MB 大请求多次被踢去上传必败探针、双探针抢占 8 Mbps 上行、151 次 `nextCandidate()` 空转解析 JSON、14 次 `在途 1/2` 误入超发节流，导致 `ttfb avg=24.1s / p50=16.0s`、0 重试 `p50` 从 `3.5s` 升到 `5.6s`。
+- **改了什么（保持 9 个 core 模块与 DAG、不改 `ROUTING_KEYS` 27 项与落盘结构）**：
+  - `core/transport.mjs`：① 超发挑队 `_popBoostWaiter` 跳过公平队头并优先选最小 `bodyBytes`（小体探针保大请求队头），饱和态下 `>512 KiB` 单人大请求也不踢去超发；② 双态封顶与节流：饿态/恢复期 full boost、`0.8s→1.5s→2.5s`，饱和态（`limit≥2` 且 `confirmed≥limit` 且连续超发失败≥1）封顶 1 个探针、`2s→4s→6s`；③ 修复 `releaseOnLimit` 在 `boosted=true` 但 `otherInFlight<limit` 时误入超发节流的 bug（回落基准毛刺保护/缩容），毛刺暂停 `1s → 0.5s`；④ 新增只读 `wouldQueue()`。
+  - `relay-retry-proxy.mjs`：⑤ `403` 并发 Branch A / B 改为惰性 `nextCandidate()`（仅接近预算/次数保留线或重试耗尽时才校验下一层）；⑥ 排队前非阻塞预热 `preLive.full() + transport.gzipFor()`（不改 `live`/`rawBody` 引用），放行后直接命中 `gzCache`；⑦ **调用 tab**「速率」旁新增 **「真实速率」** 列（`输出 token ÷ 总耗时 r.ms`，含排队、限流重试、上传与首字节等待），纯展示现算，历史记录即刻生效。
+- **版本 / 快照**：`BUILD = '2026-12-24b'`，入口 SHA-256 前 16 位 `EC96AB7F361EE65B`，快照 `builds\relay-retry-proxy.2026-12-24b\`（保留 `24a` / `23c` / `23b` / `23a` 快照未改）。
 
 ## 2026-12-24a 压榨并发（探测基准 + 可配超发槽位）+ 移除 23b 改留 23c 稳态模式
 

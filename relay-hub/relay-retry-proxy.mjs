@@ -220,6 +220,13 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-24b（压缩等待与 TTFB：小体超发保队头 + 饱和单探针 + 修 boost 误判 + 惰性校验 + 排队预 gzip）：
+//   ① core/transport.mjs：超发挑队跳过公平队头并优先挑最小请求体（bodyBytes），避免大请求反复被踢去上传必败 403；单人大请求（>512 KiB）在饱和态也不踢去超发；
+//   ② 双态超发节流与封顶：饿态/恢复期维持 full boost、节流 0.8s→1.5s→2.5s；饱和态（limit≥2 且 confirmed≥limit 且连续超发失败≥1）封顶 1 个探针、节流 2s→4s→6s；
+//   ③ 修复 releaseOnLimit 在 boosted=true 但 otherInFlight<limit 时误入超发节流的 bug（回落基准毛刺保护/缩容），并把毛刺暂停从 1s 降到 0.5s；
+//   ④ 403 并发重试改为惰性 nextCandidate()（仅接近预算/次数保留线或本地重试耗尽时才校验下一层），消除热路径 JSON 解析与刷屏日志；
+//   ⑤ 新增 AdaptiveConcurrency.wouldQueue()，排队前在后台非阻塞预热 preLive.full()+gzipFor()（不改 live/rawBody 引用），命中 gzCache 缩短放行后上传耗时；
+//   ⑥ 调用 tab「速率」旁新增「真实速率」列（输出 token ÷ 总耗时 r.ms，含排队/限流重试/上传与首字节等待），纯展示现算，历史记录即刻生效且不改落盘结构。
 // 2026-12-24a（压榨并发：探测基准 + 可配超发槽位 + 移除 23b 改留 23c 稳态模式）：
 //   ① 新增热加载项 adaptive_concurrency_boost（0–16，默认 2）；adaptive（压榨，默认）把探测基准 limit 与放行上限 limit+boost 拆开，baseProbeMs=8s / maxProbeMs=30s / idleResetMs=120s；
 //   ② 超发槽位撞 403 不压低基准、仅对超发带短节流（1.5s→3s→5s，500ms 合并），超发证实真并发 2xx 立刻拉升基准并清节流；低剩余重试（≤2 次）只走安全基准槽；
@@ -272,7 +279,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-24a';
+const BUILD = '2026-12-24b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1676,7 +1683,30 @@ async function handle(clientReq, clientRes, rawBody) {
         tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : '';
         const waitTimeout = round === 0 ? snap.CONC_QUEUE_TIMEOUT_MS : Math.max(0, Math.min(snap.CONC_QUEUE_TIMEOUT_MS, snap.retry.budgetMs - (Date.now() - t0)));
         const allowBoost = snap.CONC_MODE === 'adaptive' && snap.CONC_BOOST > 0 && (snap.retry.maxAttempts - sends > 2);
-        const aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost });
+        let knownBytes = (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || Number(clientReq.headers['content-length']) || 0;
+        const getBytes = () => (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || knownBytes;
+        let preWarmCancelled = false;
+        if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes }) && !forceEffort && u.t.wireModel === clientModelRaw) {
+          const preBuf = body instanceof Buffer ? body : (wholeBuf || (!live && Buffer.isBuffer(rawBody) ? rawBody : null));
+          if (preBuf && preBuf.length) {
+            knownBytes = preBuf.length;
+            void transport.gzipFor(dest, clientReq.headers, preBuf).catch(() => {});
+          } else if (live && !sentOnce) {
+            const preLive = live;
+            void preLive.full().then(buf => {
+              if (buf && buf.length) {
+                knownBytes = buf.length;
+                if (!preWarmCancelled && !clientRes.destroyed && !clientReq.uploadFailed) return transport.gzipFor(dest, clientReq.headers, buf);
+              }
+            }).catch(() => {});
+          }
+        }
+        let aq;
+        try {
+          aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost, bodyBytes: knownBytes, getBytes });
+        } finally {
+          preWarmCancelled = true;
+        }
         modelSlot = true; modelProbedUp = !!aq.probedUp; modelBoosted = !!aq.boosted; modelEnteredAt = aq.enteredAt || Date.now();
         if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
       }
@@ -2068,8 +2098,9 @@ async function handle(clientReq, clientRes, rawBody) {
         // Branch A：本地有在途请求已达上限，或共享退避/超发节流/毛刺保护已启用 → 直接回到动态并发队列按到达顺序等待放行
         if (lim.otherInFlight >= lim.limit || lim.paced || lim.boostPaced || lim.spikeGuarded) {
           if (status === 403) {
-            const hasNext = await nextCandidate();
-            if (hasNext && (Date.now() - t0 > snap.retry.budgetMs - NEXT_RESERVE_MS || snap.retry.maxAttempts - sends < 2)) {
+            let nextChecked = false, hasNext = false;
+            const checkNext = async () => { if (!nextChecked) { nextChecked = true; hasNext = await nextCandidate(); } return hasNext; };
+            if ((Date.now() - t0 > snap.retry.budgetMs - NEXT_RESERVE_MS || snap.retry.maxAttempts - sends < 2) && await checkNext()) {
               const next = units.slice(ui + 1).find(x => !x.done);
               tr.errMsg = quotaMsg(errText, redact);
               log(`403-concurrent ${clientReq.method} ${clientReq.url} → 动态并发下预算/次数要留给下一层（已发 ${sends} 次），${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
@@ -2083,7 +2114,7 @@ async function handle(clientReq, clientRes, rawBody) {
               log(`动态并发 [${scopeNow}] ${status}-concurrent 进入排队等待重试（在途 ${lim.otherInFlight}/${lim.limit}${lim.paced ? `，共享退避 ${lim.paceMs}ms` : lim.boostPaced ? `，超发暂歇 ${lim.paceMs}ms` : ''}，已发 ${sends} 次）${kLabel()}`);
               continue;
             }
-            if (hasNext) {
+            if (await checkNext()) {
               const next = units.slice(ui + 1).find(x => !x.done);
               tr.errMsg = quotaMsg(errText, redact);
               log(`403-concurrent ${clientReq.method} ${clientReq.url} → 本地重试耗尽，${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
@@ -2124,9 +2155,12 @@ async function handle(clientReq, clientRes, rawBody) {
           passError(clientRes, lastErr, tr, { 'retry-after': String(snap.retry.finalRetryAfterS) });
           return;
         }
-        const hasNext = await nextCandidate(), w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
+        const w = waits < snap.WAITS.length ? Math.round(snap.WAITS[waits] * (1 + (snap.retry.jitter ? (Math.random() * 2 - 1) * snap.retry.jitter : 0))) : 0;   // 小抖动：多个 Agent 撞同一个限流时别步调一致（retry_jitter，默认 0）
         const canWaitBudget = sends < snap.retry.maxAttempts && Date.now() + w - t0 <= snap.retry.budgetMs;
-        const keepWaiting = canWaitBudget && (!hasNext || (Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2));   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
+        const plentyForNext = Date.now() + w - t0 <= snap.retry.budgetMs - NEXT_RESERVE_MS && snap.retry.maxAttempts - sends >= 2;
+        let nextChecked = false, hasNext = false;
+        const checkNext = async () => { if (!nextChecked) { nextChecked = true; hasNext = await nextCandidate(); } return hasNext; };
+        const keepWaiting = canWaitBudget && (plentyForNext || !(await checkNext()));   // 再等这一次之后，下一层至少还剩 1 次尝试和 NEXT_RESERVE_MS
         if (waits < snap.WAITS.length && keepWaiting) {
           waits++;
           log(`403-concurrent ${clientReq.method} ${clientReq.url} → 重试第 ${sends} 次，休眠 ${w}ms${kLabel()}`);
@@ -2134,7 +2168,7 @@ async function handle(clientReq, clientRes, rawBody) {
           haveKey = false;
           continue;
         }
-        if (hasNext) {
+        if (await checkNext()) {
           const next = units.slice(ui + 1).find(x => !x.done), total = snap.WAITS.reduce((a, b) => a + b, 0);
           tr.errMsg = quotaMsg(errText, redact);
           log(`403-concurrent ${clientReq.method} ${clientReq.url} → ${waits < snap.WAITS.length ? `再退避 ${w}ms 会挤掉下一层的时间预算（已退避 ${waits} 次）` : `本地重试耗尽(${snap.WAITS.length}次/${total}ms)`}，${model} 这一层先放下，改用 ${next ? next.t.logicalModel + '@' + next.t.providerId : '下一层'} ${clientReq.url}${kLabel()}`);
@@ -2898,12 +2932,15 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const rgCell = r.group ? `<td${r.relayGroup ? '' : noRg}>${groupBadge(r.group, scoped(r.upstream, r.group))}${r.relayGroup ? `<span class="sep">-</span><span class="rgc" title="${esc(rgTip)}">${esc(r.relayGroup)}</span>` : ''}</td>` : '<td><span class="dim">无</span></td>';
     const tpsTip = r.tps && r.tokens ? `输出 ${fmtInt(r.tokens.output)} token ÷ ${((r.gen || r.ms) / 1000).toFixed(2)}s（${r.gen ? '生成耗时' : '按总耗时，非流式或单包'}） = ${r.tps} tok/s` : '';
     const tpsCell = r.tps ? `<td class="n" title="${esc(tpsTip)}">${fmtTps(r.tps)}<span class="dim"> tok/s</span></td>` : '<td class="n"></td>';
+    const realTps = ok && r.tokens && r.tokens.output > 0 && r.ms >= 50 ? Math.round(r.tokens.output * 10000 / r.ms) / 10 : null;
+    const realTpsTip = realTps && r.tokens ? `输出 ${fmtInt(r.tokens.output)} token ÷ ${(r.ms / 1000).toFixed(2)}s（总耗时，含排队/限流重试/首字节等待） = ${realTps} tok/s` : '';
+    const realTpsCell = realTps ? `<td class="n" title="${esc(realTpsTip)}">${fmtTps(realTps)}<span class="dim"> tok/s</span></td>` : '<td class="n"></td>';
     const tokCell = !r.tokens ? '<td class="n"></td>' : `<td class="n" title="${esc(tokTip(r.tokens))}">${fmtTok(billOf(r.tokens))}<span class="dim"> · 非缓存读 ${fmtTok(uncachedOf(r.tokens))} · 缓存读 ${fmtTok(r.tokens.read)} · 出 ${fmtTok(r.tokens.output)}</span></td>`;   // 计费 token 总数在前，灰色的是其中的三部分：非缓存读（输入 + 写缓存）、缓存读、输出（2026-12-16e 起三样都列出来）；没有 usage（失败、中断）的留空
     const hasErr = !ok && !!r.err, stText = r.status === 499 ? '中断' : String(r.status);
     const errAttrs = hasErr ? ` tabindex="0" role="button" data-qid="${esc(`r|${r.at}|${r.key}|${r.model}`)}" data-q="${esc(JSON.stringify({ head: `${fmtClock(r.at)} · ${r.key || '客户端自带'}${r.relayGroup ? ` · ${r.relayGroup}` : ''} · ${r.model} · HTTP ${stText}`, msgs: [{ t: fmtClock(r.at), code: r.status === 499 ? '中断' : `HTTP ${stText}`, msg: r.err }] }))}"` : '';
     const badgeHtml = `<span class="b ${type}"${hasErr ? ' title="点击查看报错原文"' : ''}>${name}${hasErr ? ' ▾' : ''}</span>`;
     const errHint = hasErr ? `<span class="ehint">${detail ? ' · 详情' : '点击看报错'}</span>` : '';
-    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}<td class="d">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
+    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}${realTpsCell}<td class="d">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
   }).join('');
   const gLive = new Map(u.series.map(s => [s.group, '']));   // "按组"图例的每一行：这个组里正在用的 key 和各自的并发（HTML；没有在途请求的是空的）
   for (const g of d.groups) { const row = scoped(g.upstream, g.group), html = g.keys.filter(k => k.inFlight).map(k => `<span class="lk">${keyChip(k.label, false, '', g.upstream)}<span class="kn" title="当前并发">×${k.inFlight}</span></span>`).join(''); if (html && gLive.has(row)) gLive.set(row, html); }
@@ -2964,7 +3001,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
 </div>
 <section class="q"><h3>额度限制<span>哪个 key × 模型被额度 / 限额拒过 · 每次上游报错算一次（含回探）${u.quota.total ? ` · 共 ${fmtInt(u.quota.total)} 次` : ''} · 悬停或点击看报错原文 · 小条 = 过去各小时各几次（最右是当前小时）</span></h3>${quotaList()}</section>`,
     recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${fltRecent}
-<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="会话摘要 = 会话 ID（请求头 x-claude-code-session-id）的 sha256 前 12 位，和“会话”tab 里的是同一个；后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="会话摘要 = 会话 ID（请求头 x-claude-code-session-id）的 sha256 前 12 位，和“会话”tab 里的是同一个；后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">速率</th><th class="n" title="端到端真实速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">真实速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
     groups: `<h2>分组负载<span>各上游独立轮询 · 占比按站内权重计算 · × 数字为当前并发 · 悬停中转分组查看模型清单</span></h2>
 <div class="wrap"><table class="tg"><tr>${upstreams.length > 1 ? "<th>上游</th>" : ""}<th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n" title="最近 ${d.recentMax} 条记录里这个组的调用数">最近调用</th><th>key（序号 · 末 4 位）· 中转分组</th><th>状态</th></tr>${gRows}</table></div>`,
   };
