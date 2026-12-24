@@ -423,7 +423,7 @@ export class StreamBody {
 // ---- 动态并发控制（压榨基准+超发 / 小体超发保队头 / 稳态公平排队 23c / 重试保位，2026-12-24b）----
 // 没撞过并发限流的模型 limit === Infinity，归零即删出 gates（零稳态开销）；
 // 压榨模式（adaptive）：把探测到的基准上限 limit 与实际放行上限 effectiveLimit = limit + boost 拆开；
-//   · 饿态/恢复期（!(limit >= 2 && confirmed >= limit && boostConsecFails >= 1)）：允许 full boost，超发节流 0.8s→1.5s→2.5s（500ms 内合并）；
+//   · 饿态/恢复期（!(limit >= 2 && confirmed >= limit && boostConsecFails >= 1)）：允许 full boost，超发节流 0.8s→1.5s→2.5s→4s（500ms 内合并）；
 //   · 饱和态（limit >= 2 && confirmed >= limit && boostConsecFails >= 1）：超发并发封顶 1 个探针，节流 2s→4s→6s；
 //   · 超发挑队跳过公平队头并优先选最小请求体（bodyBytes），避免大请求反复被踢去上传必败 403；单人大请求在饱和态也不踢去超发；
 //   · 超发槽位撞 403（且 otherInFlight >= limit）不压低基准、仅短节流，基准槽仍 0ms 放行；otherInFlight < limit 时回落基准保护/缩容；
@@ -432,7 +432,7 @@ export class StreamBody {
 // 稳态模式（smooth = 23c）：boost=0、fair=true、timerProbe=true、15s/60s/300s、无毛刺保护与自动回弹；
 // 排队超时返回短 Retry-After（默认 ≤5s），并保留会话原排队 t0 信用供重连保位，避免客户端停下。
 export class AdaptiveConcurrency {
-  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 8000, maxProbeMs = 30000, idleResetMs = 120000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true, boost = 0, boostPacesMs = [800, 1500, 2500], boostSatPacesMs = [2000, 4000, 6000], boostLargeBytes = 512 * 1024, spikePauseMs = 500, boostCoalesceMs = 500, spikeGuard = false, spikeWindowMs = 10000, autoRecover = false } = {}) {
+  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 8000, maxProbeMs = 30000, idleResetMs = 120000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true, boost = 0, boostPacesMs = [800, 1500, 2500, 4000], boostSatPacesMs = [2000, 4000, 6000], boostLargeBytes = 512 * 1024, spikePauseMs = 500, boostCoalesceMs = 500, spikeGuard = false, spikeWindowMs = 10000, autoRecover = false } = {}) {
     this.now = now; this.log = log;
     this._defaultBaseProbeMs = baseProbeMs; this._defaultMaxProbeMs = maxProbeMs; this._defaultIdleResetMs = idleResetMs;
     this._defaultBoost = Math.max(0, Math.min(16, Number(boost) || 0));
@@ -442,7 +442,7 @@ export class AdaptiveConcurrency {
     this.fair = !!fair; this.timerProbe = !!timerProbe;
     this.mode = 'adaptive';
     this.boost = this._defaultBoost;
-    this.boostPacesMs = Array.isArray(boostPacesMs) && boostPacesMs.length ? boostPacesMs : [800, 1500, 2500];
+    this.boostPacesMs = Array.isArray(boostPacesMs) && boostPacesMs.length ? boostPacesMs : [800, 1500, 2500, 4000];
     this.boostSatPacesMs = Array.isArray(boostSatPacesMs) && boostSatPacesMs.length ? boostSatPacesMs : [2000, 4000, 6000];
     this.boostLargeBytes = Math.max(0, Number(boostLargeBytes) || 512 * 1024);
     this.spikePauseMs = Math.max(20, Number(spikePauseMs) || 500);

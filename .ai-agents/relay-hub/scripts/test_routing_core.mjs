@@ -704,6 +704,12 @@ try {
   eq(u.series.map(s => [s.group, s.calls]), [['a', 2]], 'F4b 按组的调用数（只算 2xx 开始应答的）');
   eq([u.failed, u.byProviderModel], [1, [{ provider: 'new-api', model: GLM, calls: 2, cost: 0.02, unpriced: 0 }]], 'F4c 没成功的调用记在 failed；归属是"实际应答的 provider × 模型"');
   eq(u.models.map(m => [m.model, m.calls, m.tokens.output]), [[GLM, 2, big]], 'F4d 模型合计与 token 一致');
+  {
+    const tReal = new TE.Telemetry({ now: () => S1, primaryName: 'new-api' });
+    tReal.noteRequest(rec({ ms: 500, gen: 200, tokens: { read: 0, create: 0, input: 10, output: 100 } }));
+    const uReal = tReal.usageData(S1, ctx);
+    eq([uReal.tps, uReal.tpsOut, uReal.tpsMs, uReal.models[0].tps, uReal.models[0].tpsMs], [200, 100, 500, 200, 500], 'F4e usageData 速率按端到端总耗时 rec.ms 计算（实际速率，而非 rec.gen）');
+  }
   tel.noteAttempt({ attempts: 2, failures: { concurrent: 1, 'model-quota': 1 }, switched: true, outcome: 'complete', afterSwitch: true, cacheHit: true });
   tel.noteAttempt({ attempts: 1, failures: {}, outcome: 'incomplete' });
   tel.noteAttempt({ attempts: 1, failures: { timeout: 1 }, outcome: 'error' });
@@ -839,7 +845,7 @@ try {
   // ================= H ConfigStore =================
   console.log('=== H ConfigStore ===');
   const def = CS.validateConfig({});
-  eq([def.model_switch_policy, def.key_pick, def.night_opencode_enabled, def.night_switch_grace_seconds, def.session_max, def.session_ttl_minutes], ['aggressive', 'session-sticky', true, 300, 100, 4320], 'H1 默认值：策略 aggressive、key_pick session-sticky、夜间开 300s 宽限、会话 100（22b 起，此前 10000）/ 4320 分钟（3 天）');
+  eq([def.model_switch_policy, def.key_pick, def.night_opencode_enabled, def.night_switch_grace_seconds, def.session_max, def.session_ttl_minutes, def.recent_page_count], ['aggressive', 'session-sticky', true, 300, 50, 4320, 40], 'H1 默认值：策略 aggressive、key_pick session-sticky、夜间开 300s 宽限、会话 50（24c 起，此前 100）/ 4320 分钟（3 天）、调用记录 40');
   eq([def.concurrent_limit_mode, def.adaptive_queue_timeout_s, def.adaptive_concurrency_boost], ['adaptive', 90, 2], 'H1c 并发限流默认值：concurrent_limit_mode = adaptive、adaptive_queue_timeout_s = 90、adaptive_concurrency_boost = 2');
   eq([def.max_request_bytes, def.max_buffered_bytes, def.max_queued, def.queue_timeout_ms, def.upload_idle_timeout_ms, def.retry_budget_ms, def.max_attempts, def.persist_interval_s], [64 * 1024 * 1024, 512 * 1024 * 1024, 128, 120000, 120000, 120000, 12, 300], 'H1b 资源 / 重试默认值：64MiB / 512MiB / 128 / 120s / 120s / 120s / 12 次 / 300s');
   const rnd = CS.validateConfig({ key_pick: 'random' });
@@ -879,6 +885,16 @@ try {
   ];
   for (const [cc, re, what] of cfgErrs) throws(() => CS.validateConfig(cc), re, what);
   eq([CS.validateConfig({ concurrent_limit_mode: 'legacy', adaptive_queue_timeout_s: 30 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'smooth', adaptive_queue_timeout_s: 60 }).concurrent_limit_mode, CS.validateConfig({ concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 30 }).adaptive_queue_timeout_s, CS.validateConfig({ adaptive_concurrency_boost: 0 }).adaptive_concurrency_boost, CS.validateConfig({ adaptive_concurrency_boost: 16 }).adaptive_concurrency_boost], ['legacy', 'smooth', 30, 0, 16], 'H4v concurrent_limit_mode = legacy/smooth/adaptive、adaptive_queue_timeout_s 与 adaptive_concurrency_boost（0/16）校验通过');
+  eq(CS.validateConfig({ primary_models: ['kimi-k3.2-flash', 'Kimi-K3.2-Flash', ' glm-5.4 ', 'MiniMax-M3.1-Flash'] }).primary_models, ['kimi-k3.2-flash', 'glm-5.4', 'MiniMax-M3.1-Flash'], 'H4z primary_models 按归一去重保留首次大小写');
+  throws(() => CS.validateConfig({ primary_models: 'glm-5.4' }), /primary_models/, 'H4z2 非数组 primary_models 拒绝');
+  throws(() => CS.validateConfig({ primary_models: ['bad model'] }), /primary_models/, 'H4z3 含空白 primary_models 拒绝');
+  const k32Cap = MR.CAPABILITIES['kimi-k3.2-flash']?.['new-api'];
+  const k32Sw = MR.validateSwitch({
+    to: { logicalModel: 'kimi-k3.2-flash', providerId: 'new-api', caps: k32Cap },
+    from: { logicalModel: GLM, providerId: 'new-api', caps: MR.CAPABILITIES[GLM]['new-api'] },
+    policy: 'aggressive', forced: false, midLoop: false, estimate: 100000, maxTokens: 4096, needs: { tools: true },
+  });
+  eq([k32Cap?.context_window, k32Cap?.max_output_tokens, k32Cap?.thinking, k32Cap?.vision, k32Cap?.tool_use, k32Sw.ok], [1048576, 1048576, 'forced', true, true, true], 'A_k32 CAPABILITIES 含 kimi-k3.2-flash 且安全点从 glm-5.4 切回通过硬校验');
   const fb2 = CS.validateConfig({ fallbacks: { 'GLM-5.4': 'kimi-k3', 'kimi-k3': ['glm-5.4'], 'MiniMax-M3.1-Flash': ['glm-5.3-flash'] } });
   eq([fb2.fallbacks['glm-5.4'], fb2.fallbacks['kimi-k3'], fb2.fallbacks['minimax-m3.1-flash'], fb2.warnings.length], [['kimi-k3'], ['glm-5.4'], ['glm-5.3-flash'], 0], 'H4n4 双向兜底（glm-5.4 ↔ kimi-k3）合法：2026-12-17c 起不再当成环；值保留上游那边的写法');
   eq(Object.keys(CS.validateConfig({ fallbacks: {} }).fallbacks), [], 'H4n5 fallbacks 里不写 minimax-m4 = 它没有兜底链（模型本身照常能请求、照常换 key）');
@@ -1376,9 +1392,11 @@ try {
       const hb2 = await adL.acquire(KL2, null); const hbl2 = adL.releaseOnLimit(KL2, { boosted: hb2.boosted });
       ft += 1800;
       const hb3 = await adL.acquire(KL2, null); const hbl3 = adL.releaseOnLimit(KL2, { boosted: hb3.boosted });
-      // 拉升到 limit=2 且 confirmed=2（先释放前面 hb1–hb3 共用的基准占位）
+      ft += 2800;
+      const hb4 = await adL.acquire(KL2, null); const hbl4 = adL.releaseOnLimit(KL2, { boosted: hb4.boosted });
+      // 拉升到 limit=2 且 confirmed=2（先释放前面 hb1–hb4 共用的基准占位）
       adL.release(KL2);
-      ft += 3000;
+      ft += 4500;
       const g2 = adL._getOrCreate(KL2);
       g2.boostConsecFails = 0; g2.lastBoostLimitAt = 0; g2.boostPauseUntil = 0;
       const s2a = await adL.acquire(KL2, null);
@@ -1392,9 +1410,9 @@ try {
       const sb2 = await adL.acquire(KL2, null); const sbl2 = adL.releaseOnLimit(KL2, { boosted: sb2.boosted }); // #2 -> 4000ms
       ft += 4500;
       const sb3 = await adL.acquire(KL2, null); const sbl3 = adL.releaseOnLimit(KL2, { boosted: sb3.boosted }); // #3 -> 6000ms
-      eq([[hbl1.paceMs, hbl2.paceMs, hbl3.paceMs], [sbl1.paceMs, sbl2.paceMs, sbl3.paceMs], satCapAfter1, adL.effectiveLimitOf(KL2)],
-        [[800, 1500, 2500], [2000, 4000, 6000], 3, 4],
-        'AC17b 双态节流与封顶：饿态 0.8/1.5/2.5s；饱和态（limit=2, confirmed=2, fails≥1）封顶 limit+1=3（effectiveLimit 仍为 4）且节流 2/4/6s');
+      eq([[hbl1.paceMs, hbl2.paceMs, hbl3.paceMs, hbl4.paceMs], [sbl1.paceMs, sbl2.paceMs, sbl3.paceMs], satCapAfter1, adL.effectiveLimitOf(KL2)],
+        [[800, 1500, 2500, 4000], [2000, 4000, 6000], 3, 4],
+        'AC17b 双态节流与封顶：饿态 0.8/1.5/2.5/4s；饱和态（limit=2, confirmed=2, fails≥1）封顶 limit+1=3（effectiveLimit 仍为 4）且节流 2/4/6s');
       adL.release(KL2, { confirmed: true }); adL.release(KL2, { confirmed: true });
       adL.gates.delete(KL2);
 
@@ -1470,7 +1488,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-24b', '2026-12-24b'], 'J2b buildOf 从入口读出当前版本号（2026-12-24b）');
+  eq([buildOf(), buildIdEntry], ['2026-12-24c', '2026-12-24c'], 'J2b buildOf 从入口读出当前版本号（2026-12-24c）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

@@ -14,7 +14,7 @@ export const DEFAULTS = Object.freeze({
   claude_session_routing: false, claude_session_force: true, claude_session_idle_minutes: 10,
   key_pick: 'session-sticky', key_hold_seconds: 300,             // 组内选 key 的策略；sticky 的保持时长
   concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 90, adaptive_concurrency_boost: 2,   // 2026-12-24a：New API 并发限流模式（adaptive=压榨公平动态并发 / smooth=稳态少错 23c / legacy=传统换 key 退避）；单次排队上限（秒）；压榨超发槽位（0–16）
-  session_max: 100, session_ttl_minutes: 4320,                   // 路由里的会话最多留多少个（2026-12-22b 起默认 100，此前 10000）、多久没活动算过期（默认 4320 分钟 = 3 天；和 recent_page_count 无关）
+  session_max: 50, session_ttl_minutes: 4320, recent_page_count: 40, // 路由里的会话最多留多少个（2026-12-24c 起默认 50）、多久没活动算过期（默认 4320 分钟 = 3 天）；最近调用记录默认 40 条（与 session_max 无关）
   model_switch_policy: 'aggressive',                             // strict / compatible / aggressive
   max_request_bytes: 64 * 1024 * 1024, max_buffered_bytes: 512 * 1024 * 1024,   // 单个请求体上限；全局留住的 Buffer 预算（请求体、改写副本、gzip 副本都算）
   max_queued: 128, queue_timeout_ms: 120000, upload_idle_timeout_ms: 120000,   // 每个上游的排队上限、排队超时、上传无进展超时（只管上传阶段，不管 SSE）
@@ -112,7 +112,7 @@ export function validateGoFreeConfig(raw) {
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled']);
 const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。upstream / port / host / max_concurrent / model_upstreams / model_providers 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free'];
 const KNOWN = new Set([...Object.keys(DEFAULTS), ...BOOL_KEYS, ...NUM_KEYS, ...HOT_KEYS, 'host', 'upstream', 'log_file', 'model_upstreams', 'model_providers']);   // model_upstreams / model_providers 是启动时读取的结构性配置，由入口的 checkModelUpstreams 查
@@ -229,9 +229,24 @@ export function validateConfig(c) {
   n.fallback_force = c.fallback_force === undefined || c.fallback_force === null ? [] : (Array.isArray(c.fallback_force) ? c.fallback_force : [c.fallback_force]).map(x => String(x).trim().toLowerCase());
   if (n.fallback_force.some(x => !x || isFreeAlias(x))) throw Error('invalid fallback_force');
   n.go_free = validateGoFreeConfig(c.go_free);
+  if (c.primary_models !== undefined && c.primary_models !== null) {
+    if (!Array.isArray(c.primary_models)) throw Error('invalid primary_models（要是由模型名组成的数组）');
+    const seenPm = new Set(), pm = [];
+    for (let i = 0; i < c.primary_models.length; i++) {
+      const raw = c.primary_models[i];
+      if (typeof raw !== 'string') throw Error(`invalid primary_models[${i}]（要是模型名字符串）`);
+      const s = raw.trim();
+      if (!s || s.length > 120 || /[\s"\\\x00-\x1f\x7f]/.test(s)) throw Error(`invalid primary_models[${i}]（模型名不合法）`);
+      const key = fbName(s);
+      if (!seenPm.has(key)) { seenPm.add(key); pm.push(s); }
+    }
+    n.primary_models = pm;
+  } else {
+    n.primary_models = [];
+  }
   // ---- 查询页面 / 落盘 ----
   int('recent_refresh_s', DEFAULTS.recent_refresh_s, 3, 300, '3 ~ 300 的整数');
-  { const v = Number(c.recent_page_count ?? 20); if (!Number.isFinite(v) || v <= 0) throw Error('invalid recent_page_count'); n.recent_page_count = Math.min(Math.floor(v), 500); }
+  { const v = Number(c.recent_page_count ?? DEFAULTS.recent_page_count); if (!Number.isFinite(v) || v <= 0) throw Error('invalid recent_page_count'); n.recent_page_count = Math.min(Math.floor(v), 500); }
   n.recent_page_user = String(c.recent_page_user ?? '').trim(); n.recent_page_pass_sha256 = String(c.recent_page_pass_sha256 ?? '').trim().toLowerCase();
   if (n.recent_page_pass_sha256 && !/^[0-9a-f]{64}$/.test(n.recent_page_pass_sha256)) throw Error('invalid recent_page_pass_sha256（要是 sha256("用户名:口令") 的 64 位十六进制）');
   n.persist_file = typeof c.persist_file === 'string' && c.persist_file.trim() ? path.resolve(c.persist_file.trim()) : '';

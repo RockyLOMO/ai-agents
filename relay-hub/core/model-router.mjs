@@ -93,6 +93,7 @@ export const CAPABILITIES = {
   // usage = input-includes-cache：这个 provider × 模型的 input_tokens 把缓存读也算了进去（线上实测：真实中转对 kimi-k3 的流，input_tokens 报得和 cache_read_input_tokens 一样大；
   // 16h 及以前对的所有模型按"相等"猜，2026-12-17 起只对有这个依据的条目这样归一，别的按 Anthropic 的口径。别的模型也见到了就在 model_capabilities 里标上）
   'kimi-k3': { 'new-api': A(DOC('https://platform.moonshot.ai/docs/api/models-overview', { context_window: 1048576, max_output_tokens: 1048576, thinking: 'forced', vision: true, tool_use: true, usage: 'input-includes-cache' })) },
+  'kimi-k3.2-flash': { 'new-api': A(DOC('https://platform.moonshot.ai/docs/api/models-overview', { context_window: 1048576, max_output_tokens: 1048576, thinking: 'forced', vision: true, tool_use: true })) },
   'minimax-m3.1-flash': { 'new-api': A(DOC('https://platform.minimax.io/docs/guides/text-generation', { context_window: 1000000, max_output_tokens: 524288, thinking: 'forced', vision: true, tool_use: true })) },
 };
 export const CAP_FIELDS = ['wire_model', 'context_window', 'max_output_tokens', 'thinking', 'vision', 'tool_use', 'parallel_tool_use', 'tool_reference', 'count_tokens', 'history_compat_group', 'midloop_verified', 'mcp_tool_use_history', 'usage', 'source', 'at'];

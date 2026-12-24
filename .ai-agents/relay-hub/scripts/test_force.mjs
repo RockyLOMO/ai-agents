@@ -151,7 +151,7 @@ try {
   const c0 = await call(S1);
   check('1a 没强制：Flash 请求照旧走 OpenCode', c0.status === 200 && c0.sent.length === 1 && c0.sent[0].site === 'opencode' && c0.sent[0].model === flash && c0.sent[0].auth === 'Bearer alternate-1234', json(c0.sent));
   const j1 = await state(), h0 = await health();
-  check('1b JSON：这个会话没有 force；forceModels 依次是 DeepSeek → OpenCode、glm-5.4 → New API（兜底 kimi-k3，按 minimax-m4 那条链推导）、kimi-k3 → New API（兜底 glm-5.4）、不再提供 minimax-m4', !!sessionOf(j1, S1) && !sessionOf(j1, S1).force && Array.isArray(fm) && fm[0].model === flash && fm[0].via === 'opencode' && fm[0].chain.length === 0 && fm[1].model === glm && fm[1].via === 'new-api' && json(fm[1].chain) === json([kimi]) && fm[2].model === kimi && json(fm[2].chain) === json([glm]) && !fm.some(x => x.model === m4), json(fm.slice(0, 4)));
+  check('1b JSON：这个会话没有 force；forceModels 依次含 DeepSeek → OpenCode、glm-5.4 → New API（兜底 kimi-k3，按 minimax-m4 那条链推导）、MiniMax-M3.1-Flash、kimi-k3 → New API（兜底 glm-5.4）、不再提供 minimax-m4', !!sessionOf(j1, S1) && !sessionOf(j1, S1).force && Array.isArray(fm) && fm[0].model === flash && fm[0].via === 'opencode' && fm[0].chain.length === 0 && fm[1].model === glm && fm[1].via === 'new-api' && json(fm[1].chain) === json([kimi]) && fm[2].model === 'minimax-m3.1-flash' && fm[3].model === kimi && json(fm[3].chain) === json([glm]) && !fm.some(x => x.model === m4), json(fm.slice(0, 4)));
   check('1c 其余请求的兜底链没变：健康检查里的 fallbacks 还是配置里写的那三条', Object.keys(h0.fallbacks).sort().join(',') === 'kimi-k2.6,kimi-k3,minimax-m4' && h0.sessionRouting.forced === 0 && h0.sessionRouting.force === true, json(h0.fallbacks));
   const h1 = await html('sessions');
   check('1d 「会话」tab：13 列，最后一列表头「强制模型」（带说明），每行一个下拉框、默认「跟随规则」+ 可选的模型；表下面有一段"强制后各走哪里"', (h1.match(/<th[ >]/g) || []).length === 13 && h1.includes('<th title="给这个会话指定模型（2026-12-16f）') && h1.includes('>强制模型</th>') && h1.includes(`<select class="fm" data-sid="${sid(S1)}"`) && h1.includes('<option value="">跟随规则</option>') && h1.includes('<option value="glm-5.4">New API · glm-5.4</option>') && h1.includes('<option value="deepseek-v4.1-flash">OpenCode · deepseek-v4.1-flash</option>') && h1.includes('<details class="fr"><summary>') && h1.includes('<b>glm-5.4</b> → New API，兜底 kimi-k3') && h1.includes('<b>deepseek-v4.1-flash</b> → OpenCode；'));
@@ -476,7 +476,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24b'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24c'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -632,6 +632,20 @@ try {
   check('15j 惰性 nextCandidate()：预算与次数充足时 2 次 403 并发重试后成功 200，且日志不含“跨模型校验没有通过”刷屏',
     c15j.status === 200 && c15j.sent.length === 3 && !log15j.includes('跨模型校验没有通过'),
     `status=${c15j.status} sends=${c15j.sent.length} crossLog=${log15j.includes('跨模型校验没有通过')}`);
+
+  // 15k：24c primary_models —— 热加载配置后 forceModels 里 new-api 只列配置的 4 个模型，opencode 不受影响，直连其他模型照常透传
+  await reload({ primary_models: ['kimi-k3.2-flash', glm, 'MiniMax-M3.1-Flash', 'glm-5.3-flash'] }, async () => {
+    const na = ((await state()).forceModels || []).filter(m => m.via === 'new-api').map(m => m.model).sort();
+    return na.join(',') === 'glm-5.3-flash,glm-5.4,kimi-k3.2-flash,minimax-m3.1-flash';
+  });
+  const fm15k = (await state()).forceModels || [];
+  const na15k = fm15k.filter(m => m.via === 'new-api').map(m => m.model).sort();
+  const oc15k = fm15k.filter(m => m.via === 'opencode').map(m => m.model);
+  const pass15k = await call(randomUUID(), kimi);
+  await reload({ primary_models: [] }, async () => ((await state()).forceModels || []).some(m => m.model === kimi));
+  check('15k primary_models 精简清单：new-api 只列配置的 4 个模型（不含 kimi-k3/kimi-k2.6/minimax-m4），opencode 保留，直连其他模型照常 200 透传',
+    na15k.join(',') === 'glm-5.3-flash,glm-5.4,kimi-k3.2-flash,minimax-m3.1-flash' && oc15k.includes(flash) && pass15k.status === 200,
+    `newApi=${na15k.join(',')} opencode=${oc15k.join(',')} directStatus=${pass15k.status}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

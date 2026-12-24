@@ -32,7 +32,7 @@ export class Telemetry {
   // redact = 脱敏函数（从文件读回来的文字也再过一遍，防的是文件被手工改过）
   constructor({ now = () => Date.now(), redact = s => String(s ?? ''), primaryName = 'new-api' } = {}) {
     this.now = now; this.redact = redact; this.primaryName = primaryName;
-    this.RECENT = []; this.recentMax = 20; this.dirty = false; this.touched = false;   // touched = 这一次启动以来记过东西（不清零）：刚打开落盘时手里有没有要写的新文件
+    this.RECENT = []; this.recentMax = 40; this.dirty = false; this.touched = false;   // touched = 这一次启动以来记过东西（不清零）：刚打开落盘时手里有没有要写的新文件
     this.useTick = new Int32Array(USE_N);                 // 每个槽位现在是哪个桶（本地时间，1970 年以来的第几个 10 分钟）；0 = 空的
     this.useFail = new Int32Array(USE_N);                 // 没成功的调用（上游没给出 2xx），不计入任何组
     this.useByUpstream = new Map(); this.useBy = new Map();   // 组名 → Int32Array(USE_N)（主上游的组不带前缀，其余是"上游/组"）
@@ -86,14 +86,14 @@ export class Telemetry {
           price[0][s] += nano; price[1][s]++;
         }
       }
-      if (rec.tokens) this.noteTokens(model, rec.tokens, s, rec.gen);
+      if (rec.tokens) this.noteTokens(model, rec.tokens, s, rec.ms);
     } catch { /* ignore */ }
   }
-  // tok = 归一后的四项；gen = 流式生成耗时(ms)，≥ 50ms 才计入模型平均输出速率（免被非流式 prefill 拉低）
-  noteTokens(model, tok, s, gen) {
+  // tok = 归一后的四项；ms = 端到端总耗时(ms，含排队/限流重试/上传与首字节等待)，≥ 50ms 才计入模型平均实际速率
+  noteTokens(model, tok, s, ms) {
     const a = this.useTok.get(model) || this.useTok.set(model, ring(Float64Array)).get(model);
     a[0][s] += tok.read; a[1][s] += tok.create; a[2][s] += tok.input; a[3][s] += tok.output;
-    if (gen >= 50 && tok.output > 0) { a[4][s] += tok.output; a[5][s] += gen; }
+    if (ms >= 50 && tok.output > 0) { a[4][s] += tok.output; a[5][s] += ms; }
   }
   // ---- attempt 层面的汇总：一次请求结束时，入口把这次请求里每一次真正发往上游的尝试的结果汇总交过来（只累加，不保留逐条历史）----
   //   attempts = 一共发了几次（含换 key / 换模型 / 退避重试）；failures = { 失败分类: 次数 }；switched = 有没有换过 key / 模型；

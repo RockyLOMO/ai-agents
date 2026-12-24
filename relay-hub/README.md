@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24c 补 kimi-k3.2-flash 能力表 + 4 模型过滤 + API/实际速率 + 40/50 上限 + 饿态超发续命
+
+- **改了什么（保持 9 个 core 模块与 DAG、不改 `ROUTING_KEYS` 27 项）**：
+  - `core/model-router.mjs`：`CAPABILITIES` 补齐 `kimi-k3.2-flash@new-api`（`context_window: 1048576`、`max_output_tokens: 1048576`、`thinking: 'forced'`、`vision: true`、`tool_use: true`、`usage: 'anthropic'`），修复 `glm-5.4 → kimi-k3.2-flash` 安全点切回触发 `400 跨模型被拒：unknown`；保留旧 `kimi-k3` 供历史 mock 回归。
+  - `core/config-store.mjs`：`DEFAULTS.recent_page_count = 40`、`DEFAULTS.session_max = 50`；新增热加载项 **`primary_models`**（`HOT_KEYS`，校验为有效模型名数组并按 `fbName` 去重，默认 `[]`）；`recent_page_count` 回退值同步为 `DEFAULTS.recent_page_count`。
+  - `core/telemetry.mjs`：`recentMax = 40`；`noteRequest` 向 `noteTokens` 传总耗时 `rec.ms`（原 `rec.gen`），使 **用量 tab** 平均速率按 **实际速率** 加权计算。
+  - `core/transport.mjs`：饿态超发节流 `boostPacesMs` 扩展为 `[800, 1500, 2500, 4000]`。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24c'`、`RECENT_MAX = 40`、`forceModelList()` 按 `PRIMARY_MODELS` 播种并过滤 `new-api` 下拉列表（直发其它模型仍照常透传）、`deny()` 在 `tr.upstream` 为空时补填、`allowBoost` 预留线由 `maxAttempts - sends > 2` 放宽到 `> 1`（消除 24b 线上第 10 次重试后的 27.3s 死等）、`MODEL_COLORS` 将 `kimi-k3` 换为 `kimi-k3.2-flash`；**调用 tab** 表头改为 **`API速率` / `实际速率`**，**用量 tab** 表头改为 **`实际速率`**。
+- **版本 / 快照**：`BUILD = '2026-12-24c'`，入口 SHA-256 前 16 位 `65C02A29A509CA5C`，快照 `builds\relay-retry-proxy.2026-12-24c\`（保留 `24b` / `24a` / `23c` / `23b` / `23a` 快照未改）。
 
 ## 2026-12-24b 压缩等待与 TTFB + 调用 tab「真实速率」列
 

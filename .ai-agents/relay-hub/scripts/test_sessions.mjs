@@ -190,11 +190,11 @@ try {
   const sessionsPage = async () => (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
   const setCfg = async patch => {                        // 改配置文件、等热加载生效（上限 / 过期 / 最近条数都按新值报出来了才算）
     sb.write('relay-proxy.config.json', { ...config, ...patch });
-    const want = { max: patch.session_max ?? 100, ttl: patch.session_ttl_minutes ?? 4320, recent: patch.recent_page_count ?? 20 };
+    const want = { max: patch.session_max ?? 50, ttl: patch.session_ttl_minutes ?? 4320, recent: patch.recent_page_count ?? 40 };
     for (let i = 0; i < 75; i++) { const x = await health(relay); if (x.sessions.max === want.max && x.sessions.ttlMinutes === want.ttl && x.recent.max === want.recent) return x; await delay(80); }
     throw Error('hot reload timeout ' + JSON.stringify(patch));
   };
-  assert.deepEqual([await ids().then(a => a.length), (await health(relay)).sessions.max, (await health(relay)).sessions.ttlMinutes], [2, 100, 4320], '默认：上限 100、3 天过期（16h 里上限跟着 recent_page_count = 20）');
+  assert.deepEqual([await ids().then(a => a.length), (await health(relay)).sessions.max, (await health(relay)).sessions.ttlMinutes], [2, 50, 4320], '默认：上限 50、3 天过期（16h 里上限跟着 recent_page_count = 20）');
   await setCfg({ session_max: 30 });
   for (let i = 0; i < 40; i++) await call(randomUUID(), glm);                       // 攒到超过 30 个
   let kept = await ids();
@@ -218,7 +218,7 @@ try {
   const freshA = randomUUID(), freshB = randomUUID(); await call(freshA, glm); await call(freshB, glm);
   await setCfg({ session_ttl_minutes: 1 });                                          // 过期时间调成 1 分钟：热加载时立刻扫一遍，09:05 及之前的都过期
   assert.deepEqual(await ids(), [sha12(freshB), sha12(freshA), f12], '过期的淘汰了（新的在前），强制了模型的不过期');
-  assert.ok((await sessionsPage()).includes('共 3 个（上限 100'), '上限恢复成默认 100 以后标题跟着变');
+  assert.ok((await sessionsPage()).includes('共 3 个（上限 50'), '上限恢复成默认 50 以后标题跟着变');
   await call(oldest, flash, { messages: old });                                      // 被淘汰的会话再来：绑定没了，带历史的请求不算新会话（工具循环中也不会被切走）→ 走 Flash
   await call(oldest, flash, { messages: done });                                     // 到了安全点也不切：没有绑定的会话只在"新会话"时才分到 GLM
   await testCountBindings(assert.deepEqual);

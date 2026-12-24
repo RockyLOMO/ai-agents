@@ -220,6 +220,13 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-24c（new-api 精简 4 模型 + 补齐 kimi-k3.2-flash 能力表 + API速率/实际速率改名 + 用量按实际速率 + 默认上限 40/50 + 日志优化）：
+//   ① core/model-router.mjs：内置 CAPABILITIES 补齐 kimi-k3.2-flash@new-api（修复安全点切回报 400 跨模型被拒：unknown）；
+//   ② core/config-store.mjs + 入口：新增热加载 primary_models（可选，默认 []；配置后强制模型下拉与 forceModels 中 new-api 只列这些模型，直连其他模型照常透传）；
+//   ③ deny() 拒单前补填 tr.upstream；MODEL_COLORS 用 kimi-k3.2-flash 替换旧 kimi-k3；
+//   ④ 调用 tab 列名「速率 / 真实速率」→「API速率 / 实际速率」；core/telemetry.mjs noteRequest 改传 rec.ms，用量 tab 平均速率改按「实际速率」计算并改名；
+//   ⑤ 默认上限：recent_page_count 20 → 40、session_max 100 → 50；
+//   ⑥ 24b 线上 15 分钟日志压榨微调：饿态 boostPacesMs 扩至 [800, 1500, 2500, 4000]；allowBoost 保留次数由 >2 降为 >1（消除末次重试 27s 干等）。
 // 2026-12-24b（压缩等待与 TTFB：小体超发保队头 + 饱和单探针 + 修 boost 误判 + 惰性校验 + 排队预 gzip）：
 //   ① core/transport.mjs：超发挑队跳过公平队头并优先挑最小请求体（bodyBytes），避免大请求反复被踢去上传必败 403；单人大请求（>512 KiB）在饱和态也不踢去超发；
 //   ② 双态超发节流与封顶：饿态/恢复期维持 full boost、节流 0.8s→1.5s→2.5s；饱和态（limit≥2 且 confirmed≥limit 且连续超发失败≥1）封顶 1 个探针、节流 2s→4s→6s；
@@ -279,7 +286,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-24b';
+const BUILD = '2026-12-24c';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -443,7 +450,7 @@ function compile(c, reg = registryFor(c)) {
   return {
     generation: ++GEN, raw: n, warnings: n.warnings,
     routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes: peakRule ? peakRule.switch.idleMinutes ?? 0 : n.claude_session_idle_minutes, policy: n.model_switch_policy,
-    fallbacks: fb, chains, rules,
+    fallbacks: fb, chains, rules, PRIMARY_MODELS: n.primary_models || [], PRIMARY_MODEL_SET: new Set((n.primary_models || []).map(canon)),
     night,                                                   // { on, window, providers, model, graceMs, forceAfterSeconds, hm }：规则没启用时是旧字段那一份（给页面显示）+ on = false
     REFRESH_S: n.recent_refresh_s, RECENT_MAX: n.recent_page_count, RECENT_USER: n.recent_page_user, RECENT_HASH: n.recent_page_pass_sha256,
     SESSION_MAX: n.session_max, SESSION_TTL_MS: n.session_ttl_minutes * 60000,
@@ -495,7 +502,7 @@ let goFreePool = null;
 const nestedFreeStatusFn = b => goFreePool?.nestedFreeStatus(b);
 let SNAP = null;                                          // 此刻生效的配置快照（不可变；热加载整份替换，进行中的请求继续用它开始时那一份）
 let HOT = null;                                           // key 池每一步都要用的几个参数（指向当前快照里的值）
-let RECENT_MAX = 20, RECENT_USER = '', RECENT_HASH = '', REFRESH_S = 10;   // 页面拼 HTML 时直接读的几个值（和 SNAP 里的相同）
+let RECENT_MAX = 40, RECENT_USER = '', RECENT_HASH = '', REFRESH_S = 10;   // 页面拼 HTML 时直接读的几个值（和 SNAP 里的相同）
 const FLASH_PROVIDER = 'zhipu', FLASH_MODEL = 'glm-4-flash';
 function flashTarget() {
   if (!SNAP.goFree?.enabled || SNAP.goFree.deny?.some(id => canon(id) === FLASH_MODEL)) return null;
@@ -721,14 +728,15 @@ function forceModelList() {                               // 能强制成哪些�
   // 同一个归一名字有几种写法的各算一项（glm-5.4、glm-5.4[1m]），归一名字相同的挨着、不带后缀的在前。via = 这个模型走哪个 provider（配了几个的取第一个）
   const via = new Map(), names = new Map();               // names：原文 → 归一后的名字
   for (const [m, ids] of registry.byModel) via.set(m, ids[0]);
-  const add = raw => { const m = canon(raw); if (!m || !forceNameOk(raw) || m === OTHER || isFreeAlias(m) || goFreePool?.knownFreeIds?.has(m)) return; if (!via.has(m)) via.set(m, PRIMARY); if (!names.has(raw)) names.set(raw, m); };
+  const add = raw => { const m = canon(raw); if (!m || !forceNameOk(raw) || m === OTHER || isFreeAlias(m) || goFreePool?.knownFreeIds?.has(m)) return; const p = via.get(m) || PRIMARY; if (p === PRIMARY && SNAP.PRIMARY_MODEL_SET?.size > 0 && !SNAP.PRIMARY_MODEL_SET.has(m)) return; if (!via.has(m)) via.set(m, PRIMARY); if (!names.has(raw)) names.set(raw, m); };
+  if (SNAP.PRIMARY_MODELS?.length) SNAP.PRIMARY_MODELS.forEach(add);                                      // ⓪ 配置了 primary_models 时优先按配置顺序放入
   for (const d of upstreams) for (const k of d.pool.keysOpenNow()) for (const raw of k.models || []) add(raw);   // ① key 清单里读到的真实写法（没探测过的上游 = 配置里写的）
   for (const chain of Object.values(SNAP.fallbacks)) chain.forEach(add);                                      // ② 兜底链里写的
   seenNames.forEach(add);                                                                                // ③ 请求体里见过的
   for (const e of sessions.values()) if (e.force && e.force.as !== e.force.model) add(e.force.as);       // ④ 强制记录里的写法：和归一名字不同的，一定是当初从清单里选的真实写法（不然 forceAs 会把 glm-5.4[1m] 换成 glm-5.4）
   const known = new Set(names.values());
   for (const s of [...Object.keys(SNAP.fallbacks), ...primary.pool.knownSources, ...tele.useByModel.keys()]) if (!known.has(s)) { add(s); known.add(s); }   // ⑤ 只知道归一名字的：已经有真实写法的不重复列
-  const pref = ['deepseek-v4.1-flash', 'glm-5.4', 'kimi-k3', 'minimax-m3.1-flash'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
+  const pref = ['deepseek-v4.1-flash', 'kimi-k3.2-flash', 'glm-5.4', 'minimax-m3.1-flash', 'glm-5.3-flash', 'kimi-k3'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
   return [...names].map(([as, model]) => ({ model, as, via: via.get(model), chain: (Object.hasOwn(SNAP.chains, model) ? SNAP.chains[model] : []).slice() }))
     .sort((x, y) => rank(x.model) - rank(y.model) || x.model.localeCompare(y.model) || x.as.localeCompare(y.as));
 }
@@ -1099,6 +1107,7 @@ async function handle(clientReq, clientRes, rawBody) {
     return v;
   };
   const deny = v => {                                     // 跨模型被拒：明确的 400（不是瞬时错误，不该无限重试），说清楚原因和办法
+    if (!tr.upstream) tr.upstream = registry.providersOf(decision.intentModel)[0] || PRIMARY;
     const why = decision.nightApplied ? `夜间规则生效中（${nightLabel()}）：这段时间不调用 New API。` : '';
     const how = { history: '这一轮工具调用还没结束，而中途切换到别的模型没有验证过。请新开一个会话；或者等这一轮工具调用结束后再继续（到时会在安全点切换）。验证过之后可以在 model_capabilities 里给目标打开 midloop_verified / history_compat_group。',
       strict: '当前是 strict 模式：已建立的会话不在工具循环中跨模型。可以在设置里把 model_switch_policy 改成 compatible / aggressive，或者新开一个会话。',
@@ -1682,7 +1691,7 @@ async function handle(clientReq, clientRes, rawBody) {
         modelScopeKey = scopeNow;
         tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : '';
         const waitTimeout = round === 0 ? snap.CONC_QUEUE_TIMEOUT_MS : Math.max(0, Math.min(snap.CONC_QUEUE_TIMEOUT_MS, snap.retry.budgetMs - (Date.now() - t0)));
-        const allowBoost = snap.CONC_MODE === 'adaptive' && snap.CONC_BOOST > 0 && (snap.retry.maxAttempts - sends > 2);
+        const allowBoost = snap.CONC_MODE === 'adaptive' && snap.CONC_BOOST > 0 && (snap.retry.maxAttempts - sends > 1);
         let knownBytes = (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || Number(clientReq.headers['content-length']) || 0;
         const getBytes = () => (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || knownBytes;
         let preWarmCancelled = false;
@@ -2484,7 +2493,7 @@ function onRequestError(clientReq, clientRes, e) {        // 读请求体 / 排�
 // 亮度特意在 0.64–0.94 之间拉开档次：既是深色页面上的文字色，也靠亮度差把色相相近的颜色分开。
 const PALETTE = ['#e94287', '#eebe00', '#00e799', '#a2a8ff', '#00b6af', '#ffbff8', '#a264f6', '#dafe35', '#77ebff', '#008ff4', '#ff8b79', '#f877ef'];
 const GROUP_COLORS = { a: '#e94287', b: '#eebe00', c: '#00e799', d: '#a2a8ff', e: '#00b6af', f: '#ffbff8', g: '#a264f6', h: '#dafe35', i: '#77ebff', j: '#008ff4', k: '#ff8b79', l: '#f877ef' };   // 组名 → 颜色；表里没有的组名按哈希取主盘
-const MODEL_COLORS = { 'minimax-m3.1-flash': '#77ebff', 'glm-5.4': '#dafe35', 'glm-5.3-flash': '#00b6af', 'kimi-k3': '#f877ef' };   // 常用模型手工定（都取自主盘靠后的位置，不跟 a–d 撞色）；其它模型按哈希取主盘
+const MODEL_COLORS = { 'minimax-m3.1-flash': '#77ebff', 'glm-5.4': '#dafe35', 'glm-5.3-flash': '#00b6af', 'kimi-k3.2-flash': '#f877ef' };   // 常用模型手工定（都取自主盘靠后的位置，不跟 a–d 撞色）；其它模型按哈希取主盘
 const hashOf = s => { let h = 2166136261; for (const c of String(s ?? '')) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; return h; };
 const groupColor = g => GROUP_COLORS[g] || PALETTE[hashOf(g) % PALETTE.length];
 const modelColor = m => MODEL_COLORS[String(m ?? '').toLowerCase()] || PALETTE[hashOf(m) % PALETTE.length];
@@ -2947,7 +2956,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   for (const [k, n] of Object.entries(counts.keys)) if (/自带凭证$/.test(k)) { const row = k.replace(/自带凭证$/, OWN); gLive.set(row, (gLive.get(row) || '') + `<span class="lk"><span class="dim">自带凭证</span><span class="kn" title="当前并发">×${n}</span></span>`); }
   const uRows = u.series.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfSeries(s.group)}"></i></td><td>${s.group === OWN ? '自带凭证' : esc(s.group) + noteHtml(s.group)}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="lv">${gLive.get(s.group) || ''}</td><td class="n">${s.peak || ''}</td></tr>`).join('');
   const mColors = modelColorMap([...u.models.map(s => s.model).filter(m => m !== OTHER), ...u.quota.rows.map(r => r.model)]), colorOfModel = m => mColors.get(m) || '#8a93a6';   // 用量里有的模型在前（和 JSON 的 colors.models 一致），只有额度限制里才出现的模型在后，不会挤掉前者的颜色
-  const avgTpsCell = (tps, out, ms) => (tps ? `<td class="n" title="${esc(`流式输出 ${fmtInt(out)} token ÷ ${(ms / 1000).toFixed(1)}s = ${tps} tok/s`)}">${fmtTps(tps)}<span class="dim"> tok/s</span></td>` : '<td class="n"></td>');
+  const avgTpsCell = (tps, out, ms) => (tps ? `<td class="n" title="${esc(`总输出 ${fmtInt(out)} token ÷ ${(ms / 1000).toFixed(1)}s（总耗时，含等待/重试） = ${tps} tok/s`)}">${fmtTps(tps)}<span class="dim"> tok/s</span></td>` : '<td class="n"></td>');
   const mRows = u.models.map(s => `<tr><td class="swc"><i class="sl" style="background:${colorOfModel(s.model)}"></i></td><td>${s.model === OTHER ? '其他模型' : esc(s.model)}${s.state ? `<span class="ms ${s.state.startsWith('503') ? 'er' : 'fb'}">${esc(s.state)}</span>` : ''}</td><td class="n">${fmtInt(s.calls)}</td><td class="n">${fmtMoney(s)}</td><td class="n">${u.total ? pct(s.calls / u.total) : ''}</td><td class="n">${liveM.get(s.model) || ''}</td><td class="n">${s.fallbacks ? fmtInt(s.fallbacks) : ''}</td>${billCell(s.tokens, '近 24 小时')}${avgTpsCell(s.tps, s.tpsOut, s.tpsMs)}<td class="n">${s.peak || ''}</td></tr>`).join('');
   // extra = 多出来的表头（可以有好几列），sum = 合计行里对应这几列的内容（不给就是空格子）
   const legend = (what, rows, extra = '', sum = '') => { const n = (extra.match(/<th/g) || []).length; return `<table class="ut"><tr><th></th><th>${what}</th><th class="n">调用次数</th><th class="n">≈费用</th><th class="n">占比</th>${extra}<th class="n">峰值 / 10 分钟</th></tr>${rows || `<tr><td class="swc"></td><td colspan="${5 + n}" class="dim">还没有记录</td></tr>`}<tr class="sum"><td class="swc"></td><td>合计</td><td class="n">${fmtInt(u.total)}</td><td class="n">${fmtMoney(u)}</td><td class="n">${u.total ? '100%' : ''}</td>${sum || '<td class="n"></td>'.repeat(n)}<td class="n"></td></tr></table>`; };
@@ -2997,11 +3006,11 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     usage: `<h2>用量<span>每 10 分钟一个点 · New API $0.01/次 · OpenCode 按订阅标价 · 免费 $0${u.unpriced ? ' · * ' + fmtInt(u.unpriced) + ' 次未报价，未计入金额' : ''} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>
-<section class="u"><h3>按模型<span>每个模型一条线 · 记在实际应答的模型上 · "其中兜底" = 替别的模型接住的次数</span></h3>${usageChart(u, { series: u.models.map(s => ({ name: s.model, calls: s.calls })), of: (b, name) => b.m[name], colorOf: colorOfModel, nameOf: m => (m === OTHER ? '其他' : m), noteOf: (b, name) => { const ps = []; if (b.fb[name]) ps.push(`兜底 ${b.fb[name]}`); if (b.tps && b.tps[name]) ps.push(`${fmtTps(b.tps[name])} tok/s`); return ps.length ? `（${ps.join('，')}）` : ''; }, what: '每 10 分钟的成功调用次数，每个模型一条线' })}${legend('模型', mRows, `${liveTh('此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计')}<th class="n">其中兜底</th><th class="n" title="近 24 小时计费的 token 总数 = 输入（非缓存读 + 缓存读）+ 输出；悬停看明细。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="流式输出平均速率（tokens/s）：总流式输出 token ÷ 总生成耗时">速率</th>`, `${liveSum}<td class="n"></td>${u.tokens && billOf(u.tokens) ? billCell(u.tokens, '近 24 小时') : '<td class="n"></td>'}${avgTpsCell(u.tps, u.tpsOut, u.tpsMs)}`)}</section>
+<section class="u"><h3>按模型<span>每个模型一条线 · 记在实际应答的模型上 · "其中兜底" = 替别的模型接住的次数</span></h3>${usageChart(u, { series: u.models.map(s => ({ name: s.model, calls: s.calls })), of: (b, name) => b.m[name], colorOf: colorOfModel, nameOf: m => (m === OTHER ? '其他' : m), noteOf: (b, name) => { const ps = []; if (b.fb[name]) ps.push(`兜底 ${b.fb[name]}`); if (b.tps && b.tps[name]) ps.push(`${fmtTps(b.tps[name])} tok/s`); return ps.length ? `（${ps.join('，')}）` : ''; }, what: '每 10 分钟的成功调用次数，每个模型一条线' })}${legend('模型', mRows, `${liveTh('此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计')}<th class="n">其中兜底</th><th class="n" title="近 24 小时计费的 token 总数 = 输入（非缓存读 + 缓存读）+ 输出；悬停看明细。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="端到端平均实际速率（tokens/s）：总输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th>`, `${liveSum}<td class="n"></td>${u.tokens && billOf(u.tokens) ? billCell(u.tokens, '近 24 小时') : '<td class="n"></td>'}${avgTpsCell(u.tps, u.tpsOut, u.tpsMs)}`)}</section>
 </div>
 <section class="q"><h3>额度限制<span>哪个 key × 模型被额度 / 限额拒过 · 每次上游报错算一次（含回探）${u.quota.total ? ` · 共 ${fmtInt(u.quota.total)} 次` : ''} · 悬停或点击看报错原文 · 小条 = 过去各小时各几次（最右是当前小时）</span></h3>${quotaList()}</section>`,
     recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${fltRecent}
-<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="会话摘要 = 会话 ID（请求头 x-claude-code-session-id）的 sha256 前 12 位，和“会话”tab 里的是同一个；后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">速率</th><th class="n" title="端到端真实速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">真实速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="会话摘要 = 会话 ID（请求头 x-claude-code-session-id）的 sha256 前 12 位，和“会话”tab 里的是同一个；后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
     groups: `<h2>分组负载<span>各上游独立轮询 · 占比按站内权重计算 · × 数字为当前并发 · 悬停中转分组查看模型清单</span></h2>
 <div class="wrap"><table class="tg"><tr>${upstreams.length > 1 ? "<th>上游</th>" : ""}<th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n" title="最近 ${d.recentMax} 条记录里这个组的调用数">最近调用</th><th>key（序号 · 末 4 位）· 中转分组</th><th>状态</th></tr>${gRows}</table></div>`,
   };
