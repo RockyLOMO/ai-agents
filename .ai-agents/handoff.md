@@ -3,7 +3,15 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
-## 24e 并发触顶溢出兜底 + 全部设置热加载 + 模型兜底可视化 + 强制模型兜底开关（2026-12-24 14:47:51 起线上 = `2026-12-24e`）
+## 24f 看板精简美化：实时监控条 + 上游详情抽屉 + 设置 tab + 会话单行 + 手机端精简（2026-12-24 15:12:58 起线上 = `2026-12-24f`）
+
+- **线上当前代码 = `2026-12-24f`**（入口 SHA-256 前 16 位 `A65F66EA3DD32DE4`，pid `2568`，`2026-12-24T07:12:57.969Z` 启动，`SWITCH_END ok`、`GUARD ok: 2026-12-24f is up`）。回滚备份：`D:\relay-dashboard\backup-20261224-pre24e\`（退 `24e`）。快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-24f\`（10 个文件）。线上 `24e` 配置原样保留（`config.state = "ok"`、`concurrentOverflowFallback = true`、`concurrentOverflowIdleMinutes = 5`、`fallbacks` 两条、`recent = 40/40`、`sessions = 50/50`），远端日志 `ERRORS=0`。
+- **改了什么（仅改 `relay-hub/relay-retry-proxy.mjs` 展示层，`core/*.mjs` 未动）**：① 顶部新增 `.rt-strip` 实时监控条（在途/排队/活跃模型、动态并发压榨状态与 `触顶兜底(5m)`、OpenCode 官方额度、限额错总数、免费池摘要、会话分流/夜间规则胶囊）+ 可折叠 `#up_drawer` 上游详情与全宽 Go 免费模型表；② 右上 3 按钮合并为 `.acts` 分段图标工具栏；③ 「设置」改为独立 `?tab=settings` 双列 Bento 卡片页（吸顶分组导航 + 吸底保存栏，`overflow-x: clip`）；④ 「会话」tab 桌面端 14 列压缩为 **28px** 单行（三下拉同行对齐），「调用」tab 说明列单行省略；⑤ 手机端 `390px`/`320px` 零横向溢出。
+- **验证**：`PAGE_JS` 语法 + 本地 6 套聚焦测试全过（`routing_core` 716、`upstreams` PASS、`persist` 153、`sessions` 180、`force` 105、`settings` 139 含 1366/390/320）；线上 `test_live.mjs` **8/8**（`maxH=28`、`aligned=true`、手机端零溢出）、`verify_page.mjs 2026-12-24f` **45/47**（仅挂既有 `#7`/`#9` 401 失效 key），6 张实时截图已复核通过。
+- **未跑**：`test_ajax` / `test_go_free` / `test_keys` / `test_model_switch` / `test_perf.ps1` / `test_recent.ps1` / `test_release_routing.mjs` / `test_sticky` / `test_chain.ps1`，以及整项目检查 `run_all.ps1` / `tplcheck.mjs` / `guardtest.mjs` / `mirror_local.mjs`。明细见 [部署与回滚.md](relay-hub/部署与回滚.md) 和 [测试套件.md](relay-hub/测试套件.md)。
+- **备注**：线上截图显示重启后 Go 免费池探测 `iceman-contributor-free` 遇 `go-account-429` 导致暂显 `空池 0/41`（与本次 UI 改动无关，待额度恢复或手动刷新观察）；手机会话卡片左上角时间格仍有一个极小的左侧色条圆角细节，可按需微调。
+
+## 24e 并发触顶溢出兜底 + 全部设置热加载 + 模型兜底可视化 + 强制模型兜底开关（已由 24f 取代）
 
 - **线上当前代码 = `2026-12-24e`**（入口 SHA-256 前 16 位 `FEA22EB0D8E1823C`，pid `2440`，`2026-12-24T06:47:51.003Z` 启动，`SWITCH_END ok`、`GUARD ok: 2026-12-24e is up`）。回滚备份：`D:\relay-dashboard\backup-20261224-pre24d\`（退 `24d`；状态备份 73060 字节），热改前配置备份：`D:\relay-dashboard\relay-proxy.config.json.bak-20261224-24e`（6207 字节）。快照 `.ai-agents\relay-hub\builds\relay-retry-proxy.2026-12-24e\`（10 个文件）。
 - **线上已热开启并发触顶溢出兜底**：经公网 `POST /__relay_proxy_recent?settings=1` 提交 `{"concurrent":{"overflowFallback":true,"overflowIdleMinutes":5}}`（HTTP `200`、`changed: ["concurrent_overflow_fallback"]`、`restart: []`）；`pid` 保持 `2440`（零重启）、`config.state = "ok"`、`reloads = 1`、`concurrentOverflowFallback = true`、`concurrentOverflowIdleMinutes = 5`、`settings.restartNeeded = false`、`fallbacks` 保留两条、`recent = 40/40`、`sessions = 50/50`；远端日志 `ERRORS=0` 且记有 `overflow=5m`。

@@ -295,7 +295,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-24e';
+const BUILD = '2026-12-24f';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -2991,7 +2991,38 @@ function usageChart(u, c) {                             // c = { series:[{ name,
 // tab：usage（默认）= 近 24 小时用量；recent = 最近 N 条；groups = 分组与权重。tab 放在网址里（?tab=…），参数不认识时回到默认。
 // 页面带一小段脚本，不再整页刷新（整页刷新会白屏闪一下）：每隔 recent_refresh_s 秒（默认 10，2026-12-16h；ajax 的 JSON 里带 refreshS）取一次 ?ajax=1（JSON，里面是拼好的三段 HTML：head / tabs / pane），
 // 哪一段内容变了才换哪一段，所以数据没变时页面完全不动；切 tab 也不整页跳转，只换 pane 那一段。没有脚本时退回 <noscript> 里的整页刷新。
-const tabOf = t => (t === 'recent' || t === 'groups' || t === 'sessions' ? t : 'usage');
+const tabOf = t => (t === 'recent' || t === 'groups' || t === 'sessions' || t === 'settings' ? t : 'usage');
+function settingsPaneHtml() {
+  return `<div class="set-page">
+<div class="set-bar"><nav class="set-nav" aria-label="设置分组"><button type="button" data-section="set_go">OpenCode</button><button type="button" data-section="set_api">New API</button><button type="button" data-section="set_common">通用</button><button type="button" data-section="set_more">高级</button></nav><span class="set-tip">所有设置均支持热加载，保存即生效</span></div>
+<div class="set-grid">
+<section class="set-card"><h3 id="set_go">OpenCode</h3>
+<section class="ds free-opt"><label for="s_free"><span>OpenCode Go 免费池</span><input type="checkbox" role="switch" id="s_free" aria-describedby="free_desc"></label>
+<p id="free_desc" class="dim"><code>go-free</code> 用于编码和工具调用。<code>go-free-chat</code> 包含编码池，智谱 Flash 仅作聊天末选。</p></section>
+<section class="ds"><h4>免费目录同步</h4><div class="fline"><label class="fld">每 <input type="number" min="15" max="720" id="s_interval"> 分钟</label><label class="chk"><input id="s_delta" type="checkbox">仅探测新增或能力变化的模型</label></div><p class="dim">每次同步都检查价格与下架状态。手动同步可重试失败项。</p></section>
+<section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="width:100%" autocomplete="off" spellcheck="false">
+<p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
+<section class="ds"><h4>夜间规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4>
+<p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于会话分流和强制模型。</p>
+<div class="fline"><label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></div></section>
+</section>
+<section class="set-card"><h3 id="set_api">New API</h3>
+<section class="ds"><h4>New API 分组里的 key</h4><div class="fline"><label class="fld">组内选 key 的策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label></div><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
+<section class="ds"><h4>New API 并发限流</h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">压榨模式：实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流，低剩余重试只走基准槽；开启「并发触顶时溢出走兜底」后，动态上限触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底（进行中的热对话保留原模型），切过去后空闲满阈值且原模型未触顶时再自动切回；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。保存即热生效。</p></section>
+<section class="ds"><h4>模型兜底<span class="dim">热加载 · 按顺序兜底</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">多级兜底用逗号分隔（如 kimi-k3.2-flash → glm-5.4），与下方高级 JSON 实时同步，保存立即热生效。</p></section>
+<section class="ds"><h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4><div id="s_groups" class="grp"></div><span class="dim">权重留空按 1 计算，填 0 暂停该组。保存只更新分组权重。</span></section>
+</section>
+<section class="set-card"><h3 id="set_common">通用</h3>
+<section class="ds"><h4>会话</h4><div class="fline"><label class="chk"><input id="s_route" type="checkbox">按时段分流（高峰窗口内的新会话走 GLM）</label><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label></div><div class="fline"><label class="fld">Flash 会话空闲 <input id="s_idle" type="number" min="0" max="1440" step="1"> 分钟后可转 GLM</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
+<section class="ds"><h4>页面</h4><div class="fline"><label class="fld">自动刷新间隔 <input id="s_refresh" type="number" min="3" max="300" step="1"> 秒</label><span class="dim">3 ~ 300 秒</span></div></section>
+</section>
+<section class="set-card"><h3 id="set_more">高级</h3>
+<section class="ds"><h4>路由配置（JSON）<button type="button" id="s_fmt" class="dbtn ghost mini">格式化</button></h4><p class="dim">兜底链、熔断、重试、换 key 的次数、模型上游（model_upstreams / model_providers）。只认这里列出来的项；某一项写成 null = 删掉它、回到默认值。保存时整份校验，不通过就不会写入，全部热加载生效。</p><textarea id="s_json" class="tj" spellcheck="false" aria-label="路由配置（JSON）"></textarea></section>
+</section>
+</div>
+<div class="df"><span id="s_msg" class="dmsg" aria-live="polite"></span><button type="button" class="dbtn ghost" id="dreset">还原</button><button type="button" class="dbtn" id="dsave">保存</button></div>
+</div>`;
+}
 function pageParts(d, cur) {                            // 页面的三段：顶上一行（标题 + 状态）、tab 栏、当前 tab 的内容
   const kc = d.colors.keys, gc = d.colors.groups, mc = d.colors.models, u = d.usage;
   const colorOfGroup = g => (g ? gc[g] || groupColor(g) : '#2a3140');   // 没有组（客户端自带凭证）的行用灰色条
@@ -3017,35 +3048,51 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   for (const [m, n] of Object.entries(counts.models)) { const k = liveM.has(m) ? m : OTHER; liveM.set(k, (liveM.get(k) || 0) + n); }
   const liveTh = (what, num = true) => `<th${num ? ' class="n"' : ''} title="当前并发：${what}">并发</th>`, liveSum = `<td class="n">${fmtInt(liveTotal)}</td>`;   // num = 数字那栏（右对齐）；按组那栏放的是 key，表头跟着左对齐
   const go = goEndpoint();
-  const overview = u.upstreams.map(({name,calls,queued,quotaErrors,quota},i) => {
-    const keys = upstreams[i].pool.KEYS, isGo = !!go && name === go.name;
-    const qHtml = name === FLASH_PROVIDER ? '<span class="qna">聊天末位 · 并发上限 1</span>' : !isGo ? '<span class="qna" title="该上游没有提供官方剩余额度接口">无官方数据</span>'
-      : quota && quota.some(Boolean) ? quota.map((q,j) => quotaStrip(q, keys.length > 1 ? keys[j].tag : '')).join('') : '<span class="qna">额度查询中…</span>';
-    const gf = isGo ? d.routing?.goFree : null;
-    const gfHtml = gf ? (() => {
-      const stLabels = { off: '关', loading: '加载中', ready: '可用', stale: '过期暂存', empty: '空池', blocked: '已阻断' };
-      const stLbl = stLabels[gf.state] || gf.state;
-      const refStr = gf.lastRefreshAt ? fmtClock(Date.parse(gf.lastRefreshAt)) : '未刷新';
-      const cands = Array.isArray(gf.candidates) ? gf.candidates : [];
-      const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
-      return `<details class="gfp" data-gf-state="${esc(gf.state)}" data-gf-leader="${esc(gf.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gf.state)}">${esc(stLbl)}</span><span>首选 <b>${esc(gf.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gf.eligibleCount}/${gf.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gf.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gf.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gf.probeUsed}/${gf.probeLimit}</span>${gf.workspaceRestrictions?.count ? `<span class="err">受限 ${gf.workspaceRestrictions.count} · 拒绝 ${gf.workspaceRestrictions.blocked403} · 限流 ${gf.workspaceRestrictions.cooling429}（${gf.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gf.refreshing || !gf.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gf.lastErrorCode || stLbl)}）</div>`}</div></details>`;
-    })() : '';
-    const adItems = (d.adaptiveConcurrency || []).filter(a => a.provider === name);
-    const adLabel = SNAP.CONC_MODE === 'smooth' ? '动态并发（稳态 23c）' : '动态并发（压榨）';
-    const adLive = name === primary.name ? Object.entries(counts.models).filter(([m, n]) => n > 0 && registry.providersOf(m)[0] === primary.name).map(([m, n]) => `${esc(m)} 在途 <b>${n}</b>`).join('；') : '';
-    const adOvTag = SNAP.CONC_OVERFLOW && SNAP.CONC_MODE !== 'legacy' ? ` · 触顶兜底(${SNAP.CONC_OVERFLOW_IDLE_MIN}m)` : '';
-    const adHtml = name === primary.name && SNAP.CONC_MODE === 'legacy'
-      ? `<div class="upq"><span class="qlabel">并发限流</span><span class="qna">传统换 key 退避（旧方式 22e）</span></div>`
-      : adItems.length ? `<div class="upq"><span class="qlabel">${adLabel}</span><span class="qna" title="检测到上游并发限流后自动探测基准并按超发槽位放行，无限流自动解除">${adItems.map(a => (a.effectiveLimit != null && a.limit != null && a.effectiveLimit > a.limit)
+  const stLabels = { off: '关', loading: '加载中', ready: '可用', stale: '过期暂存', empty: '空池', blocked: '已阻断' };
+  const gfTop = go ? d.routing?.goFree : null;
+  const gfStLbl = gfTop ? (stLabels[gfTop.state] || gfTop.state) : '';
+  const goItem = go ? u.upstreams.find(x => x.name === go.name) : null;
+  const goKeys = go ? (upstreams.find(x => x.name === go.name)?.pool.KEYS || []) : [];
+  const goQuotaHtml = !goItem ? '' : goItem.quota && goItem.quota.some(Boolean)
+    ? goItem.quota.map((q, j) => quotaStrip(q, goKeys.length > 1 ? goKeys[j].tag : '')).join('')
+    : '<span class="qna">额度查询中…</span>';
+  const totalQuotaErr = u.upstreams.reduce((sum, x) => sum + (x.quotaErrors || 0), 0);
+  const actModels = Object.entries(counts.models).filter(([, n]) => n > 0).map(([m, n]) => `<span class="rt-actm">${esc(m)} ×${n}</span>`).join('');
+  const adPrimary = (d.adaptiveConcurrency || []).filter(a => a.provider === primary.name);
+  const adLabel = SNAP.CONC_MODE === 'smooth' ? '动态并发（稳态 23c）' : '动态并发（压榨）';
+  const adLive = Object.entries(counts.models).filter(([m, n]) => n > 0 && registry.providersOf(m)[0] === primary.name).map(([m, n]) => `${esc(m)} 在途 <b>${n}</b>`).join('；');
+  const adOvPill = SNAP.CONC_OVERFLOW && SNAP.CONC_MODE !== 'legacy' ? `<span class="rt-pill ov">触顶兜底(${SNAP.CONC_OVERFLOW_IDLE_MIN}m)</span>` : '';
+  const adLimited = adPrimary.some(a => a.queued > 0 || a.pausedMs > 0 || a.boostPausedMs > 0 || a.limit != null);
+  const adSummary = SNAP.CONC_MODE === 'legacy'
+    ? `<span class="qlabel">并发限流</span><span class="rt-ad">传统换 key 退避（22e）</span>`
+    : adPrimary.length
+      ? `<span class="qlabel">${adLabel}</span><span class="rt-ad" title="检测到上游并发限流后自动探测基准并按超发槽位放行，无限流自动解除">${adPrimary.map(a => (a.effectiveLimit != null && a.limit != null && a.effectiveLimit > a.limit)
         ? `${esc(a.model)} 放行 <b>${a.effectiveLimit}</b>（基准 ${a.limit}+超发 ${a.effectiveLimit - a.limit}）· 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : a.boostPausedMs ? ` · 超发歇 ${Math.ceil(a.boostPausedMs / 1000)}s` : ''}${a.totalOverflow ? ` · 溢出 ${a.totalOverflow}` : ''}`
-        : `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}${a.totalOverflow ? ` · 溢出 ${a.totalOverflow}` : ''}`).join('；')}${adOvTag}</span></div>`
-      : name === primary.name ? `<div class="upq"><span class="qlabel">${adLabel}</span><span class="qna" title="当前未触发上游并发限流；遇到并发限流后自动探测基准并按超发槽位放行">${adLive ? `${adLive} · ` : ''}未限流（不限${SNAP.CONC_MODE === 'adaptive' ? `，超发 +${SNAP.CONC_BOOST}` : ''}）${adOvTag}</span></div>` : '';
-    return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${adHtml}${gfHtml}</section>`;
+        : `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}${a.totalOverflow ? ` · 溢出 ${a.totalOverflow}` : ''}`).join('；')}</span>${adOvPill}`
+      : `<span class="qlabel">${adLabel}</span><span class="rt-ad" title="当前未触发上游并发限流；遇到并发限流后自动探测基准并按超发槽位放行">${adLive ? `${adLive} · ` : ''}未限流（不限${SNAP.CONC_MODE === 'adaptive' ? `，超发 +${SNAP.CONC_BOOST}` : ''}）</span>${adOvPill}`;
+  const gfHtml = gfTop ? (() => {
+    const refStr = gfTop.lastRefreshAt ? fmtClock(Date.parse(gfTop.lastRefreshAt)) : '未刷新';
+    const cands = Array.isArray(gfTop.candidates) ? gfTop.candidates : [];
+    const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
+    return `<details class="gfp" data-gf-state="${esc(gfTop.state)}" data-gf-leader="${esc(gfTop.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gfTop.state)}">${esc(gfStLbl)}</span><span>首选 <b>${esc(gfTop.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gfTop.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gfTop.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gfTop.probeUsed}/${gfTop.probeLimit}</span>${gfTop.workspaceRestrictions?.count ? `<span class="err">受限 ${gfTop.workspaceRestrictions.count} · 拒绝 ${gfTop.workspaceRestrictions.blocked403} · 限流 ${gfTop.workspaceRestrictions.cooling429}（${gfTop.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gfTop.refreshing || !gfTop.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gfTop.lastErrorCode || gfStLbl)}）</div>`}</div></details>`;
+  })() : '';
+  const overview = u.upstreams.map(({name,calls,queued,quotaErrors},i) => {
+    const keys = upstreams[i].pool.KEYS, isGo = !!go && name === go.name;
+    const metaLabel = isGo ? '免费池' : name === FLASH_PROVIDER ? '策略' : '剩余额度';
+    const metaHtml = name === FLASH_PROVIDER ? '<span class="qna">聊天末位 · 并发上限 1</span>'
+      : !isGo ? '<span class="qna" title="该上游没有提供官方剩余额度接口">无官方数据</span>'
+        : gfTop ? `<span class="qna">首选 <b>${esc(gfTop.leader || '无')}</b> · 编码 <b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b> · 聊天 <b>${gfTop.chatEligibleCount}</b></span>`
+          : '<span class="qna">官方额度见上方实时条</span>';
+    return `<section class="up"><div class="uph">${upstreamBadge(name)}<span class="un" title="近 24h 成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${metaLabel}</span>${metaHtml}</div></section>`;
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
   const forcedN = [...sessions.values()].filter(e => e.force && e.stats).length;   // 强制了模型的会话数（"会话"tab 里设的，2026-12-16f）
-  const routeRow = SNAP.routerOn ? `<div class="srow" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型（正在执行任务的会话保持原模型，没有强制切换的截止时间）；GLM 额度耗尽时按兜底链走（配了 Kimi 就走 Kimi，不退回 Flash）；高峰期结束后已经转到 GLM 的会话继续用 GLM。分流的条件成立时排在「会话」tab 的强制模型前面，其余时候强制优先"><span class="sk">会话分流</span><span class="sv">${peakNow ? '高峰窗口' : '非高峰'} · 新会话 → <b>${peakNow ? 'GLM' : 'Flash'}</b>${peakNow && glmOut ? '（GLM 全池限额，按兜底链走）' : ''}${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></div>` : '';
-  const nightRow = SNAP.night.providers.length ? `<div class="srow" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点（上一轮已经结束）的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限：宽限内优先在安全点切换，还在工具循环里的可以做完当前这一轮；截止后不再发任何 New API 请求（含重试、兜底、count_tokens、排队后发送和后台探测），没结束的工具循环也强制改发；夜间目标用不了时回明确的错误，不退回 New API；优先于会话分流和「强制模型」；本来就走夜间 provider 的请求不受影响。右上角「设置」里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActive(d.now) ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></div>` : '';   // 页头的"夜间规则"一行（没有叫 opencode 的模型上游时规则不生效，这一行不显示）
+  const routePill = SNAP.routerOn ? `<span class="rt-pill rt-route" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型；GLM 额度耗尽时按兜底链走；高峰期结束后已经转到 GLM 的会话继续用 GLM。分流的条件成立时排在「会话」tab 的强制模型前面，其余时候强制优先"><span class="sk">会话分流</span><span class="sv">${peakNow ? '高峰窗口' : '非高峰'} · 新会话 → <b>${peakNow ? 'GLM' : 'Flash'}</b>${peakNow && glmOut ? '（GLM 全池限额）' : ''}${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></span>` : '';
+  const nightActiveNow = SNAP.night.on && nightActive(d.now);
+  const nightPill = SNAP.night.providers.length ? `<span class="rt-pill rt-night${nightActiveNow ? ' on' : ''}" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限；优先于会话分流和「强制模型」。在「设置」tab 里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActiveNow ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></span>` : '';
+  const gfPill = gfTop ? `<button type="button" class="rt-pill rt-gf" data-gf-state="${esc(gfTop.state)}" data-gf-leader="${esc(gfTop.leader || '')}" title="点击展开 Go 免费模型候选表">免费池 <span class="gfs ${esc(gfTop.state)}">${esc(gfStLbl)}</span><b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b></button>` : '';
+  const rtStrip = `<div class="rt-strip"><div class="rt-seg rt-load"><span class="rt-badge"><i class="pulse"></i>实时</span><span class="rt-kv${d.inFlight ? ' hot' : ''}">在途 <b>${d.inFlight}</b></span><span class="rt-kv${d.queued ? ' warn' : ''}">排队 <b>${d.queued}</b></span>${actModels}</div><div class="rt-seg rt-conc${adLimited ? ' lim' : ''}">${adSummary}</div>${go ? `<div class="rt-seg rt-quota"><span class="qlabel">官方剩余额度</span>${goQuotaHtml}</div>` : ''}<div class="rt-seg rt-right"><span class="rt-pill${totalQuotaErr ? ' qerr' : ''}" title="近 24 小时所有上游限额错误总数">限额错 <b>${fmtInt(totalQuotaErr)}</b></span>${gfPill}${routePill}${nightPill}<button type="button" id="up_tog" class="rt-tog" aria-expanded="false" aria-controls="up_drawer" title="展开/收起各上游 24h 汇总、key 数、策略与 Go 免费模型明细"><span>上游详情</span><i class="chev" aria-hidden="true"></i></button></div></div>`;
+  const upDrawer = `<div id="up_drawer" class="up-drawer" hidden><div class="live">${overview}</div>${gfHtml}</div>`;
   const gRows = d.groups.map(g => {
     const bad = g.keys.filter(k => !k.usable), okN = g.keys.length - bad.length, paused = g.weight === 0;   // 状态一栏只写不可用的 key，省地方；权重 0 标明已暂停
     const baseState = !g.keys.length ? '<span class="dim">没有 key</span>' : !bad.length ? '<span class="dim">全部可用</span>' : bad.map(k => `${keyChip(k.label, true, "", g.upstream)} ${esc(k.state)}`).join('；') + (okN ? `<span class="dim">；其余 ${okN} 个可用</span>` : '');
@@ -3091,7 +3138,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const errAttrs = hasErr ? ` tabindex="0" role="button" data-qid="${esc(`r|${r.at}|${r.key}|${r.model}`)}" data-q="${esc(JSON.stringify({ head: `${fmtClock(r.at)} · ${r.key || '客户端自带'}${r.relayGroup ? ` · ${r.relayGroup}` : ''} · ${r.model} · HTTP ${stText}`, msgs: [{ t: fmtClock(r.at), code: r.status === 499 ? '中断' : `HTTP ${stText}`, msg: r.err }] }))}"` : '';
     const badgeHtml = `<span class="b ${type}"${hasErr ? ' title="点击查看报错原文"' : ''}>${name}${hasErr ? ' ▾' : ''}</span>`;
     const errHint = hasErr ? `<span class="ehint">${detail ? ' · 详情' : '点击看报错'}</span>` : '';
-    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}${realTpsCell}<td class="d">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
+    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}${realTpsCell}<td class="d" title="${esc((ok ? '' : stText + ' ') + detail)}">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
   }).join('');
   const gLive = new Map(u.series.map(s => [s.group, '']));   // "按组"图例的每一行：这个组里正在用的 key 和各自的并发（HTML；没有在途请求的是空的）
   for (const g of d.groups) { const row = scoped(g.upstream, g.group), html = g.keys.filter(k => k.inFlight).map(k => `<span class="lk">${keyChip(k.label, false, '', g.upstream)}<span class="kn" title="当前并发">×${k.inFlight}</span></span>`).join(''); if (html && gLive.has(row)) gLive.set(row, html); }
@@ -3149,7 +3196,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const fltRecent = rRows ? '<div class="flt" data-for="recent"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="err">仅错误</button><button type="button" class="fc" data-f="fb">仅兜底</button></div><input class="fs" type="search" placeholder="过滤模型 / 会话 / key / 组 / 说明…" aria-label="过滤最近调用"></div>' : '';
   const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="prio">已调优先级</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤会话 ID / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
   const panes = {
-    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话 ID 一栏也跟着显示">会话 ID</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="并发限流排队优先级（2026-12-24d）：在 kimi 等模型触发动态并发排队时，「优先」会话先拿并发槽（含超发槽），「低优」让位给普通/优先会话；同优先级内仍按会话公平排队，修改后对排队中请求立即生效">优先级</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-22c 起旁边还能强制思考级别 low/medium/high/max（思考跟随 = 不改）">强制模型</th></tr>${sessionRows || '<tr><td colspan="14">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
+    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table class="ts"><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话 ID 一栏也跟着显示">会话 ID</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="疑似压缩次数：输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">压缩</th><th class="n" title="平均压缩间隔：相邻两次疑似压缩之间的平均间隔（含空闲时间）">均值间隔</th><th class="n" title="压缩间隔数：用来计算平均压缩间隔的间隔数（= 疑似压缩次数 - 1）">间隔</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="压缩前 → 后：最近一次疑似压缩前后这一轮的输入 token">前 → 后</th><th title="并发限流排队优先级（2026-12-24d）：在 kimi 等模型触发动态并发排队时，「优先」会话先拿并发槽（含超发槽），「低优」让位给普通/优先会话；同优先级内仍按会话公平排队，修改后对排队中请求立即生效">优先级</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-22c 起旁边还能强制思考级别 low/medium/high/max（思考跟随 = 不改）">强制模型</th></tr>${sessionRows || '<tr><td colspan="14">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
     usage: `<h2>用量<span>每 10 分钟一个点 · New API $0.01/次 · OpenCode 按订阅标价 · 免费 $0${u.unpriced ? ' · * ' + fmtInt(u.unpriced) + ' 次未报价，未计入金额' : ''} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>
@@ -3157,12 +3204,13 @@ function pageParts(d, cur) {                            // 页面的三段：顶
 </div>
 <section class="q"><h3>额度限制<span>哪个 key × 模型被额度 / 限额拒过 · 每次上游报错算一次（含回探）${u.quota.total ? ` · 共 ${fmtInt(u.quota.total)} 次` : ''} · 悬停或点击看报错原文 · 小条 = 过去各小时各几次（最右是当前小时）</span></h3>${quotaList()}</section>`,
     recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${fltRecent}
-<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要；后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+<div class="wrap">${rRows ? `<table class="tr"><tr><th>时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要；后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
     groups: `<h2>分组负载<span>各上游独立轮询 · 占比按站内权重计算 · × 数字为当前并发 · 悬停中转分组查看模型清单</span></h2>
 <div class="wrap"><table class="tg"><tr>${upstreams.length > 1 ? "<th>上游</th>" : ""}<th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n" title="最近 ${d.recentMax} 条记录里这个组的调用数">最近调用</th><th>key（序号 · 末 4 位）· 中转分组</th><th>状态</th></tr>${gRows}</table></div>`,
+    settings: settingsPaneHtml(),
   };
-  const tabs = [['usage', '用量'], ['recent', '调用'], ['sessions', '会话'], ['groups', '分组负载']].map(([k, name]) => `<a${k === cur ? ' class="on"' : ''} href="?tab=${k}">${name}</a>`).join('');
-  const head = `<h1>relay-hub 中转看板</h1><div class="stats"><span>版本 <b>${esc(d.build)}</b></span><span title="跨模型切换的策略，可在右上角设置里调整">策略 <b>${esc(d.policy)}</b></span><span>在途 <b>${d.inFlight}</b></span><span>排队 <b>${d.queued}</b></span><span title="${d.persist ? `统计落在 ${esc(d.persist.file)}：有新记录时最多每 ${d.persist.intervalS} 秒存一次，重启后读回；调用记录只保留最近 ${d.recentMax} 条` : `统计全部只放内存、不写硬盘，重启清零；调用记录只保留最近 ${d.recentMax} 条`}">近 24h 数据 <b>${d.persist ? '已落盘' : '仅内存'}</b></span><span>刷新于 <b>${fmtClock(d.now)}</b>（每 ${REFRESH_S} 秒自动刷新）</span></div><div class="live">${overview}${routeRow || nightRow ? `<section class="side">${routeRow}${nightRow}</section>` : ''}</div>`;   // 2026-12-16d：页头原来的"实时并发"一行挪进了用量图例（见上面 liveM / gLive）
+  const tabs = [['usage', '用量'], ['recent', '调用'], ['sessions', '会话'], ['groups', '分组负载'], ['settings', '设置']].map(([k, name]) => `<a${k === cur ? ' class="on"' : ''} href="?tab=${k}">${name}</a>`).join('');
+  const head = `<div class="head-row" data-persist="${d.persist ? '1' : '0'}"><h1>relay-hub 中转看板</h1><div class="stats"><span class="meta-pill">版本 <b>${esc(d.build)}</b></span><span class="meta-pill" title="跨模型切换的策略，可在「设置」tab 调整">策略 <b>${esc(d.policy)}</b></span><span class="meta-pill" title="${d.persist ? `统计落在 ${esc(d.persist.file)}：有新记录时最多每 ${d.persist.intervalS} 秒存一次，重启后读回；调用记录只保留最近 ${d.recentMax} 条` : `统计全部只放内存、不写硬盘，重启清零；调用记录只保留最近 ${d.recentMax} 条`}">近 24h 数据 <b>${d.persist ? '已落盘' : '仅内存'}</b></span><span class="meta-time">刷新于 <b>${fmtClock(d.now)}</b>（每 ${REFRESH_S} 秒自动刷新）</span></div></div>${rtStrip}${upDrawer}`;
   return { head, tabs, pane: panes[cur] };
 }
 // 页面里的脚本（内联，零依赖）。里面不能出现反引号和 ${，所以全用普通字符串；也不需要反斜杠。
@@ -3180,11 +3228,12 @@ function pageParts(d, cur) {                            // 页面的三段：顶
 const PAGE_JS = String.raw`<script>
 (function () {
   var head = document.getElementById('head'), tabs = document.getElementById('tabs'), pane = document.getElementById('pane'), err = document.getElementById('err'), qpop = document.getElementById('qpop');
-  var dlg = document.getElementById('dlg'), gear = document.getElementById('gear'), toastEl = document.getElementById('toast');
+  var toastEl = document.getElementById('toast');
   var bref = document.getElementById('bref'), brst = document.getElementById('brst'), bsav = document.getElementById('bsav');
   var last = {}, busy = false, timer = 0, hov = -1, qPin = false, qId = '', qHide = 0, qRaw = '', toastTm = 0, rstTm = 0;
+  var upOpen = false, gfpOpen = false, setLoading = false;
   var fltState = { recent: { m: 'all', q: '' }, sessions: { m: 'all', q: '' } };
-  var gap = Number(window.__ri) || 10, set = null;      // gap = 自动刷新间隔（秒）：页头引导脚本里带的是现在的值，之后每次取数跟着 ajax 的 refreshS 走（见 ⑨）；set = 设置对话框最近一次取到的内容（"还原"用）
+  var gap = Number(window.__ri) || 10, set = null;      // gap = 自动刷新间隔（秒）：页头引导脚本里带的是现在的值，之后每次取数跟着 ajax 的 refreshS 走（见 ⑨）；set = 设置页最近一次取到的内容（"还原"用）
   function toast(text, bad) {
     if (!toastEl) return;
     clearTimeout(toastTm);
@@ -3296,7 +3345,7 @@ const PAGE_JS = String.raw`<script>
     qpop.classList.toggle('pin', qPin); qpop.hidden = false;
     qPos(el);
   }
-  function tab() { var t = new URLSearchParams(location.search).get('tab'); return t === 'recent' || t === 'groups' || t === 'sessions' ? t : 'usage'; }
+  function tab() { var t = new URLSearchParams(location.search).get('tab'); return t === 'recent' || t === 'groups' || t === 'sessions' || t === 'settings' ? t : 'usage'; }
   function auth() {                                   // 网址里自带口令（https://用户:口令@…/…）时浏览器不会把它带给 fetch，这里手动带上；口令是在弹框里输入的就不用管，浏览器自己会带
     var u = location.username, p = location.password;
     if (!u && !p) return {};
@@ -3312,6 +3361,12 @@ const PAGE_JS = String.raw`<script>
     var q = pane.querySelector('.q'), qh = q ? q.offsetHeight : 0;   // "额度限制"那一块（小标题的外边距算在它的高度里）；不在用量 tab 时没有这一块，留着上次的值
     if (qh && fit.q !== qh) { fit.q = qh; pane.style.setProperty('--qh', qh + 'px'); }
   }
+  function applyDrawer() {
+    var dr = head.querySelector('#up_drawer'), tg = head.querySelector('#up_tog'), gf = head.querySelector('.gfp');
+    if (dr) dr.hidden = !upOpen;
+    if (tg) tg.setAttribute('aria-expanded', upOpen ? 'true' : 'false');
+    if (gf) gf.open = gfpOpen;
+  }
   function show(d) {
     if (d.tab !== tab()) return;
     if (d.build && d.build !== window.__rb) { location.reload(); return; }   // 代理换过版本：整页重载拿新样式新脚本（见 ⑦），只此一次，不会循环
@@ -3319,16 +3374,13 @@ const PAGE_JS = String.raw`<script>
     err.textContent = ''; pane.classList.remove('loading');
     if (d.head !== last.head) {
       var gfScroll = head.querySelector('.gftw'), gfLeft = gfScroll ? gfScroll.scrollLeft : 0, gfTop = gfScroll ? gfScroll.scrollTop : 0;
-      var prevGfp = head.querySelector('.gfp'), wasOpen = !!(prevGfp && prevGfp.open);
       head.innerHTML = d.head; last.head = d.head;
-      var nextGfp = head.querySelector('.gfp');
-      if (nextGfp) {
-        if (wasOpen) {
-          nextGfp.open = true;
-          var gfTable = nextGfp.querySelector('.gftw');
-          if (gfTable) { gfTable.scrollLeft = gfLeft; gfTable.scrollTop = gfTop; }
-        }
-        var gfSt = nextGfp.getAttribute('data-gf-state') || '', gfLd = nextGfp.getAttribute('data-gf-leader') || '', gfSig = gfSt + ':' + gfLd;
+      applyDrawer();
+      var gfTable = head.querySelector('.gftw');
+      if (gfTable && gfpOpen) { gfTable.scrollLeft = gfLeft; gfTable.scrollTop = gfTop; }
+      var gfMark = head.querySelector('.rt-gf') || head.querySelector('.gfp');
+      if (gfMark) {
+        var gfSt = gfMark.getAttribute('data-gf-state') || '', gfLd = gfMark.getAttribute('data-gf-leader') || '', gfSig = gfSt + ':' + gfLd;
         if (show.gfSig !== undefined && show.gfSig !== gfSig) {
           if (gfSt === 'empty') toast('Go 免费模型池为空', true);
           else if (gfSt === 'ready' && show.gfSt === 'empty') toast('Go 免费模型池已恢复，首选 ' + (gfLd || '无'));
@@ -3336,9 +3388,16 @@ const PAGE_JS = String.raw`<script>
         }
         show.gfSig = gfSig; show.gfSt = gfSt; show.gfLd = gfLd;
       }
-      if (bsav) bsav.hidden = d.head.indexOf('不写硬盘') >= 0;
+      if (bsav) bsav.hidden = d.head.indexOf('data-persist="1"') < 0;
     }
     if (d.tabs !== last.tabs) { tabs.innerHTML = d.tabs; last.tabs = d.tabs; }
+    if (d.tab === 'settings') {
+      if (!pane.querySelector('.set-page')) {
+        pane.innerHTML = d.pane; last.pane = d.pane;
+        loadSettings();
+      }
+      return;
+    }
     // "会话"tab 的强制模型下拉框正被操作、或者正在写备注/过滤时不换 pane（换了会把打开的下拉框关掉、把写了一半的内容冲掉）；失焦以后下一轮再换（2026-12-16f / 16h）
     if (d.pane !== last.pane && !(document.activeElement && (document.activeElement.tagName === 'SELECT' || document.activeElement.tagName === 'INPUT') && pane.contains(document.activeElement))) {
       pane.innerHTML = d.pane; last.pane = d.pane;
@@ -3588,78 +3647,92 @@ const PAGE_JS = String.raw`<script>
     el('s_nstat').textContent = !s.night.enabled || !s.night.upstream ? '' : s.night.active ? '现在就在生效时段内' : '现在不在生效时段内';
     say(s.cli && s.cli.length ? '这几项被启动参数覆盖着，页面上改不了：' + s.cli.join('、') : '', '');
   }
-  function openSet() {
+  function loadSettings() {
+    if (setLoading) return;
+    setLoading = true;
     var ah = auth();
-    err.textContent = '';
+    say('正在加载设置…', '');
     fetch(location.origin + location.pathname + '?settings=1', Object.assign({ cache: 'no-store' }, ah))
       .then(function (r) { if (!r.ok) throw new Error(r.status === 401 ? '口令不对（HTTP 401）' : 'HTTP ' + r.status); return r.json(); })
-      .then(function (s) {
-        if (!dlg || !dlg.showModal) throw new Error('这个浏览器不支持设置对话框');
-        fill(s);
-        if (!dlg.open) dlg.showModal();
-        dlg.querySelector('.db').scrollTop = 0;
-        el('s_free').focus({ preventScroll: true });
-      })
-      .catch(function (e) { err.textContent = ''; err.appendChild(document.createTextNode('设置打不开（' + e.message + '）')); });
+      .then(function (s) { setLoading = false; if (pane.querySelector('.set-page')) fill(s); })
+      .catch(function (e) { setLoading = false; say('设置加载失败：' + e.message, 'bad'); err.textContent = ''; err.appendChild(document.createTextNode('设置加载失败（' + e.message + '）')); });
   }
   function fillFree(g) {
+    if (!el('s_free')) return;
     el('s_free').checked = !!(g && g.enabled);
     el('s_proxy_models').value = Array.isArray(g && g.proxy_models) ? g.proxy_models.join(', ') : '';
     el('s_delta').checked = !!(g && g.probe_on_change);
     el('s_interval').value = g && g.refresh_minutes != null ? g.refresh_minutes : 60;
   }
-  dlg.querySelector('.set-nav').addEventListener('click', function (e) {
-    var id = e.target.dataset.section;
-    if (id) el(id).scrollIntoView({ block: 'start' });
-  });
-  function editFree() {
-    var editor = el('s_json');
+  function editFree(target) {
+    var editor = el('s_json'); if (!editor) return;
     try {
       var draft = JSON.parse(editor.value);
       if (!draft || typeof draft !== 'object' || Array.isArray(draft) ||
           (draft.go_free != null && (typeof draft.go_free !== 'object' || Array.isArray(draft.go_free)))) throw Error();
       draft.go_free = draft.go_free || {};
-      if (this.id === 's_free') draft.go_free.enabled = this.checked;
-      if (this.id === 's_proxy_models') draft.go_free.proxy_models = this.value.split(/[,，\s]+/).filter(Boolean);
-      if (this.id === 's_delta') draft.go_free.probe_on_change = this.checked;
-      if (this.id === 's_interval') draft.go_free.refresh_minutes = Number(this.value);
+      if (target.id === 's_free') draft.go_free.enabled = target.checked;
+      if (target.id === 's_proxy_models') draft.go_free.proxy_models = target.value.split(/[,，\s]+/).filter(Boolean);
+      if (target.id === 's_delta') draft.go_free.probe_on_change = target.checked;
+      if (target.id === 's_interval') draft.go_free.refresh_minutes = Number(target.value);
       editor.value = JSON.stringify(draft, null, 2);
       say('免费池设置将在保存后生效', '');
     } catch (e) {
-      if (this.type === 'checkbox') this.checked = !this.checked;
+      if (target.type === 'checkbox') target.checked = !target.checked;
       say('请先修正路由配置中的 JSON 或 go_free 字段', 'bad');
       editor.focus();
     }
   }
-  ['s_free', 's_delta', 's_interval', 's_proxy_models'].forEach(function (id) { el(id).addEventListener('change', editFree); });
-  el('s_conc_mode').addEventListener('change', syncConcUi);
-  el('s_conc_overflow').addEventListener('change', syncConcUi);
-  if (el('s_fb_add')) el('s_fb_add').addEventListener('click', function () {
-    var box = el('s_fb_list'); if (!box) return;
-    if (!box.querySelector('.fbr')) box.innerHTML = '';
-    var row = makeFbRow('', ''); box.appendChild(row);
-    var si = row.querySelector('.fb-src'); if (si) si.focus();
-  });
-  if (el('s_fb_list')) {
-    el('s_fb_list').addEventListener('input', function (e) { if (e.target.closest('.fb-src,.fb-dst')) syncFallbacksToJson(); });
-    el('s_fb_list').addEventListener('change', function (e) { if (e.target.closest('.fb-src,.fb-dst')) syncFallbacksToJson(); });
-    el('s_fb_list').addEventListener('click', function (e) {
-      var del = e.target.closest('.fb-del'); if (!del) return;
-      var row = del.closest('.fbr'); if (row) row.remove();
-      if (!el('s_fb_list').querySelector('.fbr')) fillFallbacks({});
+  pane.addEventListener('click', function (e) {
+    var navBtn = e.target.closest('.set-nav button[data-section]');
+    if (navBtn) { var sec = el(navBtn.getAttribute('data-section')); if (sec) sec.scrollIntoView({ block: 'start' }); return; }
+    if (e.target.closest('#s_fb_add')) {
+      var box = el('s_fb_list'); if (!box) return;
+      if (!box.querySelector('.fbr')) box.innerHTML = '';
+      var row = makeFbRow('', ''); box.appendChild(row);
+      var si = row.querySelector('.fb-src'); if (si) si.focus();
+      return;
+    }
+    var del = e.target.closest('.fb-del');
+    if (del) {
+      var r = del.closest('.fbr'); if (r) r.remove();
+      if (el('s_fb_list') && !el('s_fb_list').querySelector('.fbr')) fillFallbacks({});
       syncFallbacksToJson();
-    });
-  }
-  el('s_json').addEventListener('input', function () {
-    if (syncingFb) return;
-    try {
-      var draft = JSON.parse(this.value);
-      fillFree(draft.go_free === undefined ? set.routing.go_free : draft.go_free);
-      fillFallbacks(draft.fallbacks === undefined ? (set.routing && set.routing.fallbacks) : draft.fallbacks);
-    } catch (e) { /* 编辑未完成时保留上次有效值 */ }
+      return;
+    }
+    if (e.target.closest('#s_fmt')) {
+      try { el('s_json').value = JSON.stringify(JSON.parse(el('s_json').value), null, 2); say('JSON 已格式化', 'ok'); }
+      catch (er) { say('格式化失败：' + er.message, 'bad'); el('s_json').focus(); }
+      return;
+    }
+    if (e.target.closest('#dreset')) { if (set) { fill(set); say('已还原成代理里现在的设置', ''); } return; }
+    if (e.target.closest('#dsave')) { saveSet(); }
+  });
+  pane.addEventListener('change', function (e) {
+    var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
+    if (t.id === 's_free' || t.id === 's_delta' || t.id === 's_interval' || t.id === 's_proxy_models') { editFree(t); return; }
+    if (t.id === 's_conc_mode' || t.id === 's_conc_overflow') { syncConcUi(); return; }
+    if (t.closest('.fb-src,.fb-dst')) syncFallbacksToJson();
+  });
+  pane.addEventListener('input', function (e) {
+    var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
+    if (t.closest('#s_groups input.gw')) { liveShares(); return; }
+    if (t.closest('.fb-src,.fb-dst')) { syncFallbacksToJson(); return; }
+    if (t.id === 's_json' && !syncingFb && set) {
+      try {
+        var draft = JSON.parse(t.value);
+        fillFree(draft.go_free === undefined ? set.routing.go_free : draft.go_free);
+        fillFallbacks(draft.fallbacks === undefined ? (set.routing && set.routing.fallbacks) : draft.fallbacks);
+      } catch (ex) { /* 编辑未完成时保留上次有效值 */ }
+    }
+  });
+  pane.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.closest('.set-page')) {
+      e.preventDefault(); saveSet();
+    }
   });
   function saveSet() {
-    if (el('dsave').disabled) return;
+    if (!el('dsave') || el('dsave').disabled) return;
     var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [], body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59' }, session: { routing: el('s_route').checked, force: el('s_force').checked, idleMinutes: Number(el('s_idle').value) }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value };
     for (var gi = 0; gi < ins.length; gi++) gw[ins[gi].getAttribute('data-g')] = ins[gi].value === '' ? null : Number(ins[gi].value);   // 各分组的权重：0 = 暂停该组；留空发 null（= 不单设，按 1 算）
     body.groups = { weights: gw };
@@ -3686,9 +3759,15 @@ const PAGE_JS = String.raw`<script>
       effs[k].row.classList.toggle('offg', effs[k].zero);
     }
   }
-  if (el('s_groups')) el('s_groups').addEventListener('input', liveShares);
   if (bref) bref.addEventListener('click', function () { pane.classList.add('loading'); load(); toast('已刷新'); });
+  head.addEventListener('toggle', function (e) {
+    if (e.target && e.target.classList && e.target.classList.contains('gfp')) gfpOpen = !!e.target.open;
+  }, true);
   head.addEventListener('click', function (e) {
+    var tog = e.target.closest('#up_tog');
+    if (tog) { upOpen = !upOpen; applyDrawer(); return; }
+    var gfpBtn = e.target.closest('.rt-gf');
+    if (gfpBtn) { upOpen = true; gfpOpen = true; applyDrawer(); var gfEl = head.querySelector('.gfp'); if (gfEl) gfEl.scrollIntoView({ block: 'nearest' }); return; }
     var b = e.target.closest('#gf_ref');
     if (!b) return;
     e.preventDefault(); e.stopPropagation();
@@ -3696,13 +3775,14 @@ const PAGE_JS = String.raw`<script>
     post('?go_free_refresh=1', {}).then(function (j) { toast(j.coalesced ? '刷新已在进行中（已合并）' : '已触发 Go 免费目录刷新'); load(); })
       .catch(function (er) { b.disabled = false; toast('刷新失败：' + er.message, true); });
   });
+  function setBtnText(btn, txt) { var sp = btn.querySelector('span'); if (sp) sp.textContent = txt; else btn.textContent = txt; }
   if (brst) brst.addEventListener('click', function () {
     if (!brst.classList.contains('warn')) {
-      brst.classList.add('warn'); brst.textContent = '确认清?';
-      clearTimeout(rstTm); rstTm = setTimeout(function () { brst.classList.remove('warn'); brst.textContent = '清熔断'; }, 3000);
+      brst.classList.add('warn'); setBtnText(brst, '确认清?');
+      clearTimeout(rstTm); rstTm = setTimeout(function () { brst.classList.remove('warn'); setBtnText(brst, '清熔断'); }, 3000);
       return;
     }
-    clearTimeout(rstTm); brst.classList.remove('warn'); brst.textContent = '清熔断'; brst.disabled = true;
+    clearTimeout(rstTm); brst.classList.remove('warn'); setBtnText(brst, '清熔断'); brst.disabled = true;
     post('?reset=1', {}).then(function (j) { brst.disabled = false; toast('已清空 ' + (j.cleared || 0) + ' 项熔断'); load(); })
       .catch(function (e) { brst.disabled = false; toast('清空失败：' + e.message, true); });
   });
@@ -3711,18 +3791,7 @@ const PAGE_JS = String.raw`<script>
     post('?save=1', {}).then(function (j) { bsav.disabled = false; toast('状态已写盘' + (j.bytes ? ' ' + Math.round(j.bytes / 1024) + ' KB' : '')); })
       .catch(function (e) { bsav.disabled = false; toast('落盘失败：' + e.message, true); });
   });
-  if (el('s_fmt')) el('s_fmt').addEventListener('click', function () {
-    try { el('s_json').value = JSON.stringify(JSON.parse(el('s_json').value), null, 2); say('JSON 已格式化', 'ok'); }
-    catch (e) { say('格式化失败：' + e.message, 'bad'); el('s_json').focus(); }
-  });
-  if (gear) gear.addEventListener('click', openSet);
-  if (dlg) {
-    dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });   // 点到卡片外面（半透明遮罩）= 关闭；Esc 由浏览器自己关
-    dlg.addEventListener('keydown', function (e) { if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') { e.preventDefault(); saveSet(); } });   // 数字、时间框里回车 = 保存（文本域里回车是换行）
-    el('dgx').addEventListener('click', function () { dlg.close(); });
-    el('dreset').addEventListener('click', function () { if (set) { fill(set); say('已还原成代理里现在的设置', ''); } });
-    el('dsave').addEventListener('click', saveSet);
-  }
+  if (tab() === 'settings') loadSettings();
   fit();                                              // 首屏的服务端 HTML 已经在页面里了：一上来就量一次，图的高度不用等第一次取数（最多一个刷新间隔）才对
   tick();
 })();
@@ -3734,20 +3803,55 @@ function recentHtml(d, tab) {
 <title>relay-hub 中转看板</title>
 <style>
 :root{color-scheme:dark;--bg:#090e16;--card:#111927;--card2:#162032;--fg:#e2ebf6;--dim:#8fa3be;--line:#233248;--line2:#314664;--accent:#5eead4;--up:#93c5fd;--up2:#c4b5fd;--ok:#7ee2a0;--okbg:#153621;--fb:#f5c451;--fbbg:#3a2f10;--er:#ff8f86;--erbg:#3f181a}
-*{box-sizing:border-box}html{overflow-x:hidden}body{margin:0;padding:2px 10px 6px;background:var(--bg);color:var(--fg);font:12px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;overflow-x:hidden}
+*{box-sizing:border-box}html{overflow-x:clip}body{margin:0;padding:4px 10px 8px;background:var(--bg);color:var(--fg);font:12px/1.45 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;overflow-x:clip}
 a{color:var(--dim)}a:hover{color:var(--fg)}
-.top{position:relative;margin-bottom:3px}#head{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:3px 16px}
-#head .stats{padding-right:78px;min-height:30px;align-items:center}#head .live{grid-column:1/-1}
-.top .gear{position:absolute;right:0;top:0;display:flex;align-items:center;justify-content:center;gap:5px;height:30px;margin:0;background:#112b31;color:var(--accent);border-color:#275054;font-weight:600}
-.top .gear:hover{background:#194045;border-color:var(--accent)}
-.gear:before{content:"";width:14px;height:14px;background:currentColor;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M1 4h2m5 0h7M1 12h7m5 0h2'/%3E%3Ccircle cx='5.5' cy='4' r='2.2'/%3E%3Ccircle cx='10.5' cy='12' r='2.2'/%3E%3C/svg%3E") center/contain no-repeat}
+.top{position:relative;margin-bottom:4px}#head{display:grid;gap:4px}
+.head-row{display:flex;align-items:center;flex-wrap:wrap;gap:3px 12px;min-height:28px;padding-right:212px}
+#err{display:block;font-size:11px;line-height:1.4}#err:empty{display:none}
+.top .acts{position:absolute;right:0;top:1px;display:inline-flex;align-items:stretch;gap:0;margin:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--card);height:26px}
+.acts .act{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:0 9px;border:0;border-right:1px solid var(--line);border-radius:0;background:transparent;color:var(--dim);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap;transition:color .15s,background .15s}
+.acts .act:last-child{border-right:0}
+.acts .act[hidden]{display:none}
+.acts .act:hover{color:var(--fg);background:var(--card2)}
+.acts .act.warn{color:var(--fb);background:var(--fbbg)}
+.acts .act:disabled{opacity:.5;cursor:default}
+.acts .act i{width:12px;height:12px;flex:0 0 12px;background:currentColor;display:inline-block}
+.ico-ref{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13.5 8a5.5 5.5 0 1 1-1.6-3.9L14 6'/%3E%3Cpath d='M14 2.5V6h-3.5'/%3E%3C/svg%3E") center/contain no-repeat}
+.ico-rst{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'/%3E%3C/svg%3E") center/contain no-repeat}
+.ico-sav{mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 2.5h8l2.5 2.5v8.5h-11z'/%3E%3Cpath d='M5 2.5v4h5v-4M5 13.5V9h6v4.5'/%3E%3C/svg%3E") center/contain no-repeat}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-h1{font-size:14px;margin:0;letter-spacing:.2px;display:inline-flex;align-items:center}h1:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px rgba(94,234,212,.55);margin:0 7px 0 1px}
-.stats{display:flex;flex-wrap:wrap;gap:2px 12px;color:var(--dim)}.stats>span{display:inline-flex;align-items:baseline;gap:4px}.stats b{color:var(--fg);font-weight:600}.err{color:var(--er)}
-.tabs{display:flex;gap:2px;margin:0;border-bottom:1px solid var(--line)}
-.tabs a{display:block;padding:2px 11px;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;color:var(--dim);text-decoration:none;transition:color .15s,background .15s}
+h1{font-size:14px;margin:0;letter-spacing:.2px;display:inline-flex;align-items:center;white-space:nowrap}h1:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px rgba(94,234,212,.55);margin:0 7px 0 1px;flex-shrink:0}
+.stats{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;color:var(--dim);font-size:11px}.stats>span{display:inline-flex;align-items:baseline;gap:3px;white-space:nowrap}.stats b{color:var(--fg);font-weight:600}.err{color:var(--er)}
+.rt-strip{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:4px 10px;background:linear-gradient(90deg,rgba(94,234,212,.06),rgba(17,25,39,.92) 28%,rgba(196,181,253,.05));border:1px solid var(--line);border-radius:8px;min-height:30px}
+.rt-seg{display:inline-flex;align-items:center;flex-wrap:wrap;gap:3px 7px;min-width:0}
+.rt-seg+.rt-seg{padding-left:10px;border-left:1px solid var(--line)}
+.rt-right{margin-left:auto;justify-content:flex-end}
+.rt-badge{display:inline-flex;align-items:center;gap:4px;padding:0 6px;height:18px;border-radius:999px;background:rgba(94,234,212,.12);color:var(--accent);font-size:11px;font-weight:600;white-space:nowrap}
+.rt-badge .pulse{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 6px var(--accent)}
+.rt-kv{color:var(--dim);white-space:nowrap}.rt-kv b{color:var(--fg);font-weight:600}
+.rt-kv.hot b{color:var(--accent)}.rt-kv.warn b{color:var(--fb)}
+.rt-actm{padding:0 5px;border-radius:4px;background:var(--card2);border:1px solid var(--line);color:var(--up);font-size:10px;line-height:16px;white-space:nowrap}
+.rt-conc.lim{padding:1px 7px;border-radius:6px;background:rgba(245,196,81,.09);border:1px solid rgba(245,196,81,.28)}
+.rt-ad{color:var(--dim);font-size:11px;min-width:0}.rt-ad b{color:var(--fg)}
+.rt-pill{display:inline-flex;align-items:center;gap:4px;padding:0 7px;height:20px;border-radius:999px;background:var(--card2);border:1px solid var(--line);color:var(--dim);font-size:11px;line-height:1;white-space:nowrap}
+.rt-pill b{color:var(--fg);font-weight:600}
+.rt-pill.ov{background:rgba(94,234,212,.09);border-color:rgba(94,234,212,.32);color:var(--accent)}
+.rt-pill.qerr b{color:var(--fb)}
+.rt-pill.rt-night.on{background:rgba(196,181,253,.12);border-color:rgba(196,181,253,.4);color:var(--up2)}
+.rt-pill .sk{flex:0 0 auto;color:var(--dim)}.rt-pill .sv{color:var(--dim)}.rt-pill .sv b{color:var(--accent)}
+button.rt-pill{font-family:inherit;cursor:pointer;transition:border-color .15s,color .15s}button.rt-pill:hover{border-color:var(--accent);color:var(--fg)}
+.rt-tog{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border:1px solid var(--line2);border-radius:999px;background:var(--card);color:var(--fg);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap;transition:border-color .15s,color .15s,background .15s}
+.rt-tog:hover{border-color:var(--accent);color:var(--accent);background:#12252a}
+.rt-tog .chev{width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg) translateY(-1px);transition:transform .15s}
+.rt-tog[aria-expanded="true"] .chev{transform:rotate(-135deg) translateY(-1px)}
+.up-drawer{margin-top:4px;padding:6px;background:rgba(17,25,39,.75);border:1px solid var(--line);border-radius:8px}
+.up-drawer[hidden]{display:none}
+.bar{display:flex;align-items:flex-end;margin:0 0 3px}.tabs{display:flex;gap:2px;flex:1 1 auto;min-width:0;margin:0;border-bottom:1px solid var(--line)}
+.tabs a{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:4px 15px;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;color:var(--dim);text-decoration:none;white-space:nowrap;transition:color .15s,background .15s}
 .tabs a:hover{color:var(--fg);background:rgba(255,255,255,.04)}.tabs a.on{color:var(--accent);background:var(--card);border-color:var(--line);font-weight:600;box-shadow:inset 0 -2px var(--accent)}
-h2{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;font-weight:600;margin:4px 0 2px}h2 span{color:var(--dim);font-weight:400}h2 a{color:var(--dim)}
+.tabs a[href="?tab=settings"]{margin-left:auto}
+.tabs a[href="?tab=settings"]::before{content:"";width:12px;height:12px;flex:0 0 12px;background:currentColor;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M1 4h2m5 0h7M1 12h7m5 0h2'/%3E%3Ccircle cx='5.5' cy='4' r='2.2'/%3E%3Ccircle cx='10.5' cy='12' r='2.2'/%3E%3C/svg%3E") center/contain no-repeat}
+h2{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;font-weight:600;margin:3px 0 2px}h2 span{color:var(--dim);font-weight:400}h2 a{color:var(--dim)}
 h3{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;font-weight:600;margin:4px 0 2px}h3 span{color:var(--dim);font-weight:400}
 .ms{margin-left:6px;padding:0 6px;border-radius:999px;font-size:11px;line-height:16px}.ms.er{background:var(--erbg);color:var(--er)}.ms.fb{background:var(--fbbg);color:var(--fb)}
 #pane{transition:opacity .15s}#pane.loading{opacity:.45}
@@ -3780,27 +3884,27 @@ h3{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;font-size:12px;f
 .qpmh{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px;font-size:11px}
 .qpmc{color:var(--fb);font-weight:600}.qpmt{color:var(--dim)}
 .qpmm{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,Consolas,monospace;color:var(--fg);user-select:text}
-table{width:100%;border-collapse:separate;border-spacing:0 1px}th{text-align:left;color:var(--dim);font-weight:500;font-size:12px;padding:1px 5px;white-space:nowrap}
-td{background:var(--card);padding:1px 5px;vertical-align:middle;white-space:nowrap}td.n,th.n{text-align:right}
+table{width:100%;border-collapse:separate;border-spacing:0 1px}th{text-align:left;color:var(--dim);font-weight:500;font-size:11px;padding:2px 5px;white-space:nowrap}
+td{background:var(--card);padding:2px 5px;vertical-align:middle;white-space:nowrap}td.n,th.n{text-align:right}
 .ut{width:auto;min-width:270px;align-self:center;margin-top:2px}.ut th,.ut td{padding:0 4px}.ut td.swc{padding-right:2px}.ut td.lv{white-space:normal;min-width:96px}.ut tr.sum td{color:var(--fg);font-weight:600}.sl{display:inline-block;width:14px;min-width:12px;height:3px;border-radius:2px;flex-shrink:0}
 .nt{color:var(--dim);margin-left:6px}
 .rg{color:var(--dim);margin:0 4px}.rgc{color:var(--dim)}
 .wrap{overflow-x:auto}.tg{min-width:860px}
 tr.gr td:first-child{border-radius:6px 0 0 6px}tr.gr td:last-child{border-radius:0 6px 6px 0}tr.gr td.st{white-space:normal;min-width:160px;max-width:560px;font-size:12px}
 tr.gr.offg td{opacity:.72}.gp{color:var(--fb);font-weight:600}
-tr.r td:first-child,tr.sr td:first-child{box-shadow:inset 3px 0 0 var(--gc);border-radius:6px 0 0 6px;padding-left:10px}tr.r td:last-child,tr.sr td:last-child{border-radius:0 6px 6px 0}
+tr.r td:first-child,tr.sr td:first-child{box-shadow:inset 3px 0 0 var(--gc);border-radius:6px 0 0 6px;padding-left:9px}tr.r td:last-child,tr.sr td:last-child{border-radius:0 6px 6px 0}
 tr.sr.p1 td:first-child{--gc:var(--up)}tr.sr.p2 td:first-child{--gc:var(--up2)}
 code.sid{font:12px ui-monospace,Consolas,"Courier New",monospace;color:var(--fg);cursor:pointer;border-bottom:1px dashed rgba(143,163,190,.3)}.sid:hover{color:var(--accent)}
-.fwrap{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.fm{max-width:100%;width:255px;min-width:200px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
-.fm:hover{border-color:var(--dim)}
+.fwrap{display:inline-flex;align-items:center;gap:4px;flex-wrap:nowrap}
+.fm{width:170px;min-width:136px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
+.fm:hover,.fe:hover{border-color:var(--dim)}
 .fm.on,.fe.on{color:var(--accent);border-color:var(--accent);font-weight:600}
-.fe{width:118px;min-width:104px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
-.ff{width:88px;min-width:80px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 5px;font-size:12px;font-family:inherit;cursor:pointer}
+.fe{width:82px;min-width:74px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
+.ff{width:72px;min-width:66px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
 .ff:hover:not(:disabled){border-color:var(--dim)}
 .ff.off{color:var(--er);border-color:var(--er);font-weight:600}
 .fm:disabled,.fe:disabled,.ff:disabled{opacity:.55;cursor:default}
-.sp{background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer}
+.sp{width:56px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
 .sp:hover{border-color:var(--dim)}
 .sp.hi{color:var(--ok);border-color:var(--ok);font-weight:600}
 .sp.lo{color:var(--fb);border-color:var(--fb);font-weight:600}
@@ -3808,239 +3912,187 @@ code.sid{font:12px ui-monospace,Consolas,"Courier New",monospace;color:var(--fg)
 .spb{display:inline-block;margin-left:5px;padding:0 5px;border-radius:999px;font-size:10px;line-height:15px;font-weight:600}
 .spb.hi{background:var(--okbg);color:var(--ok)}
 .spb.lo{background:var(--fbbg);color:var(--fb)}
-.fr{margin:6px 2px 0;color:var(--dim);font-size:12px}.fr summary{cursor:pointer}.fr p{margin:4px 0 0;line-height:1.6}.sep{color:var(--dim);margin:0 6px}
+.fr{margin:6px 2px 0;color:var(--dim);font-size:12px}.fr summary{cursor:pointer}.fr p{margin:4px 0 0;line-height:1.6}.sep{color:var(--dim);margin:0 5px}
 tr.r[data-q]{cursor:pointer}tr.r:hover td,tr.gr:hover td,.ut tr:hover td,tr.sr:hover td,tr.r.act td{background:#1b283b}.ehint{color:#8fb4ff;font-size:11px}
-td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;min-width:120px}
-.k,.g,.b{display:inline-block;border-radius:999px;padding:0 5px;font-size:12px;line-height:16px;margin:0}
+td.t{color:var(--dim)}td.d{color:var(--dim);font-size:12px;min-width:110px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.ts th,table.ts td{padding:3px 4px}
+table.ts td.nc{max-width:190px;overflow:hidden;text-overflow:ellipsis}
+table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+.k,.g,.b{display:inline-block;border-radius:999px;padding:0 5px;font-size:11px;line-height:16px;margin:0}
 .k{border:1px solid;font-family:ui-monospace,Consolas,monospace}.k.off{opacity:.55;text-decoration:line-through}
 .g{color:#090e16;font-weight:700}.b.ok{background:var(--okbg);color:var(--ok)}.b.fb{background:var(--fbbg);color:var(--fb)}.b.er{background:var(--erbg);color:var(--er)}
-.m{font-weight:600}.mn{white-space:nowrap}.dot{font-size:9px;vertical-align:1px;margin-right:4px}.arrow{color:var(--dim);margin:0 5px}
+.m{font-weight:600}.mn{white-space:nowrap}.dot{font-size:9px;vertical-align:1px;margin-right:3px}.arrow{color:var(--dim);margin:0 4px}
 .dim{color:var(--dim)}.code{color:var(--er);font-weight:600}.empty{color:var(--dim);padding:10px;background:var(--card);border:1px solid var(--line);border-radius:8px}
-.live{width:100%;display:flex;flex-wrap:wrap;align-items:stretch;gap:6px;color:var(--dim)}
-.up,.side{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--card);border:1px solid var(--line);border-radius:8px;padding:3px 10px;min-width:0}
-.up{flex:1 1 280px;display:flex;flex-direction:column;justify-content:center;gap:2px}.up.wide{flex:1.5 1 430px}
-.uph,.upq,.srow{display:flex;align-items:center;flex-wrap:wrap;gap:2px 9px;min-width:0}.uph,.srow{white-space:nowrap}
+.live{width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:6px;color:var(--dim)}
+.up{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--card);border:1px solid var(--line);border-radius:7px;padding:4px 10px;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:2px}
+.uph,.upq{display:flex;align-items:center;flex-wrap:wrap;gap:2px 9px;min-width:0}.uph{white-space:nowrap}
 .uph .provider{font-size:12px}.un{white-space:nowrap}.un em{font-style:normal;color:var(--dim)}
 .live b{color:var(--fg)}.qerr{margin-left:auto}.qerr b{color:var(--fb)}
-.upq{color:var(--dim);min-height:16px}.qlabel,.qna,.qkey{color:var(--dim)}.qmeters{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 9px}
-.meter{display:inline-flex;align-items:center;gap:5px;cursor:help;white-space:nowrap}.meter .ml{color:var(--dim)}
-.meter i{width:46px;height:5px;border-radius:999px;background:linear-gradient(to right,var(--hue) var(--pct),#1e293b var(--pct))}
-.side{flex:0 1 auto;display:flex;flex-direction:column;justify-content:center;gap:2px}
-.sk{color:var(--dim);flex:0 0 4.2em}.sv{color:var(--dim);min-width:0}.sv b{color:var(--accent)}
+.upq{color:var(--dim);min-height:16px}.qlabel,.qna,.qkey{color:var(--dim);font-size:11px;white-space:nowrap}.qmeters{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 8px}
+.meter{display:inline-flex;align-items:center;gap:4px;cursor:help;white-space:nowrap;font-size:11px}.meter .ml{color:var(--dim)}
+.meter i{width:38px;height:5px;border-radius:999px;background:linear-gradient(to right,var(--hue) var(--pct),#1e293b var(--pct))}
+.sk{color:var(--dim)}.sv{color:var(--dim);min-width:0}.sv b{color:var(--accent)}
 .kn{color:var(--accent);margin-right:8px;font-size:11px}.lk{white-space:nowrap}.tg td:nth-child(5){white-space:normal}
 .provider{color:var(--up);font-weight:600;white-space:nowrap}.provider.alt{color:var(--up2)}
-.bar{display:flex;align-items:flex-end;gap:6px;min-width:0;margin:2px 0}.bar .tabs{flex:1 1 auto;min-width:0;margin:0}
-.acts{display:flex;align-items:center;gap:4px;flex:0 0 auto;margin:0 0 2px}
-.act,.gear{flex:0 0 auto;padding:1px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--dim);font:inherit;cursor:pointer;transition:color .15s,border-color .15s,background .15s}
-.act:hover,.gear:hover{color:var(--fg);border-color:var(--line2);background:var(--card2)}
-.gear{margin:0 0 2px;color:var(--fg)}.act.warn{border-color:var(--fb);color:var(--fb);background:var(--fbbg)}
-.act:disabled{opacity:.55;cursor:default}
-.flt{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:4px 0 5px}
-.flts{display:inline-flex;gap:3px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:2px}
+.flt{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:3px 0 4px}
+.flts{display:inline-flex;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:2px}
 .fc{background:none;border:0;color:var(--dim);font:inherit;font-size:11px;padding:1px 8px;border-radius:4px;cursor:pointer}.fc:hover{color:var(--fg)}.fc.on{background:var(--card2);color:var(--accent);font-weight:600}
 .fs{flex:1 1 180px;max-width:300px;min-width:120px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}.fs:focus{outline:none;border-color:var(--accent)}
 .fltc{color:var(--dim);font-size:11px}
 .toast{position:fixed;right:14px;bottom:14px;z-index:80;padding:6px 12px;border-radius:8px;background:var(--card2);border:1px solid var(--accent);color:var(--accent);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.55)}.toast[hidden]{display:none}.toast.bad{border-color:var(--er);color:var(--er)}
-.dlg{width:min(680px,calc(100vw - 24px));max-height:calc(100vh - 36px);padding:0;border:1px solid var(--line2);border-radius:12px;background:#101722;color:var(--fg);box-shadow:0 18px 48px rgba(0,0,0,.72);overflow:hidden}
-.dlg[open]{display:flex;flex-direction:column}.dlg::backdrop{background:rgba(4,7,12,.72);backdrop-filter:blur(2px)}
-.dcard{display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
-.dh{flex:0 0 auto;display:flex;align-items:baseline;gap:2px 10px;padding:9px 14px;border-bottom:1px solid var(--line);background:#151e2c}.dh b{font-size:13px;flex:0 0 auto;white-space:nowrap}.dh span{color:var(--dim);flex:1 1 auto;min-width:0;font-size:11px}
-.dx{flex:0 0 auto;align-self:center;background:none;border:0;color:var(--dim);font-size:18px;line-height:1;padding:2px 8px;cursor:pointer;border-radius:6px}.dx:hover{color:var(--fg);background:rgba(255,255,255,.08)}
-.db{flex:1 1 auto;padding:4px 14px 10px;overflow-y:auto;min-height:0}.ds{padding:8px 0;border-bottom:1px solid var(--line)}.ds:last-child{border-bottom:0}
-.dlg h4{margin:0 0 5px;font-size:12px;font-weight:600;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
-.dlg p{margin:2px 0 5px;line-height:1.5}
-.fld{display:inline-flex;align-items:center;gap:5px;margin:2px 14px 3px 0;white-space:nowrap}
-.dlg input{font:inherit;font-size:12px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 7px}
-.dlg input[type=number]{width:68px;text-align:right}.dlg input[type=time]{padding:2px 5px}
-.dlg input:focus{outline:none;border-color:var(--accent)}.dlg input[type=checkbox]{accent-color:var(--accent);margin:0 4px 0 0;padding:0;width:14px;height:14px}
-.dlg select{font:inherit;font-size:12px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 7px}.dlg select:focus{outline:none;border-color:var(--accent)}
-.chk{display:inline-flex;align-items:center;font-weight:400;color:var(--fg);margin:2px 14px 2px 0}
-.grp{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px 10px;margin:4px 0 6px}
-.grp .gr{display:grid;grid-template-columns:auto 1fr auto auto;align-items:center;gap:8px;padding:5px 8px;background:var(--card);border:1px solid var(--line);border-radius:7px;white-space:nowrap}
-.grp .gr.offg{opacity:.72;border-style:dashed}.grp .gr .fld{margin:0}.grp .gr .gw{width:58px}.gsh{color:var(--dim);min-width:44px;text-align:right}
+.set-page{display:flex;flex-direction:column;gap:8px;padding-bottom:8px;min-width:0}
+.set-bar{position:sticky;top:0;z-index:4;display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:5px 8px;background:rgba(16,25,38,.94);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:8px}
+.set-nav{display:flex;gap:4px;flex:0 1 auto}
+.set-nav button{padding:4px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card2);color:var(--fg);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.set-nav button:hover,.set-nav button:focus-visible{color:var(--accent);border-color:var(--accent);background:#183538}
+.set-tip{color:var(--dim);font-size:11px;margin-left:auto}
+.set-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start}
+.set-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-width:0}
+.set-card h3{font-size:13px;color:var(--accent);margin:0 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line);scroll-margin-top:46px}
+.set-page .ds{padding:8px 0;border-bottom:1px solid var(--line);min-width:0}.set-page .ds:last-child{border-bottom:0;padding-bottom:2px}
+.set-page h4{margin:0 0 5px;font-size:12px;font-weight:600;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
+.set-page p{margin:3px 0 4px;line-height:1.45}
+.fline{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;margin:2px 0}
+.fld{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.set-page input,.set-page select{font:inherit;font-size:12px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 7px;min-width:0;max-width:100%}
+.set-page input[type=number]{width:68px;text-align:right}.set-page input[type=time]{padding:2px 5px}
+.set-page input:focus,.set-page select:focus{outline:none;border-color:var(--accent)}.set-page input[type=checkbox]{accent-color:var(--accent);margin:0 4px 0 0;padding:0;width:14px;height:14px;flex:none}
+.chk{display:inline-flex;align-items:center;font-weight:400;color:var(--fg);cursor:pointer}
+.grp{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:6px 8px;margin:4px 0 6px}
+.grp .gr{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;padding:5px 8px;background:var(--card2);border:1px solid var(--line);border-radius:7px;white-space:nowrap}
+.grp .gr .dim{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.grp .gr.offg{opacity:.72;border-style:dashed}.grp .gr .fld{margin:0}.grp .gr .gw{width:56px}.gsh{color:var(--dim);min-width:44px;text-align:right;font-size:11px}
 .fbl{display:grid;gap:6px;margin:4px 0 6px;min-width:0;max-width:100%}
 .fbr{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1.25fr) auto;align-items:center;gap:6px;min-width:0;max-width:100%}
 .fbr input{min-width:0;width:100%}.fb-ar{color:var(--dim);font-weight:600}
-.tj{display:block;width:100%;height:170px;margin-top:6px;padding:7px 9px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical;tab-size:2}
+.tj{display:block;width:100%;height:200px;margin-top:6px;padding:7px 9px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical;tab-size:2}
 .tj:focus{outline:none;border-color:var(--accent)}
-.df{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid var(--line);background:#151e2c}
-.dmsg{flex:1 1 auto;min-width:0;max-height:60px;overflow:auto;color:var(--dim)}.dmsg.ok{color:var(--accent)}.dmsg.bad{color:var(--er)}
+.df{position:sticky;bottom:0;z-index:4;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line2);border-radius:9px;background:rgba(21,30,44,.96);backdrop-filter:blur(6px)}
+.dmsg{flex:1 1 auto;min-width:0;max-height:56px;overflow:auto;color:var(--dim);font-size:12px}.dmsg.ok{color:var(--accent)}.dmsg.bad{color:var(--er)}
 .dbtn{flex:0 0 auto;padding:4px 16px;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#06201c;font:inherit;font-weight:600;cursor:pointer}.dbtn:hover{filter:brightness(1.08)}.dbtn:disabled{opacity:.6;cursor:default}
 .dbtn.ghost{background:none;color:var(--fg);border-color:var(--line);font-weight:400}.dbtn.ghost:hover{border-color:var(--dim);filter:none}
 .dbtn.mini{padding:1px 8px;font-size:11px}
-.nc{max-width:300px;overflow:hidden;text-overflow:ellipsis}
-.nb{margin-left:5px;padding:0 5px;border:1px solid var(--line);border-radius:5px;background:none;color:var(--dim);font:12px/15px ui-monospace,Consolas,monospace;cursor:pointer;vertical-align:1px}.nb:hover{color:var(--fg);border-color:var(--dim)}
-.snt{margin-left:6px;color:var(--dim)}
-.sn{display:inline-block;max-width:150px;margin-left:6px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;color:var(--dim)}
-.ni{width:170px;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--accent);border-radius:6px;padding:1px 6px;font-family:inherit;font-size:12px}
-.upq em{font-style:normal}.upq em.upd{color:var(--dim)}
-.gfp{margin-top:3px;border-top:1px dashed var(--line);padding-top:2px;font-size:11px}
+.set-page .free-opt{padding:9px 12px;background:#11272e;border:1px solid #23484f;border-radius:9px;margin:2px 0 4px}
+.free-opt label{display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:600;cursor:pointer}
+.free-opt p{margin:3px 0 0}.free-opt code{color:var(--accent)}
+.set-page .free-opt input{appearance:none;display:grid;align-items:center;width:40px;height:22px;flex:none;margin:0;border:0;border-radius:20px;cursor:pointer;background:#475b72;padding:0}
+.free-opt input:before{content:"";display:block;width:16px;height:16px;border-radius:50%;background:white;transform:translateX(3px);transition:transform .15s}
+.free-opt input:checked{background:var(--accent)}.free-opt input:checked:before{transform:translateX(21px);background:#062824}
+.nc{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.nb{margin-left:4px;padding:0 4px;border:1px solid var(--line);border-radius:4px;background:none;color:var(--dim);font:11px/14px ui-monospace,Consolas,monospace;cursor:pointer;vertical-align:1px}.nb:hover{color:var(--fg);border-color:var(--dim)}
+.snt{margin-left:5px;color:var(--dim)}
+.sn{display:inline-block;max-width:120px;margin-left:5px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;color:var(--dim)}
+.ni{width:150px;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--accent);border-radius:6px;padding:1px 6px;font-family:inherit;font-size:12px}
+.upq em,.rt-quota em{font-style:normal}.upq em.upd,.rt-quota em.upd{color:var(--dim)}
+.gfp{margin-top:6px;border-top:1px dashed var(--line);padding-top:5px;font-size:11px}
 .gfp summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 9px;cursor:pointer;list-style:none}
 .gfp summary::-webkit-details-marker{display:none}
-.gfs{padding:0 6px;border-radius:999px;font-weight:600;background:#1e293b;color:var(--dim)}
-.ef{display:inline-block;margin-left:6px;padding:0 5px;font-size:10px;line-height:15px;border-radius:4px;border:1px solid var(--line);color:var(--dim);background:var(--card2);vertical-align:1px;font-weight:400}
+.gfs{padding:0 6px;border-radius:999px;font-weight:600;background:#1e293b;color:var(--dim);font-size:10px;line-height:16px}
+.ef{display:inline-block;margin-left:5px;padding:0 4px;font-size:10px;line-height:14px;border-radius:4px;border:1px solid var(--line);color:var(--dim);background:var(--card2);vertical-align:1px;font-weight:400}
 .ef.on{color:var(--accent);border-color:var(--accent)}
 .gfs.ready{background:var(--okbg);color:var(--ok)}.gfs.stale{background:var(--fbbg);color:var(--fb)}.gfs.blocked,.gfs.empty{background:var(--erbg);color:var(--er)}
-.gfb{padding:1px 8px;font-size:11px;margin-left:auto}
-.gftw{overflow-x:auto;margin-top:4px}
+.gfb{padding:2px 8px;font-size:11px;margin-left:auto;border:1px solid var(--line);border-radius:6px;background:var(--card2);color:var(--fg);cursor:pointer}
+.gfb:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}.gfb:disabled{opacity:.5;cursor:default}
+.gftw{overflow-x:auto;margin-top:4px;max-height:36vh;overscroll-behavior:contain}
 .gft{width:100%;border-collapse:collapse;font-size:11px}.gft th,.gft td{padding:2px 5px;border-bottom:1px solid var(--line)}
-.gft tr.offg td{opacity:.65}
+.gft th{position:sticky;top:0;background:var(--card2)}.gft tr.offg td{opacity:.65}
 .gfp summary .sk{flex-basis:auto;white-space:nowrap}
 .gfp summary:before{content:"";width:6px;height:6px;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 .gfp[open] summary:before{transform:rotate(45deg)}
-.gfp summary:hover .sk,.free-opt code{color:var(--accent)}
-.gfp summary b{overflow-wrap:anywhere}.gfmeta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-top:6px}
-.gftw{max-height:32vh;overscroll-behavior:contain}.gft th{position:sticky;top:0;background:var(--card2)}
-.bar .tabs a{padding:5px 16px}.acts .act{padding:3px 11px}
-.set-nav{position:sticky;z-index:2;top:-4px;display:flex;gap:4px;padding:6px 0;background:#101926;border-bottom:1px solid var(--line)}
-.set-nav button{flex:1;min-width:0;padding:8px 1px;border:0;border-radius:6px;background:var(--card2);color:var(--fg);font:inherit;cursor:pointer}
-.set-nav button:hover,.set-nav button:focus-visible{color:var(--accent);background:#183538}
-.db h3{font-size:14px;color:var(--accent);margin:14px 0 2px;scroll-margin-top:52px}
-@media(min-width:1041px){.live:has(.up:nth-of-type(3)){display:grid;grid-template-columns:1fr 1.7fr .94fr 1.16fr}.live>.up,.live>.side{min-width:0}.live:has(.up:nth-of-type(3)) .srow{display:grid;grid-template-columns:4.2em minmax(0,1fr);white-space:normal;overflow-wrap:anywhere}}
-.dlg .ds{padding:10px 0}.dlg .free-opt{padding:10px 12px;background:#11272e;border:1px solid #23484f;border-radius:9px;margin:10px 0 0}
-.free-opt label{display:flex;justify-content:space-between;align-items:center;font-size:14px;font-weight:600;cursor:pointer}
-.free-opt p{margin:3px 0 0}.dlg .free-opt input{appearance:none;display:grid;align-items:center;width:40px;height:23px;flex:none;margin:0;border:0;border-radius:20px;cursor:pointer;background:#475b72}
-.free-opt input:before{content:"";display:block;width:17px;height:17px;border-radius:50%;background:white;transform:translateX(3px);transition:transform .15s}
-.dlg .free-opt input:checked{background:var(--accent)}.free-opt input:checked:before{transform:translateX(20px);background:#062824}
-.dlg input:focus-visible,.dlg select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.grp .gr .dim{overflow:hidden;text-overflow:ellipsis;min-width:0}.grp .gr{grid-template-columns:auto minmax(0,1fr) auto auto}
-@media (max-width:1040px){.uu{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:1040px){
-  table:has(tr.sr),table:has(tr.sr)>tbody{display:block;width:100%;min-width:0}
-  table:has(tr.sr) tr:has(th){display:none}
-  tr.sr:not([hidden]){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));align-items:center;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:6px 0;padding:6px;row-gap:4px}
-  tr.sr td{min-width:0;max-width:none;padding:2px 4px;background:none;white-space:normal;overflow-wrap:anywhere}
-  tr.sr td:first-child{grid-column:1;grid-row:1}
-  tr.sr td.nc{grid-column:2/-1;grid-row:1;text-align:right}
-  tr.sr td:nth-child(4){grid-column:2/-1}
-  tr.sr td:nth-child(n+5):nth-child(-n+12){font-size:11px;text-align:left}
-  tr.sr td:nth-child(n+5):nth-child(-n+12)::before{display:block;color:var(--dim)}
-  tr.sr td:nth-child(5)::before{content:"成功"}
-  tr.sr td:nth-child(6)::before{content:"最近输入"}
-  tr.sr td:nth-child(7)::before{content:"峰值"}
-  tr.sr td:nth-child(8)::before{content:"疑似压缩"}
-  tr.sr td:nth-child(9)::before{content:"平均间隔"}
-  tr.sr td:nth-child(10)::before{content:"间隔数"}
-  tr.sr td:nth-child(11)::before{content:"最近压缩"}
-  tr.sr td:nth-child(12)::before{content:"压缩前→后"}
-  tr.sr td.fc{grid-column:1/-1;grid-row:3}
-  tr.sr select.fm{flex:1;min-width:160px}
-  tr.sr select.fm,tr.sr select.fe,tr.sr select.ff{width:auto;min-height:36px;font-size:13px}
-  tr.sr select.fe{min-width:112px}
-  tr.sr select.ff{min-width:92px}
+.gfp summary:hover .sk{color:var(--accent)}
+.gfp summary b{overflow-wrap:anywhere}.gfmeta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-top:5px}
+@media (max-width:1040px){
+  .uu,.set-grid{grid-template-columns:minmax(0,1fr)}
+  table.ts,table.ts>tbody{display:block;width:100%;min-width:0}
+  table.ts tr:has(th){display:none}
+  table.ts tr.sr:not([hidden]){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));align-items:center;background:var(--card);border:1px solid var(--line);border-radius:8px;margin:5px 0;padding:5px 6px;gap:3px 4px}
+  table.ts tr.sr td{min-width:0;max-width:none;padding:1px 3px;background:none;white-space:normal;overflow-wrap:anywhere}
+  table.ts tr.sr td:first-child{grid-column:1;grid-row:1}
+  table.ts tr.sr td.nc{grid-column:2/-1;grid-row:1;text-align:right}
+  table.ts tr.sr td:nth-child(3){grid-column:1;grid-row:2}
+  table.ts tr.sr td:nth-child(4){grid-column:2/4;grid-row:2}
+  table.ts tr.sr td.pc{grid-column:4;grid-row:2;justify-self:end}
+  table.ts tr.sr td:nth-child(n+5):nth-child(-n+12){font-size:11px;text-align:left}
+  table.ts tr.sr td:nth-child(n+5):nth-child(-n+12)::before{display:block;color:var(--dim);font-size:10px}
+  table.ts tr.sr td:nth-child(5)::before{content:"成功"}
+  table.ts tr.sr td:nth-child(6)::before{content:"最近输入"}
+  table.ts tr.sr td:nth-child(7)::before{content:"峰值"}
+  table.ts tr.sr td:nth-child(8)::before{content:"压缩"}
+  table.ts tr.sr td:nth-child(9)::before{content:"均值间隔"}
+  table.ts tr.sr td:nth-child(10)::before{content:"间隔"}
+  table.ts tr.sr td:nth-child(11)::before{content:"最近压缩"}
+  table.ts tr.sr td:nth-child(12)::before{content:"前 → 后"}
+  table.ts tr.sr td.fc{grid-column:1/-1;grid-row:5;margin-top:2px}
+  table.ts .fwrap{display:flex;flex-wrap:wrap;width:100%;gap:4px}
+  table.ts select.fm{flex:1 1 160px;min-width:0;width:auto}
+  table.ts select.fe{flex:1 1 92px;min-width:0;width:auto}
+  table.ts select.ff{flex:0 1 82px;min-width:0;width:auto}
+  table.ts select.fm,table.ts select.fe,table.ts select.ff,table.ts select.sp{min-height:32px;font-size:12px}
 }
 @media(max-width:720px){
-  body{padding:6px 8px 14px}
-  h1{font-size:14px;min-height:40px}
-  #head{display:block}#head .stats{gap:2px 12px;padding:0;min-height:24px;margin-bottom:4px;font-size:12px}
-  #head .stats>span:nth-child(1),#head .stats>span:nth-child(2),#head .stats>span:nth-child(5){display:none}
-  .top .gear{height:40px;padding:0 12px;font-size:13px}
-  .top .gear:before{width:16px;height:16px}
-  .bar .tabs a{flex:1 0 auto;text-align:center;padding:10px 5px;font-size:13px}
-  .bar .acts{position:absolute;right:86px;top:6px;gap:5px}
-  .bar .acts .act{min-height:40px;padding:0 8px;font-size:12px}
-  .bar .acts .act[hidden]{display:none}
-  .gfp summary{min-height:34px;gap:3px 7px}.gfp summary .sk{flex-basis:auto}
-  .gfp summary>span:nth-child(3){order:4;flex:1 1 100%}
-  .gfp summary>span:nth-child(4){margin-left:auto}
-  .live .side{flex-direction:row;justify-content:space-between;flex-wrap:wrap;gap:2px 10px}
-  .live .srow{flex:1 1 100%;display:grid;grid-template-columns:4.3em 1fr;gap:1px 5px}.srow .sk{flex-basis:auto}
+  body{padding:4px 7px 12px}
+  h1{font-size:13px;min-height:26px}
+  .head-row{padding-right:158px;min-height:26px;gap:2px 6px}
+  .stats .meta-pill{display:none}
+  .stats .meta-time{font-size:10px}
+  .top .acts{height:26px}
+  .acts .act{padding:0 6px;font-size:10px;gap:3px}
+  .rt-strip{padding:4px 7px;gap:3px 6px;font-size:11px;min-width:0}
+  .rt-seg{max-width:100%;min-width:0}
+  .rt-seg+.rt-seg{padding-left:0;border-left:0}
+  .rt-right{margin-left:0;justify-content:flex-start}
+  .rt-ad{font-size:10px;overflow-wrap:anywhere}
+  .rt-pill{white-space:normal;height:auto;min-height:20px;line-height:1.3;padding:2px 7px;border-radius:7px;max-width:100%;flex-wrap:wrap;overflow-wrap:anywhere}
+  .meter i{width:26px}
+  .tabs{overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .tabs a{flex:1 0 auto;padding:7px 4px;font-size:12px}
+  .tabs a[href="?tab=settings"]{margin-left:0}
+  .live{grid-template-columns:minmax(0,1fr)}
   .gftw,.wrap,table.ut{overscroll-behavior-x:contain}
-  .bar{flex-wrap:wrap;gap:4px;margin:4px 0}
-  .bar .tabs{flex:1 1 100%;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
-  .tabs a{padding:5px 10px;white-space:nowrap}
-  .acts{margin-left:auto;gap:3px}.act,.gear{padding:4px 8px;font-size:11px}
-  .live{gap:5px}
-  .up,.up.wide,.side{flex:1 1 100%;padding:5px 9px}
-  .uph,.srow{white-space:normal}
-  .upq{gap:2px 6px}.qmeters{gap:2px 7px}.meter i{width:34px}
-  .gfb{min-width:40px;min-height:40px;padding:6px 10px}
-  h2 span,h3 span{font-size:11px}
   .u{--ch:max(180px,calc(100vh - 250px - var(--lh,190px) - var(--qh,60px)));overflow-x:visible}
   table.ut{display:block;width:100%;min-width:0;overflow-x:auto;-webkit-overflow-scrolling:touch}
   .wrap{-webkit-overflow-scrolling:touch}
   .wrap th:first-child,.wrap td:first-child{position:sticky;left:0;z-index:1;background:var(--card)}
   .wrap th:first-child{background:var(--bg)}
   .wrap tr:hover td:first-child,.wrap tr.act td:first-child{background:#1b283b}
+  table.ts td:first-child{position:static;background:none}
   .tg{min-width:620px}
-  th,td{padding:3px 5px}
-  .fm,.fe{min-height:28px}.nb{min-width:24px;min-height:22px;line-height:20px}
-  .flt{gap:4px}.fs{max-width:none;min-width:100px;padding:4px 8px}.fc{padding:3px 8px}
+  td.d{max-width:200px}
+  .nb{min-width:22px;min-height:22px;line-height:20px}
+  .flt{gap:4px}.fs{max-width:none;min-width:100px;padding:4px 8px}.fc{padding:3px 7px}
   .ql{grid-template-columns:minmax(0,1fr)}
-  .qi{display:flex;flex-wrap:wrap;height:auto;min-height:32px;white-space:normal;padding:4px 7px;column-gap:5px;row-gap:2px}
-  .qi .mn{flex:0 1 auto;min-width:0}
-  .qe,.qt{margin-left:auto}
-  .qs{flex:0 0 72px}
+  .qi{display:flex;flex-wrap:wrap;height:auto;min-height:30px;white-space:normal;padding:3px 7px;column-gap:5px;row-gap:2px}
+  .qi .mn{flex:0 1 auto;min-width:0}.qe,.qt{margin-left:auto}.qs{flex:0 0 72px}
   .qpop{width:calc(100vw - 14px);max-height:62vh}
-  .dlg{width:calc(100vw - 12px);max-height:calc(100dvh - 16px);border-radius:10px}
-  .dh,.df{padding:8px 10px}.db{padding:4px 10px 10px}
-  .grp{grid-template-columns:minmax(0,1fr)}
-  .dlg{font-size:13px}.dlg .dh,.dlg .df{padding:6px 10px}.dlg .dh{align-items:center}
-  .dlg .ds{padding:10px 2px}.dlg .free-opt{padding:8px 10px}
-  .dlg .dx,.dlg .dbtn,.dlg .chk,.dlg .free-opt label{min-height:40px}.dlg .dx{min-width:40px}
-  .dlg .fld{flex-wrap:wrap;white-space:normal;max-width:100%;margin-right:0}
-  .dlg input:not([type=checkbox]),.dlg select{min-height:36px;font-size:16px;max-width:100%;min-width:0;box-sizing:border-box}
-  .dlg .grp .gr{gap:4px;padding:5px}.dlg .grp .gr .gw{width:56px}
-  .fbr{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto;gap:4px}
-  .dlg .db{overscroll-behavior:contain}.dlg .df{padding-bottom:max(6px,env(safe-area-inset-bottom))}
-  .dlg .tj{font-size:14px}
-  .dlg .ds>.dim,.dlg .ds>.fld{display:flex;margin:4px 0;align-items:center}
-  .dlg .ds>.dim:empty{display:none}
-  .dlg .ds>.fld{gap:6px}
-  .dlg .ds>.fld select{margin-left:auto}
-  .dlg .ds>.chk{display:flex;margin:0}
-  .dlg .ds>h4{font-size:13px;margin-bottom:4px}
-  .dlg .ds>h4 .chk{margin:0 0 0 auto}
-  .dlg .ds>p.dim{display:block;overflow-wrap:anywhere}
-  .dlg .ds>.fld + .dim,.dlg .ds>.dim + .dim{font-size:12px}
-  .fld{margin-right:8px}.dlg input,.dlg select{padding:4px 7px}.dbtn{padding:5px 14px}
+  .set-bar{padding:4px 5px;gap:4px}
+  .set-nav{width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+  .set-nav button{padding:6px 2px;font-size:12px}
+  .set-tip{display:none}
+  .set-card{padding:8px 10px}
+  .set-page input:not([type=checkbox]),.set-page select{min-height:34px;font-size:14px}
+  .set-page .fline{gap:4px 8px}
+  .set-page .fld{flex-wrap:wrap;white-space:normal;max-width:100%;min-width:0}
+  .set-page .grp{grid-template-columns:minmax(0,1fr)}
+  .set-page .fbr{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto;gap:4px}
+  .set-page .df{padding:6px 8px;padding-bottom:max(6px,env(safe-area-inset-bottom))}
+  .set-page .dbtn{min-height:36px;padding:4px 12px}
+  .set-page .tj{height:180px;font-size:13px}
+}
+@media(max-width:440px){
+  .head-row{padding-right:104px}
+  .acts .act span{display:none}
+  .acts .act{padding:0 9px}
+  .acts .act.warn span{display:inline}
 }
 @media(min-width:1041px) and (max-height:620px){
-  #head{gap:2px 12px}#head .stats{min-height:23px}.top .gear{height:23px}
-  .bar .tabs a,.acts .act{padding:1px 10px}.top{margin:0}.up,.side{padding-block:2px}
-}
-@media(max-width:400px){
-  .bar .acts .act{padding:0 5px}
-  .bar .acts{right:78px;gap:3px}
-  .top .gear{padding:0 9px}
-  h1{font-size:13px}
-}
-@media(max-width:365px){
-  .bar .acts{position:static;flex:1 1 100%}.bar .acts .act{flex:1}
-  #head .stats{font-size:11px;gap:2px 7px}
+  .head-row{min-height:24px}.top .acts{height:24px}
+  .tabs a{padding:2px 12px}.top{margin-bottom:2px}
+  .rt-strip{padding:2px 8px;min-height:26px}
 }
 </style></head><body>
-<div class="top"><div id="head">${p.head}</div><span id="err" class="err"></span><button type="button" id="gear" class="gear" title="免费池、夜间规则、会话与路由设置" aria-haspopup="dialog">设置</button></div>
-<div class="bar"><nav id="tabs" class="tabs">${p.tabs}</nav><div class="acts"><button type="button" id="bref" class="act" title="立即刷新数据">刷新</button><button type="button" id="brst" class="act" title="清空所有 key 的冷却与熔断状态">清熔断</button><button type="button" id="bsav" class="act" title="立即把内存统计与会话写入落盘文件"${d.persist ? '' : ' hidden'}>存盘</button></div></div>
+<div class="top"><div id="head">${p.head}</div><span id="err" class="err"></span><div class="acts" role="group" aria-label="快捷操作"><button type="button" id="bref" class="act" title="立即刷新数据" aria-label="刷新"><i class="ico-ref" aria-hidden="true"></i><span>刷新</span></button><button type="button" id="brst" class="act" title="清空所有 key 的冷却与熔断状态" aria-label="清熔断"><i class="ico-rst" aria-hidden="true"></i><span>清熔断</span></button><button type="button" id="bsav" class="act" title="立即把内存统计与会话写入落盘文件" aria-label="存盘"${d.persist ? '' : ' hidden'}><i class="ico-sav" aria-hidden="true"></i><span>存盘</span></button></div></div>
+<div class="bar"><nav id="tabs" class="tabs">${p.tabs}</nav></div>
 <div id="pane">${p.pane}</div>
-<dialog id="dlg" class="dlg" aria-labelledby="dlgh">
-<div class="dcard">
-<div class="dh"><b id="dlgh">设置</b><span>所有设置均支持热加载，保存即生效</span><button type="button" class="dx" id="dgx" aria-label="关闭">×</button></div>
-<div class="db">
-<nav class="set-nav" aria-label="设置分组"><button type="button" data-section="set_go">OpenCode</button><button type="button" data-section="set_api">New API</button><button type="button" data-section="set_common">通用</button><button type="button" data-section="set_more">高级</button></nav>
-<h3 id="set_go">OpenCode</h3>
-<section class="ds free-opt"><label for="s_free"><span>OpenCode Go 免费池</span><input type="checkbox" role="switch" id="s_free" aria-describedby="free_desc"></label>
-<p id="free_desc" class="dim"><code>go-free</code> 用于编码和工具调用。<code>go-free-chat</code> 包含编码池，智谱 Flash 仅作聊天末选。</p></section>
-<section class="ds"><h4>免费目录同步</h4><label class="fld">每 <input type="number" min="15" max="720" id="s_interval"> 分钟</label><label class="chk"><input id="s_delta" type="checkbox">仅探测新增或能力变化的模型</label><p class="dim">每次同步都检查价格与下架状态。手动同步可重试失败项。</p></section>
-<section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="box-sizing:border-box;width:100%" autocomplete="off" spellcheck="false">
-<p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
-<section class="ds"><h4>夜间规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4>
-<p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于会话分流和强制模型。</p>
-<label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></section>
-<h3 id="set_api">New API</h3>
-<section class="ds"><h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
-<section class="ds"><h4>New API 并发限流</h4><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label><p class="dim">压榨模式：实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流，低剩余重试只走基准槽；开启「并发触顶时溢出走兜底」后，动态上限触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底（进行中的热对话保留原模型），切过去后空闲满阈值且原模型未触顶时再自动切回；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。保存即热生效。</p></section>
-<section class="ds"><h4>模型兜底<span class="dim">热加载 · 按顺序兜底</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">多级兜底用逗号分隔（如 kimi-k3.2-flash → glm-5.4），与下方高级 JSON 实时同步，保存立即热生效。</p></section>
-<section class="ds"><h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4><div id="s_groups" class="grp"></div><span class="dim">权重留空按 1 计算，填 0 暂停该组。保存只更新分组权重。</span></section>
-<h3 id="set_common">通用</h3>
-<section class="ds"><h4>会话</h4><label class="chk"><input id="s_route" type="checkbox">按时段分流（高峰窗口内的新会话走 GLM）</label><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">Flash 会话空闲 <input id="s_idle" type="number" min="0" max="1440" step="1"> 分钟后可转 GLM</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></section>
-<section class="ds"><h4>页面</h4><label class="fld">自动刷新间隔 <input id="s_refresh" type="number" min="3" max="300" step="1"> 秒</label><span class="dim">3 ~ 300 秒</span></section>
-<h3 id="set_more">高级</h3>
-<section class="ds"><h4>路由配置（JSON）<button type="button" id="s_fmt" class="dbtn ghost mini">格式化</button></h4><span class="dim">兜底链、熔断、重试、换 key 的次数、模型上游（model_upstreams / model_providers）。只认这里列出来的项；某一项写成 null = 删掉它、回到默认值。保存时整份校验，不通过就不会写入，全部热加载生效。</span><textarea id="s_json" class="tj" spellcheck="false" aria-label="路由配置（JSON）"></textarea></section>
-</div>
-<div class="df"><span id="s_msg" class="dmsg" aria-live="polite"></span><button type="button" class="dbtn ghost" id="dreset">还原</button><button type="button" class="dbtn" id="dsave">保存</button></div>
-</div>
-</dialog>
 <div id="qpop" class="qpop" role="dialog" hidden></div>
 <div id="toast" class="toast" hidden></div>
 <noscript><meta http-equiv="refresh" content="30"></noscript>

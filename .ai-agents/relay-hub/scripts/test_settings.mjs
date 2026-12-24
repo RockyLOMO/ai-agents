@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24e', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24f', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -128,7 +128,7 @@ async function call(id, model = flash, { count = false, agent = AGENT, key = 'cl
 const lastRec = async () => (await state()).recent[0];
 const sessionOf = (j, id) => j.sessions.find(s => s.id === sid(id));
 const rowOf = (h, id) => { const m = new RegExp('<td class="nc" data-sid="' + sid(id) + '" data-note="([^"]*)">([\\s\\S]*?)</td><td>').exec(h); return m ? { note: m[1], inner: m[2] } : null; };
-const nightRow = h => /<span class="sk">夜间规则<\/span><span class="sv">([\s\S]*?)<\/span><\/div>/.exec(h)?.[1] || '';
+const nightRow = h => /<span class="sk">夜间规则<\/span><span class="sv">([\s\S]*?)<\/span><\/span>/.exec(h)?.[1] || '';
 const esc10 = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 let pass = 0, fail = 0;
 const check = (label, ok, detail = '') => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + String(detail).split(PW).join('<pw>').slice(0, 700) + ')' : ''}`); };
@@ -140,17 +140,17 @@ try {
   await waitOk(async () => (await health()).keyPool.keys.some(k => k.models));
 
   console.log('=== 1 默认值；页面改名；"设置"按钮和对话框的骨架；JSON / 健康检查里的新字段 ===');
-  const h0 = await health(), j0 = await state(), p0 = await page(), s0 = await html('sessions'), a0 = await ajax('usage'), g0 = await getSettings();
+  const h0 = await health(), j0 = await state(), p0 = await page(), s0 = await html('sessions'), setPage0 = await html('settings'), a0 = await ajax('usage'), g0 = await getSettings();
   check('1a 健康检查：build 2026-12-17f；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 50, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-hub 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-hub 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-hub 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
-  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_boost', 's_conc_wait', 's_conc_overflow', 's_conc_idle', 's_fb_add', 's_fb_list', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
-  check('1d tab 栏在 .bar 里、页头右上角有「设置」按钮；设置对话框（<dialog>）和它的 20 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
+  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_boost', 's_conc_wait', 's_conc_overflow', 's_conc_idle', 's_fb_add', 's_fb_list', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 's_nm', 's_nstat'];
+  check('1d 顶部精简实时区、分段快捷按钮与 5 个 tab（含「设置」tab）；?tab=settings 包含全部设置控件', p0.includes('<div class="rt-strip">') && p0.includes('id="up_tog"') && p0.includes('<div class="acts" role="group" aria-label="快捷操作">') && p0.includes('<a href="?tab=settings">设置</a>') && !p0.includes('id="gear"') && !p0.includes('<dialog id="dlg"') && ids.every(id => setPage0.includes(`id="${id}"`)) && setPage0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !setPage0.includes(`<option value="random">`) && setPage0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && setPage0.includes('<h4>New API 分组里的 key</h4>') && setPage0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !setPage0.includes(`id="${id}"`)).join(','));
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
-  check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
+  check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
   check('1h 「会话」tab：14 列（含「优先级」）；「会话 ID」表头的说明里讲了 ✎；小标题里提了备注和优先级', (s0.match(/<th[ >]/g) || []).length === 14 && s0.includes('>优先级</th>') && s0.includes('<th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位') && s0.includes('· 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '');
-  check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
+  check('1i 设置页里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', setPage0.includes('<h4>New API 分组里的 key</h4><div class="fline"><label class="fld">组内选 key 的策略 <select id="s_pick">') && setPage0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
   check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒、超发 2、溢出关、空闲 5 分钟）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90, boost: 2, overflowFallback: false, overflowIdleMinutes: 5 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
   check('1k routing 里没有口令的哈希、key 池 / 令牌文件的路径、上游地址、端口、注释项这些不该给页面的', ['recent_page_pass_sha256', 'recent_page_user', 'key_pool_file', 'upstream', 'port', 'host', '_test_comment', 'log_file'].every(k => !(k in g0.j.routing)) && !g0.body.includes('_test_comment') && !/pass_sha256|"upstream":"http/.test(g0.body), '');
 
@@ -291,7 +291,7 @@ try {
       const g6 = JSON.parse((await raw('GET', '/__relay_proxy_recent?settings=1', { port: port2 })).body), p6 = (await raw('GET', '/__relay_proxy_recent', { port: port2 })).body;
       const x6 = await raw('POST', '/v1/messages?beta=true', { port: port2, headers: { 'content-type': 'application/json', authorization: 'Bearer client' }, body: json({ model: glm, messages: fresh }) });
       check('6a 没有 opencode 上游：健康检查和设置里 night.upstream 是空的、active 是 false；23:30 的 glm-5.4 照旧发 New API', up && hh.night?.upstream === '' && hh.night?.active === false && g6.night.upstream === '' && x6.status === 200 && hits.length === n6 + 1 && hits[n6].site === 'new-api', `up=${up} night=${json(hh.night)} status=${x6.status} site=${hits[n6]?.site}`);
-      check('6b 这个实例的页面里没有「夜间规则」那一行；"设置"按钮和对话框照样在', !p6.includes('<span class="sk">夜间规则</span>') && p6.includes('id="gear"') && p6.includes('<dialog id="dlg"'), '');
+      check('6b 这个实例的页面里没有「夜间规则」那一行；「设置」tab 和快捷操作照样在', !p6.includes('<span class="sk">夜间规则</span>') && p6.includes('href="?tab=settings"') && p6.includes('id="up_tog"'), '');
     } finally { if (kid.exitCode === null) { const e = once(kid, 'exit'); kid.kill(); await e; } }
   }
 
@@ -456,8 +456,8 @@ try {
     const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
     const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); if (r.result?.exceptionDetails) throw Error('页面里求值出错：' + JSON.stringify(r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text)); return r.result?.result?.value; };
     const key = async (k, code, vk) => { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: vk }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk }); };
-    const openDlg = async () => { await ev(`(function () { if (!document.getElementById('dlg').open) document.getElementById('gear').click(); return 1; })()`); await delay(800); };
-    const dlgState = () => ev(`JSON.stringify({ open: document.getElementById('dlg').open, msg: document.getElementById('s_msg').textContent, cls: document.getElementById('s_msg').className, refresh: document.getElementById('s_refresh').value, night: document.getElementById('s_night').checked, from: document.getElementById('s_from').value, to: document.getElementById('s_to').value, pick: document.getElementById('s_pick').value, hold: document.getElementById('s_hold').value, err: document.getElementById('err').textContent })`);
+    const openDlg = async () => { await ev(`(function () { if (!document.querySelector('.set-page')) document.querySelector('#tabs a[href="?tab=settings"]').click(); return 1; })()`); await delay(800); };
+    const dlgState = () => ev(`JSON.stringify({ open: !!document.querySelector('.set-page'), msg: document.getElementById('s_msg').textContent, cls: document.getElementById('s_msg').className, refresh: document.getElementById('s_refresh').value, night: document.getElementById('s_night').checked, from: document.getElementById('s_from').value, to: document.getElementById('s_to').value, pick: document.getElementById('s_pick').value, hold: document.getElementById('s_hold').value, err: document.getElementById('err').textContent })`);
     const saveDlg = async (setup) => { await ev(`(function () { ${setup} document.getElementById('dsave').click(); return 1; })()`); await delay(900); };
     await send('Page.enable'); await send('Runtime.enable'); await send('Network.enable');
     await send('Network.setExtraHTTPHeaders', { headers: ADMIN });   // 2026-12-17 起页面本身也要口令：这个标签页发的每个请求都带 上
@@ -478,34 +478,34 @@ try {
     await setPost({ refreshS: 10 });
     await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
     await openDlg();
-    const d9o = JSON.parse(await dlgState()), g9 = await getSettings(), d9x = await ev(`JSON.stringify({ nm: document.getElementById('s_nm').textContent, nstat: document.getElementById('s_nstat').textContent, route: document.getElementById('s_route').checked, force: document.getElementById('s_force').checked, idle: document.getElementById('s_idle').value, json: document.getElementById('s_json').value, modal: document.getElementById('dlg').matches(':modal'), gw: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + i.value + '/' + i.placeholder; }), off: (document.getElementById('s_groups').textContent.match(/已停用的组：d/) || [''])[0] })`), d9y = JSON.parse(d9x);
-    check('9a 点「设置」：对话框打开（模态），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框（先列配了权重的 a=2、c=4，再列没配的 b —— 留空）和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'session-sticky' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
+    const d9o = JSON.parse(await dlgState()), g9 = await getSettings(), d9x = await ev(`JSON.stringify({ nm: document.getElementById('s_nm').textContent, nstat: document.getElementById('s_nstat').textContent, route: document.getElementById('s_route').checked, force: document.getElementById('s_force').checked, idle: document.getElementById('s_idle').value, json: document.getElementById('s_json').value, modal: location.search === '?tab=settings' && !!document.querySelector('#tabs a[href="?tab=settings"].on'), gw: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + i.value + '/' + i.placeholder; }), off: (document.getElementById('s_groups').textContent.match(/已停用的组：d/) || [''])[0] })`), d9y = JSON.parse(d9x);
+    check('9a 点「设置」tab：切到 ?tab=settings（无整页刷新），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'session-sticky' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
     for (const width of [1366, 390, 320]) {
       await send('Emulation.setDeviceMetricsOverride', { width, height: 760, deviceScaleFactor: 1, mobile: width < 500 });
       const view = await ev(`(() => {
-        const box = s => document.querySelector(s).getBoundingClientRect(), gear = box('#gear'), toggle = box('#s_free'), footer = box('.df');
-        return { right:innerWidth - gear.right, top:gear.top, visible:toggle.top > 0 && toggle.bottom < footer.top && footer.bottom <= innerHeight,
-          overflow: Array.from(document.querySelectorAll('#head,.bar,.db,.ds,.grp,.df')).some(n => n.scrollWidth > n.clientWidth+1) };
+        const box = s => document.querySelector(s).getBoundingClientRect(), acts = box('.top .acts'), toggle = box('#s_free'), footer = box('.df');
+        const bad = Array.from(document.querySelectorAll('#head,.rt-strip,.bar,.set-page,.ds,.grp,.df')).filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.className + ':' + n.scrollWidth + '/' + n.clientWidth);
+        return { right: innerWidth - acts.right, top: acts.top, visible: toggle.top >= 0 && toggle.bottom < innerHeight && footer.bottom <= innerHeight, fBot: Math.round(footer.bottom), docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1, overflow: bad.length > 0, bad };
       })()`);
-      check('19d-UI ' + width + ' 设置右上角、开关和保存操作可见，无横向溢出',
-        view.right >= 0 && view.right < 30 && view.top >= 0 && view.top < 12 && view.visible && !view.overflow, json(view));
+      check('19d-UI ' + width + ' 设置 tab、快捷按钮、开关和保存操作可见，无横向溢出',
+        view.right >= 0 && view.right < 30 && view.top >= 0 && view.top < 16 && view.visible && !view.docOverflow && !view.overflow, json(view));
     }
     await send('Emulation.clearDeviceMetricsOverride');
     const prefs = await ev(`(() => {
-      const form = document.querySelector('.db');
+      const form = document.querySelector('.set-page');
       const order = Array.from(form.querySelectorAll('h3')).map(h => h.textContent);
       const menu = form.querySelector('.set-nav');
       menu.querySelector('[data-section=set_api]').click();
-      const pos = form.scrollTop;
+      const pos = window.scrollY;
       menu.querySelector('[data-section=set_go]').click();
       document.getElementById('s_delta').click();
       const interval = document.getElementById('s_interval');
-      interval.value='120'; interval.dispatchEvent(new Event('change'));
+      interval.value='120'; interval.dispatchEvent(new Event('change', { bubbles: true }));
       const ids = document.getElementById('s_proxy_models');
-      ids.value='beam-contributor, demo-free'; ids.dispatchEvent(new Event('change'));
+      ids.value='beam-contributor, demo-free'; ids.dispatchEvent(new Event('change', { bubbles: true }));
       const config = JSON.parse(document.getElementById('s_json').value).go_free;
       document.getElementById('dreset').click();
-      return { order, moved: pos > form.scrollTop, config: config, reset: interval.value };
+      return { order, moved: pos >= window.scrollY, config: config, reset: interval.value };
     })()`);
     check('19d-UI 按功能跳转并同步目录周期与增量探测', eq(prefs.order, ['OpenCode','New API','通用','高级']) &&
       prefs.moved && eq(prefs.config.proxy_models, ['beam-contributor','demo-free']) && prefs.config.probe_on_change && prefs.config.refresh_minutes === 120 && prefs.reset === '60', json(prefs));
@@ -513,7 +513,7 @@ try {
       const field = document.getElementById('s_json'), toggle = document.getElementById('s_free');
       const data = JSON.parse(field.value);
       data.go_free = { enabled: true, probe_top: 2, deny: ['demo-free'] };
-      field.value = JSON.stringify(data); field.dispatchEvent(new Event('input'));
+      field.value = JSON.stringify(data); field.dispatchEvent(new Event('input', { bubbles: true }));
       const active = toggle.checked;
       toggle.click(); const edited = JSON.parse(field.value);
       document.getElementById('dreset').click();
@@ -547,15 +547,15 @@ try {
     await saveDlg(`document.querySelector('#s_groups input.gw[data-g="c"]').value = '0';`);
     const h9h3 = await health(), d9h3 = JSON.parse(await dlgState()), pool9b = JSON.parse(fs.readFileSync(poolFile, 'utf8'));
     check('9h3 在对话框把 c 组权重改成 0、保存：group_weights.c = 0（暂停），输入框仍是 0 且显示 0% · 暂停', eq(h9h3.keyPool.groupWeights, { a: 7, c: 0 }) && eq(pool9b.group_weights, { a: 7, c: 0 }) && d9h3.msg === '已保存：group_weights.c' && (await ev(`document.querySelector('#s_groups input.gw[data-g="c"]').value + '|' + document.getElementById('s_groups').textContent.includes('0% · 暂停')`)) === '0|true', d9h3.msg);
-    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'smooth'; m.dispatchEvent(new Event('change')); return 1; })()`);
+    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'smooth'; m.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`);
     const disSm = await ev(`document.getElementById('s_conc_wait').disabled`), disSmB = await ev(`document.getElementById('s_conc_boost').disabled`);
     await saveDlg(``);
     const h9h4s = await health();
-    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'legacy'; m.dispatchEvent(new Event('change')); return 1; })()`);
+    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'legacy'; m.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`);
     const disLeg = await ev(`document.getElementById('s_conc_wait').disabled`), disLegB = await ev(`document.getElementById('s_conc_boost').disabled`);
     await saveDlg(``);
     const h9h4a = await health();
-    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'adaptive'; m.dispatchEvent(new Event('change')); return 1; })()`);
+    await ev(`(function () { var m = document.getElementById('s_conc_mode'); m.value = 'adaptive'; m.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`);
     const disAd = await ev(`document.getElementById('s_conc_wait').disabled`), disAdB = await ev(`document.getElementById('s_conc_boost').disabled`);
     await saveDlg(`document.getElementById('s_conc_boost').value = '3';`);
     const h9h4b = await health();
@@ -570,7 +570,7 @@ try {
     const ovUi = await ev(`(() => {
       var ov = document.getElementById('s_conc_overflow'), idle = document.getElementById('s_conc_idle');
       var initDis = idle.disabled;
-      ov.checked = true; ov.dispatchEvent(new Event('change'));
+      ov.checked = true; ov.dispatchEvent(new Event('change', { bubbles: true }));
       var onDis = idle.disabled;
       idle.value = '7';
       document.getElementById('s_fb_add').click();
@@ -589,7 +589,7 @@ try {
       rows[rows.length - 1].querySelector('.fb-del').click();
       return JSON.parse(document.getElementById('s_json').value).fallbacks;
     })()`);
-    await saveDlg(`document.getElementById('s_conc_overflow').checked = false; document.getElementById('s_conc_overflow').dispatchEvent(new Event('change')); document.getElementById('s_conc_idle').value = '5';`);
+    await saveDlg(`document.getElementById('s_conc_overflow').checked = false; document.getElementById('s_conc_overflow').dispatchEvent(new Event('change', { bubbles: true })); document.getElementById('s_conc_idle').value = '5';`);
     const h9h5r = await health();
     check('9h5 对话框「并发触顶溢出兜底」与可视化「模型兜底」：未勾禁空闲框，勾选启用；增删兜底规则实时同步高级 JSON 并热加载保存生效，还原恢复',
       ovUi.initDis === true && ovUi.onDis === false && eq(ovUi.synced['kimi-k3.2-flash'], [glm])
@@ -597,9 +597,13 @@ try {
       && !('kimi-k3.2-flash' in delSynced) && h9h5r.concurrentOverflowFallback === false && h9h5r.concurrentOverflowIdleMinutes === 5 && !('kimi-k3.2-flash' in h9h5r.fallbacks),
       json([ovUi, h9h5.concurrentOverflowFallback, h9h5.concurrentOverflowIdleMinutes, h9h5r.concurrentOverflowFallback]));
     await setPost({ groups: { weights: { a: 2, c: 4 } } });
-    await key('Escape', 'Escape', 27); await delay(3600);
-    const d9i = await ev(`JSON.stringify({ open: document.getElementById('dlg').open, head: document.getElementById('head').textContent })`), d9j = JSON.parse(d9i);
-    check('9i 按 Esc：对话框关了；页头那一行回到「未到时段 · 23:00–08:59 …」', d9j.open === false && d9j.head.includes('未到时段 · 23:00–08:59'), d9i.slice(0, 300));
+    // 9i：展开「上游详情」抽屉并确认刷新后保持展开；切回「会话」tab 并确认页头夜间规则同步
+    await ev(`document.getElementById('up_tog').click(); 1`);
+    await delay(2600);
+    const drKept = await ev(`JSON.stringify({ expanded: document.getElementById('up_tog').getAttribute('aria-expanded'), open: !document.getElementById('up_drawer').hidden, head: document.getElementById('head').textContent })`);
+    const d9j = JSON.parse(drKept);
+    check('9i 上游详情抽屉可展开且刷新后保持打开；页头夜间规则回到「未到时段 · 23:00–08:59 …」', d9j.expanded === 'true' && d9j.open === true && d9j.head.includes('未到时段 · 23:00–08:59'), drKept.slice(0, 300));
+    await ev(`document.querySelector('#tabs a[href="?tab=sessions"]').click(); 1`); await delay(600);
     await setPost({ pool: { pick: 'session-sticky', holdSeconds: 300 } });
 
     // ---- 10 会话备注（页面） ----
@@ -694,7 +698,7 @@ try {
 
   console.log('=== 12 官方额度的标签（脚本副本把 opencode.ai 指到假上游） ===');
   mode.usage = 'ok';
-  const q12 = async () => { const h = await page(); return h.match(/<div class="upq"><span class="qlabel">官方剩余额度<\/span>(.*?)<span class="qmeters">/)?.[1]; };
+  const q12 = async () => { const h = await page(); return h.match(/<span class="qlabel">官方剩余额度<\/span>(.*?)<span class="qmeters">/)?.[1]; };
   const at12 = clock('16', '20:00:00');
   setTime('16', '20:00:00'); await delay(300);
   await page(); await delay(200);                          // 重启后第一次打开页面：顺手去查一次额度，等它查完

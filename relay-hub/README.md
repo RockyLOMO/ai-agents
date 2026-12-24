@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24e`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24f`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24f 看板精简美化：实时监控条 + 上游详情抽屉 + 设置改为 tab + 会话单行 + 手机端适配
+
+- **改了什么（仅改 `relay-retry-proxy.mjs` 展示层，`core/*.mjs` 9 个模块与 `ROUTING_KEYS` 27 项未动）**：
+  - **实时监控条（`.rt-strip`）+ 可折叠上游详情抽屉（`#up_drawer`）**：顶部精简为标题/版本/刷新时间 + 独立实时条（实时在途/排队与活跃模型、动态并发压榨状态与 `触顶兜底(5m)` 标签、OpenCode 官方剩余额度、限额错总数、免费池摘要按钮、会话分流/夜间规则胶囊）；非实时的各上游 24h 汇总卡片与全宽 `Go 免费模型` 候选表收进 `#up_drawer`（点 `上游详情` 或 `免费池` 胶囊展开，刷新保持展开态与滚动位置）。
+  - **右上角 3 按钮合并为分段工具栏（`.acts`）**：`刷新` / `清熔断` / `存盘` 统一收至顶部右侧带矢量图标的分段按钮组（窄屏 `<= 440px` 自动退为紧凑图标按钮）；`data-persist` 标记避免页面脚本含中文状态词。
+  - **「设置」改为独立 tab（`?tab=settings`）**：移除 `#gear` 与模态 `<dialog id="dlg">`，改为 5 个 tab（右对齐带设置图标），双列 Bento 卡片布局 + 吸顶分组导航 `.set-bar` + 吸底保存栏 `.df`（`html`/`body` 改 `overflow-x: clip` 保障 sticky 生效），后台自动刷新不冲掉正在编辑的表单。
+  - **数据行单行紧凑排版**：「会话」tab（`table.ts`）缩短 4 个冗余表头（`压缩` / `均值间隔` / `间隔` / `前 → 后`，完整说明留在 `title`），桌面端 `1366px+` 14 列全部保持单行 **28px** 高（`强制模型` / `思考` / `兜底` 三下拉同行对齐）；「调用」tab（`table.tr`）说明列单行省略并保留完整 `title` 悬停。
+  - **手机排版精简（`<= 1040px` / `<= 720px` / `<= 440px`）**：隐藏次要元标签、`.rt-pill` 自动换行、5 个 tab 均分一行、设置页单列卡片、`390px`/`320px` 零横向溢出。
+- **版本 / 快照**：`BUILD = '2026-12-24f'`，入口 SHA-256 前 16 位 `A65F66EA3DD32DE4`，快照 `builds\relay-retry-proxy.2026-12-24f\`（2026-12-24 15:12:58 起已发布上线，保留 `24e` 线上配置 `concurrent_overflow_fallback: true` / `5m`）。
 
 ## 2026-12-24e 并发触顶溢出兜底 + 全部设置热加载 + 模型兜底可视化 + 强制模型兜底开关
 

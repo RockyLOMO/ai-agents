@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), shotDir = path.join(os.tmpdir(), 'ai', '20261224', 'relay-24f').replace(/\\/g, '/'), edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+fs.mkdirSync(shotDir, { recursive: true });
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass) throw new Error('credential file format changed');
@@ -43,9 +44,13 @@ try {
   await send('Page.navigate', { url: `https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/__relay_proxy_recent` });
   for (let i = 0; i < 150 && !events.some(e => e.method === 'Page.loadEventFired'); i++) await sleep(200);
   await sleep(800);
-  const s0 = await ev(`({ title: document.title, svg: !!document.querySelector('#pane svg'), on: (document.querySelector('#tabs a.on') || {}).getAttribute('href'), head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, mark: (window.__mark = 2468), ri: window.__ri, gear: !!document.getElementById('gear'), dlg: !!document.getElementById('dlg'), night: ((document.getElementById('head').textContent.match(/夜间规则[^刷]*/) || [''])[0]) })`);
-  check('L1 经入口带口令打开：是查询页面（2026-12-17g 起叫 relay-hub 中转看板），默认用量 tab，有走势图，没有报错', s0.title === 'relay-hub 中转看板' && s0.svg && s0.on === '?tab=usage' && s0.err === '', redact(JSON.stringify(s0)));
-  check('L1b 页面改名和"设置"按钮（2026-12-16h）：页头右上角有「设置」按钮和对话框；页头写「每 N 秒自动刷新」（N = 配置里的刷新间隔，引导脚本里也带着它）；页头有「夜间规则」那一行', s0.gear && s0.dlg && Number.isInteger(s0.ri) && s0.ri >= 3 && s0.head.includes(`（每 ${s0.ri} 秒自动刷新）`) && /夜间规则(关|未到时段|生效中|全天)/.test(s0.night), `ri=${s0.ri} night=${s0.night}`);
+  const s0 = await ev(`({ title: document.title, svg: !!document.querySelector('#pane svg'), on: (document.querySelector('#tabs a.on') || {}).getAttribute('href'), tabs: document.querySelectorAll('#tabs a[href^="?tab="]').length, rt: !!document.querySelector('.rt-strip'), upTog: !!document.getElementById('up_tog'), acts: ['bref','brst','bsav'].every(function(id){ return !!document.getElementById(id); }), head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, mark: (window.__mark = 2468), ri: window.__ri, night: ((document.getElementById('head').textContent.match(/夜间规则[^上]*/) || [''])[0]) })`);
+  check('L1 经入口带口令打开：是查询页面（relay-hub 中转看板），默认用量 tab，有走势图，没有报错', s0.title === 'relay-hub 中转看板' && s0.svg && s0.on === '?tab=usage' && s0.err === '', redact(JSON.stringify(s0)));
+  check('L1b 精简顶部实时区、右上分段快捷操作与 5 个 tab（含设置 tab）', s0.rt && s0.upTog && s0.acts && s0.tabs === 5 && Number.isInteger(s0.ri) && s0.ri >= 3 && s0.head.includes(`（每 ${s0.ri} 秒自动刷新）`) && /夜间规则(关|未到时段|生效中|全天)/.test(s0.night), `ri=${s0.ri} tabs=${s0.tabs} rt=${s0.rt} night=${s0.night}`);
+  fs.writeFileSync(`${shotDir}/live-usage.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await ev(`document.getElementById('up_tog').click(); 1`); await sleep(200);
+  fs.writeFileSync(`${shotDir}/live-drawer.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await ev(`document.getElementById('up_tog').click(); 1`); await sleep(100);
   await sleep(11500);
   const s2 = await ev(`({ mark: window.__mark, head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, ajax: performance.getEntriesByType('resource').filter(e => e.name.includes('ajax=1')).length, now: performance.now(), dcl: ((performance.getEntriesByType('navigation')[0]) || {}).domContentLoadedEventEnd || 0 })`);
   const navs = events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.indexOf('/__relay_proxy_recent') > 0).length;
@@ -59,17 +64,30 @@ try {
   await sleep(2500);
   const s3 = await ev(`({ search: location.search, rows: document.querySelectorAll('#pane tr.r').length, on: document.querySelector('#tabs a.on').getAttribute('href'), mark: window.__mark, errs: document.getElementById('err').textContent })`);
   check('L4 切到"最近 N 条"tab（不跳页）：有记录、选中态跟上', s3.search === '?tab=recent' && s3.rows >= 1 && s3.on === '?tab=recent' && s3.mark === 2468 && s3.errs === '', `rows=${s3.rows} search=${s3.search}`);
-  // L6（2026-12-16h）只读：点「设置」打开对话框 —— 页面脚本经入口带着口令 GET ?settings=1，把表填好。不点保存（线上不改任何东西）
-  await ev(`document.getElementById('gear').click(); 1`);
+  // L6（2026-12-24f）只读：点「设置」tab —— 页面脚本切到 ?tab=settings 并 GET ?settings=1 填表，不点保存
+  await ev(`document.querySelector('#tabs a[href="?tab=settings"]').click(); 1`);
   await sleep(1500);
-  const s6 = await ev(`({ open: document.getElementById('dlg').open, refresh: document.getElementById('s_refresh').value, night: document.getElementById('s_night').checked, from: document.getElementById('s_from').value, to: document.getElementById('s_to').value, pick: document.getElementById('s_pick').value, hold: document.getElementById('s_hold').value, groups: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + (i.value || '1'); }), routing: Object.keys(JSON.parse(document.getElementById('s_json').value)), msg: document.getElementById('s_msg').textContent, err: document.getElementById('err').textContent })`);
+  const s6 = await ev(`({ search: location.search, on: (document.querySelector('#tabs a.on') || {}).getAttribute('href'), page: !!document.querySelector('.set-page'), mark: window.__mark, refresh: document.getElementById('s_refresh').value, night: document.getElementById('s_night').checked, from: document.getElementById('s_from').value, to: document.getElementById('s_to').value, pick: document.getElementById('s_pick').value, hold: document.getElementById('s_hold').value, ov: document.getElementById('s_conc_overflow').checked, ovIdle: document.getElementById('s_conc_idle').value, groups: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + (i.value || '1'); }), routing: Object.keys(JSON.parse(document.getElementById('s_json').value)), msg: document.getElementById('s_msg').textContent, err: document.getElementById('err').textContent })`);
   const st6 = events.filter(e => e.method === 'Network.responseReceived' && e.params.response.url.indexOf('settings=1') > 0).map(e => e.params.response.status);
-  check('L6 点「设置」：对话框打开，表单填的是线上的值（刷新间隔同 L1b；夜间规则是 HH:MM–HH:MM；每个分组一个权重输入框；组内策略 会话粘住 / 最小时长 + 时长；路由配置那块只有白名单里的项、不含 key_pick），settings=1 在入口上是 200，右上角没有报错', s6.open === true && s6.refresh === String(s0.ri) && /^\d\d:\d\d$/.test(s6.from) && /^\d\d:\d\d$/.test(s6.to) && typeof s6.night === 'boolean' && ['session-sticky', 'sticky'].includes(s6.pick) && /^\d+$/.test(s6.hold) && s6.groups.length >= 3 && s6.groups.every(g => /^[a-z]\w*=\d+$/.test(g)) && s6.routing.length >= 1 && s6.routing.every(k => ['fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'fallback_probe_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'model_upstreams', 'model_providers', 'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'routing_rules', 'model_capabilities', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'go_free'].includes(k)) && !s6.routing.includes('key_pick') && st6.length === 1 && st6[0] === 200 && s6.err === '', redact(JSON.stringify(s6)));
-  console.log(`INFO  settings: night=${s6.night} ${s6.from}-${s6.to} pick=${s6.pick}/${s6.hold}s groups=${s6.groups.join(' ')} routing=${s6.routing.join(',')} msg=${s6.msg}`);
-  await ev(`document.getElementById('dlg').close(); 1`);
-  check('L7 关掉对话框（没有点保存）：线上什么都没变', (await ev(`document.getElementById('dlg').open`)) === false && (await ev(`document.getElementById('s_msg').textContent`)) === s6.msg, '');
-  const shot = await send('Page.captureScreenshot', { format: 'png' });
-  fs.writeFileSync(`${t}/live-recent-browser.png`, Buffer.from(shot.data, 'base64'));
+  check('L6 点「设置」tab：无整页重载切到 ?tab=settings，表单填的是线上的值（含触顶兜底开关开/5 分钟、白名单路由配置），settings=1 返回 200', s6.search === '?tab=settings' && s6.on === '?tab=settings' && s6.page && s6.mark === 2468 && s6.refresh === String(s0.ri) && /^\d\d:\d\d$/.test(s6.from) && /^\d\d:\d\d$/.test(s6.to) && typeof s6.night === 'boolean' && ['session-sticky', 'sticky'].includes(s6.pick) && /^\d+$/.test(s6.hold) && s6.ov === true && s6.ovIdle === '5' && s6.groups.length >= 3 && s6.groups.every(g => /^[a-z]\w*=\d+$/.test(g)) && s6.routing.length >= 1 && s6.routing.every(k => ['fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'fallback_probe_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'model_upstreams', 'model_providers', 'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'routing_rules', 'model_capabilities', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'go_free'].includes(k)) && !s6.routing.includes('key_pick') && st6.length === 1 && st6[0] === 200 && s6.err === '', redact(JSON.stringify(s6)));
+  console.log(`INFO  settings: night=${s6.night} ${s6.from}-${s6.to} pick=${s6.pick}/${s6.hold}s ov=${s6.ov}/${s6.ovIdle}m groups=${s6.groups.join(' ')} routing=${s6.routing.join(',')} msg=${s6.msg}`);
+  fs.writeFileSync(`${shotDir}/live-settings.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await ev(`document.querySelector('#tabs a[href="?tab=sessions"]').click(); 1`);
+  await sleep(1500);
+  const s7 = await ev(`(() => { const rows = Array.from(document.querySelectorAll('#pane table.ts tr.sr')); const heights = rows.slice(0, 8).map(r => Math.round(r.getBoundingClientRect().height)); const aligned = rows.slice(0, 8).every(r => { const a = r.querySelector('select.fm'), b = r.querySelector('select.fe'), c = r.querySelector('select.ff'); if (!a || !b || !c) return false; return Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) <= 2 && Math.abs(b.getBoundingClientRect().top - c.getBoundingClientRect().top) <= 2; }); const w = document.querySelector('#pane .wrap'); return { count: rows.length, heights, maxH: Math.max(0, ...heights), aligned, docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1, tblOverflow: w ? w.scrollWidth > w.clientWidth + 1 : false }; })()`);
+  check('L7 「会话」tab 桌面端单行排版（行高 ≤ 38px 且强制模型/思考/兜底三下拉同行对齐）', s7.count >= 1 && s7.maxH <= 38 && s7.aligned && !s7.docOverflow, JSON.stringify(s7));
+  fs.writeFileSync(`${shotDir}/live-sessions.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  // 手机视口截图（390×844）检查精简排版与零横向溢出
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(300);
+  fs.writeFileSync(`${shotDir}/live-mobile-sessions.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  const mobS = await ev(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`);
+  await ev(`document.querySelector('#tabs a[href="?tab=usage"]').click(); 1`);
+  await sleep(1500);
+  fs.writeFileSync(`${shotDir}/live-mobile-usage.png`, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  const mobU = await ev(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`);
+  await send('Emulation.clearDeviceMetricsOverride');
+  console.log(`INFO  mobileOverflowOK sessions=${mobS} usage=${mobU} shots=${shotDir}`);
   const ex = events.filter(e => e.method === 'Runtime.exceptionThrown').length;
   check('L5 页面脚本没有抛异常', ex === 0, `exceptions=${ex}`);
 } catch (e) {

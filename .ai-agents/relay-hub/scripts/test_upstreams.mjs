@@ -107,7 +107,7 @@ try {
   // 2026-12-16d：页头的"实时并发"一行挪进了用量页两张图例的"并发"一栏（按模型 = 在途请求数；按组 = 正在用的 key × 在途数；合计 = 全部）
   const usage = await (await fetch(base+page)).text(), tables = [...usage.matchAll(/<table class="ut">[\s\S]*?<\/table>/g)].map(m => m[0]);
   const cells = t => [...t.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map(m => [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1].replace(/<[^>]+>/g, ''))).filter(r => r.length);   // 每一行的格子（纯文字），表头那行不要
-  assert.ok(!html.includes('实时并发') && !html.includes('<span class="sk">会话分流</span>') && html.includes('<section class="side"><div class="srow" title="夜间规则') && html.includes('<span class="sk">夜间规则</span><span class="sv">关</span>') && tables.length === 2);   // 这个测试没开 会话分流：页头右侧那一块只剩"夜间规则"一行（2026-12-16h：有 opencode 上游就有这一行；这个测试把它关着，所以写"关"）
+  assert.ok(!html.includes('实时并发') && !html.includes('<span class="sk">会话分流</span>') && html.includes('class="rt-pill rt-night" title="夜间规则') && html.includes('<span class="sk">夜间规则</span><span class="sv">关</span>') && tables.length === 2);   // 这个测试没开 会话分流：实时区夜间规则胶囊显示"关"
   assert.ok(tables[1].includes('<th class="n" title="当前并发：此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计">并发</th><th class="n">其中兜底</th>'));
   assert.ok(tables[0].includes('<th class="n">占比</th><th title="当前并发：这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计">并发</th><th class="n">峰值 / 10 分钟</th>'));
   assert.deepEqual(cells(tables[0]).map(r => r.slice(1, 6)), [['opencode/a', '2', '未报价', '66.7%', '#1(…cret)×1'], ['a', '1', '$0.01', '33.3%', '#1(…1234)×1'], ['合计', '3', '$0.01*', '100%', '2']]);   // 行的顺序 = 第一次出现的顺序（先成功的是 OpenCode 上的 Flash）
