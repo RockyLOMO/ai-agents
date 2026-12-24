@@ -154,7 +154,7 @@ try {
   check('1b JSON：这个会话没有 force；forceModels 依次含 DeepSeek → OpenCode、glm-5.4 → New API（兜底 kimi-k3，按 minimax-m4 那条链推导）、MiniMax-M3.1-Flash、kimi-k3 → New API（兜底 glm-5.4）、不再提供 minimax-m4', !!sessionOf(j1, S1) && !sessionOf(j1, S1).force && Array.isArray(fm) && fm[0].model === flash && fm[0].via === 'opencode' && fm[0].chain.length === 0 && fm[1].model === glm && fm[1].via === 'new-api' && json(fm[1].chain) === json([kimi]) && fm[2].model === 'minimax-m3.1-flash' && fm[3].model === kimi && json(fm[3].chain) === json([glm]) && !fm.some(x => x.model === m4), json(fm.slice(0, 4)));
   check('1c 其余请求的兜底链没变：健康检查里的 fallbacks 还是配置里写的那三条', Object.keys(h0.fallbacks).sort().join(',') === 'kimi-k2.6,kimi-k3,minimax-m4' && h0.sessionRouting.forced === 0 && h0.sessionRouting.force === true, json(h0.fallbacks));
   const h1 = await html('sessions');
-  check('1d 「会话」tab：13 列，最后一列表头「强制模型」（带说明），每行一个下拉框、默认「跟随规则」+ 可选的模型；表下面有一段"强制后各走哪里"', (h1.match(/<th[ >]/g) || []).length === 13 && h1.includes('<th title="给这个会话指定模型（2026-12-16f）') && h1.includes('>强制模型</th>') && h1.includes(`<select class="fm" data-sid="${sid(S1)}"`) && h1.includes('<option value="">跟随规则</option>') && h1.includes('<option value="glm-5.4">New API · glm-5.4</option>') && h1.includes('<option value="deepseek-v4.1-flash">OpenCode · deepseek-v4.1-flash</option>') && h1.includes('<details class="fr"><summary>') && h1.includes('<b>glm-5.4</b> → New API，兜底 kimi-k3') && h1.includes('<b>deepseek-v4.1-flash</b> → OpenCode；'));
+  check('1d 「会话」tab：14 列，倒数第二列「优先级」、最后一列「强制模型」（带说明），每行一个下拉框、默认「跟随规则」+ 可选的模型；表下面有一段"强制后各走哪里"', (h1.match(/<th[ >]/g) || []).length === 14 && h1.includes('>优先级</th>') && h1.includes('<th title="给这个会话指定模型（2026-12-16f）') && h1.includes('>强制模型</th>') && h1.includes(`<select class="sp" data-sid="${sid(S1)}"`) && h1.includes(`<select class="fm" data-sid="${sid(S1)}"`) && h1.includes('<option value="">跟随规则</option>') && h1.includes('<option value="glm-5.4">New API · glm-5.4</option>') && h1.includes('<option value="deepseek-v4.1-flash">OpenCode · deepseek-v4.1-flash</option>') && h1.includes('<details class="fr"><summary>') && h1.includes('<b>glm-5.4</b> → New API，兜底 kimi-k3') && h1.includes('<b>deepseek-v4.1-flash</b> → OpenCode；'));
   check('1e 「会话」tab 的下拉框按上游那边的原文列（MiniMax-M3.1-Flash 不是小写的归一名字），JSON 里这项的 model 是归一名字、as 是原文', h1.includes('<option value="MiniMax-M3.1-Flash">New API · MiniMax-M3.1-Flash</option>') && !h1.includes('<option value="minimax-m3.1-flash">') && fm.some(x => x.as === 'MiniMax-M3.1-Flash' && x.model === 'minimax-m3.1-flash' && x.via === 'new-api') && fm.every(x => typeof x.as === 'string' && x.as.length > 0), json(fm));
   check('1f 「调用」tab 的说明一栏里没有"强制"字样', !/<td class="d">[^<]*强制/.test(await html('recent')));
 
@@ -379,7 +379,7 @@ try {
   await reload({ claude_session_force: true, retry_waits_ms: [], persist_file: statePath }, async () => !!(await state()).persist && (await health()).sessionRouting.force === true);
   const EF = randomUUID(); await call(EF);
   const pE1 = JSON.parse((await post(sid(EF), glm, {}, 'low')).body), sE1 = await html('sessions'), jE1 = await state();
-  check('13a 设模型 + effort=low：200、JSON force 带 effort，「会话」tab 仍是 13 列，多一个思考下拉框（.fe 选中 low 高亮、.fm 照旧选中 glm-5.4，两者各 N 个）', pE1.ok && pE1.effort === 'low' && sessionOf(jE1, EF).force.effort === 'low' && (sE1.match(/<th[ >]/g) || []).length === 13 && sE1.includes(`<select class="fe on" data-sid="${sid(EF)}"`) && sE1.includes('<option value="low" selected>思考 low</option>') && (sE1.match(/<select class="fe(?: on)?" data-sid="/g) || []).length === jE1.sessions.length && (sE1.match(/<select class="fm(?: on)?" data-sid="/g) || []).length === jE1.sessions.length, pE1.ok + ' ' + json(sessionOf(jE1, EF).force));
+  check('13a 设模型 + effort=low：200、JSON force 带 effort，「会话」tab 为 14 列（含「优先级」），多一个思考下拉框（.fe 选中 low 高亮、.fm 照旧选中 glm-5.4，两者各 N 个）', pE1.ok && pE1.effort === 'low' && sessionOf(jE1, EF).force.effort === 'low' && (sE1.match(/<th[ >]/g) || []).length === 14 && sE1.includes('>优先级</th>') && sE1.includes(`<select class="fe on" data-sid="${sid(EF)}"`) && sE1.includes('<option value="low" selected>思考 low</option>') && (sE1.match(/<select class="fe(?: on)?" data-sid="/g) || []).length === jE1.sessions.length && (sE1.match(/<select class="fm(?: on)?" data-sid="/g) || []).length === jE1.sessions.length, pE1.ok + ' ' + json(sessionOf(jE1, EF).force));
   const badEff1 = await post(sid(EF), glm, {}, 'turbo'), badEff2 = await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(EF), model: glm, effort: 123 }) }), badEff4 = await post(sid(EF), 'no-such-model-xyz', {}, 'low');
   check('13b 非法 effort（turbo / 数字 123）/ 模型不在清单里 → 全 400，原来的强制记录一个字不变', [badEff1, badEff2, badEff4].every(r => r.status === 400) && sessionOf(await state(), EF).force.effort === 'low' && sessionOf(await state(), EF).force.model === glm, [badEff1.status, badEff2.status, badEff4.status].join(','));
   const cancB = JSON.parse((await post(sid(EF), '', {}, 'max')).body);
@@ -476,7 +476,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24c'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24d'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -646,6 +646,47 @@ try {
   check('15k primary_models 精简清单：new-api 只列配置的 4 个模型（不含 kimi-k3/kimi-k2.6/minimax-m4），opencode 保留，直连其他模型照常 200 透传',
     na15k.join(',') === 'glm-5.3-flash,glm-5.4,kimi-k3.2-flash,minimax-m3.1-flash' && oc15k.includes(flash) && pass15k.status === 200,
     `newApi=${na15k.join(',')} opencode=${oc15k.join(',')} directStatus=${pass15k.status}`);
+
+  // 15l：24d 会话优先级 + Claude CLI Session ID 展示（data-copy 全量 UUID，前 8 位展示；POST ?priority=1 校验与排队插队）
+  const prioPost = (session, priority, headers = {}) => raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, priority }) });
+  const P_NORM = randomUUID(), P_HIGH = randomUUID(), P_HOLD = randomUUID();
+  await call(P_NORM, kimi); await call(P_HIGH, kimi); await call(P_HOLD, kimi);
+  const pBadAuth = await raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(P_HIGH), priority: 1 }) });
+  const pBadType = await raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'text/plain', ...ADMIN }, body: '{}' });
+  const pBadId = await prioPost('zzz', 1);
+  const pBadVal = await prioPost(sid(P_HIGH), 2);
+  const pNotFound = await prioPost('abcdef012345', 1);
+  await reload({ claude_session_force: false }, async () => (await health()).sessionRouting.force === false);
+  const pSetHi = await prioPost(sid(P_HIGH), 1);
+  await reload({ claude_session_force: true }, async () => (await health()).sessionRouting.force === true);
+  // 用 cap=1 + boost=0 验证优先级插队：先让 P_HOLD 占住唯一槽，再 P_NORM 入队，再 P_HIGH 入队
+  await resetCool();
+  await reload({ concurrent_limit_mode: 'smooth', adaptive_concurrency_boost: 0, adaptive_queue_timeout_s: 10, max_attempts: 12, retry_waits_ms: [100] }, async () => (await health()).concurrentMode === 'smooth');
+  Object.assign(cap, { model: kimi, limit: 1, holdMs: 250, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
+  await Promise.all([call(P_HOLD, kimi), call(P_NORM, kimi)]); // 触发限流收敛到 limit=1
+  const finishOrder = [];
+  const pH = call(P_HOLD, kimi).then(r => { finishOrder.push('hold'); return r; });
+  await delay(30);
+  const pN = call(P_NORM, kimi).then(r => { finishOrder.push('norm'); return r; });
+  await delay(30);
+  const pHi = call(P_HIGH, kimi).then(r => { finishOrder.push('high'); return r; });
+  await Promise.all([pH, pN, pHi]);
+  offCap();
+  const j15l = await state(), s15l = await html('sessions'), r15l = await html('recent');
+  const pReset = await prioPost(sid(P_HIGH), 0);
+  const s15lAfter = await html('sessions');
+  const hiUid = P_HIGH.toLowerCase();
+  check('15l 会话优先级 & Claude CLI Session ID：校验(401/415/400/400/404)、force关闭仍可设(200)、cap=1 时优先会话插队先于普通会话、cliId 全量存盘并渲染 8 位+data-copy、归零恢复普通高亮',
+    pBadAuth.status === 401 && pBadType.status === 415 && pBadId.status === 400 && pBadVal.status === 400 && pNotFound.status === 404 &&
+    pSetHi.status === 200 && pReset.status === 200 &&
+    finishOrder.indexOf('high') >= 0 && finishOrder.indexOf('norm') >= 0 && finishOrder.indexOf('high') < finishOrder.indexOf('norm') &&
+    sessionOf(j15l, P_HIGH)?.cliId === hiUid && sessionOf(j15l, P_HIGH)?.priority === 1 &&
+    lastOf(j15l, P_HIGH)?.cliId === hiUid &&
+    s15l.includes(`<code class="sid" data-copy="${hiUid}"`) && s15l.includes(`>${hiUid.slice(0, 8)}</code>`) &&
+    s15l.includes(`<select class="sp hi" data-sid="${sid(P_HIGH)}"`) &&
+    r15l.includes(`<code class="sid" data-copy="${hiUid}"`) && r15l.includes('<span class="spb hi"') &&
+    s15lAfter.includes(`<select class="sp" data-sid="${sid(P_HIGH)}"`),
+    `codes=${[pBadAuth, pBadType, pBadId, pBadVal, pNotFound, pSetHi, pReset].map(r => r.status).join(',')} order=${finishOrder.join('->')} cliId=${sessionOf(j15l, P_HIGH)?.cliId}`);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

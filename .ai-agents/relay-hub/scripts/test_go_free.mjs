@@ -1303,6 +1303,51 @@ try {
     } finally { hold.resolve(); await fx.close(); }
   }
 
+  {
+    const fx = await createGoFreeFixture('24d-force-go-free');
+    try {
+      fx.setClock('12:00:00');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ waitEligible: 1 });
+      const st0 = await fx.state();
+      const gfFm = (st0.forceModels || []).find(m => m.model === 'go-free');
+      t.eq(gfFm, { model: 'go-free', as: 'go-free', via: 'opencode', chain: [] }, '24d-force-go-free forceModels 含 OpenCode go-free');
+
+      // 会话 1：先走 glm-5.4，强制 go-free → 安全点切进免费池（billing=free、forced=true、via=A19c），工具循环续接 A19c，取消强制后回 glm-5.4
+      const s1 = sid();
+      fx.resetHits();
+      t.eq([(await fx.ask(G19c, { session: s1 })).status, fx.seq()], [200, ['main/' + G19c]], '24d-force-go-free s1 初始走 glm-5.4');
+      await delay(30);
+      const sHtml0 = await (await fetch(fx.relay + '/__relay_proxy_recent?tab=sessions', { headers: { authorization: ADMIN_AUTH } })).text();
+      t.ok(sHtml0.includes('<option value="go-free">OpenCode · go-free</option>'), '24d-force-go-free 会话 tab 下拉框含 OpenCode · go-free');
+      const id1 = (await fx.state()).sessions.find(s => s.cliId === s1.toLowerCase())?.id;
+      const fp1 = await fx.manage('force=1', { post: true, body: { session: id1, model: 'go-free' } });
+      t.eq([fp1.status, fp1.json?.model], [200, 'go-free'], '24d-force-go-free POST ?force=1 go-free → 200');
+      fx.resetHits();
+      const r1 = await fx.ask(G19c, { session: s1, messages: LOOP_DONE });
+      await delay(30);
+      const rec1 = (await fx.recent())[0];
+      t.eq([r1.status, fx.seq(), rec1?.billing, rec1?.forced, rec1?.via], [200, ['go/' + A19c], 'free', true, A19c], '24d-force-go-free 安全点切进 go-free 池（billing=free、forced=true、via=A19c）');
+      fx.resetHits();
+      t.eq([(await fx.ask(G19c, { session: s1, messages: LOOP_OPEN })).status, fx.seq()], [200, ['go/' + A19c]], '24d-force-go-free 已绑免费池工具循环续接 A19c');
+      await fx.manage('force=1', { post: true, body: { session: id1, model: '' } });
+      fx.resetHits();
+      t.eq([(await fx.ask(G19c, { session: s1, messages: LOOP_DONE })).status, fx.seq()], [200, ['main/' + G19c]], '24d-force-go-free 取消强制后安全点回到 glm-5.4');
+
+      // 会话 2：先走 glm-5.4，强制 go-free 后遇到未结束工具循环 → 退让留 glm-5.4（200 无 400），下一安全点切进 A19c
+      const s2 = sid();
+      fx.resetHits();
+      t.eq((await fx.ask(G19c, { session: s2 })).status, 200, '24d-force-go-free s2 初始走 glm-5.4');
+      await delay(30);
+      const id2 = (await fx.state()).sessions.find(s => s.cliId === s2.toLowerCase())?.id;
+      await fx.manage('force=1', { post: true, body: { session: id2, model: 'go-free' } });
+      fx.resetHits();
+      t.eq([(await fx.ask(G19c, { session: s2, messages: LOOP_OPEN })).status, fx.seq()], [200, ['main/' + G19c]], '24d-force-go-free 工具循环中强制 go-free 退让等安全点（200 不报 400）');
+      fx.resetHits();
+      t.eq([(await fx.ask(G19c, { session: s2, messages: LOOP_DONE })).status, fx.seq()], [200, ['go/' + A19c]], '24d-force-go-free s2 到安全点后切进 A19c');
+    } finally { await fx.close(); }
+  }
+
   await runGoChatCandidates(t);
   await testFreeChat(t);
   console.log(`PASS=${t.n} FAIL=0`);

@@ -471,6 +471,14 @@ export class ModelRouter {
   }
   switchOk(ctx, d) {
     const reg = this.registry, h = d.history, s = ctx.hasSession ? ctx.session : null, bound = s?.bindings.get(canon(ctx.requested)) || null;
+    if (d.intentModel === 'go-free') {
+      if (!ctx.count && h && !h.safe) {
+        this.switchWhy = this.snapshot.policy === 'strict' ? 'strict' : 'history';
+        return false;
+      }
+      this.switchWhy = '';
+      return true;
+    }
     const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
     const needs = count ? {} : { ...historyNeeds(h) };   // 会话强制了思考级别时发送前会把 thinking 改成 adaptive（disabled 不再成立），别再用"请求里关了 thinking"拦跨模型
     if (ctx.force && FORCE_EFFORTS.includes(ctx.force.effort)) needs.thinkingOff = false;
@@ -495,6 +503,7 @@ export class ModelRouter {
     const outerParent = isNestedFreeActual ? (actualBinding.parentIntent || ctx.requested) : '';
     const outerHasGoFree = () => {
       if (!isNestedFreeActual) return false;
+      if (force && canon(force.model) === 'go-free') return true;
       if ((snap.fallbacks[outerParent] || []).some(m => canon(m) === 'go-free')) return true;
       for (const r of snap.rules.fallback) {
         if (!r.enabled || r.action?.type !== 'appendFallback') continue;
@@ -613,7 +622,8 @@ export class ModelRouter {
       if (!h && (r.match.sessionState || []).some(x => hist(x, r))) { d.needHistory = true; continue; }
       if (!this.matches(r, base)) continue;
       const model = canon(r.action.model);
-      if (r.action.whenUnavailable && reg.providersOf(day.model).some(p => !allowed || allowed.includes(p))) { it = { ...day, kept: r.id }; break; }   // 名单里就有能发原意图那个模型的 provider：不用换模型
+      const dayProvs = day.model === 'go-free' ? (reg.hasProvider('opencode') ? ['opencode'] : []) : reg.providersOf(day.model);
+      if (r.action.whenUnavailable && dayProvs.some(p => !allowed || allowed.includes(p))) { it = { ...day, kept: r.id }; break; }   // 名单里就有能发原意图那个模型的 provider：不用换模型
       // 宽限：同一 requested 在窗口开始前就被 2xx 确认过绑在一个不在名单里的 provider 上 → 到截止为止接着用这个实际绑定完成当前这一轮，但每个请求都再看一眼是不是安全点
       const g = allowed && actualBinding && !allowed.includes(actualBinding.providerId) ? actualBinding : null;
       // 截止到了、或者这个会话本来就没有宽限（新会话；绑定不是在窗口开始前确认的）→ 不再等：按这条规则改发，工具循环中也不等（forcedByDeadline）
@@ -626,6 +636,7 @@ export class ModelRouter {
     }
     it ||= day;
     d.intentRuleId = it.ruleId; d.intentModel = it.model; d.intentSwitchMode = it.rule?.switch?.mode || 'prefer-safe';
+    if (d.intentModel === 'go-free') d.providerAllowed = !allowed || allowed.includes('opencode');
     if (it.kept) d.nightKept = true;
     if (it.pendingRule) { d.pendingSwitch = { target: canon(it.pendingRule.action.model), reason: it.pendingRule.id, deadline: it.deadline }; d.reason = '夜间宽限'; }
     d.matchedRuleIds.push(...new Set([...d.constraintRuleIds, it.pendingRule?.id, ...(it.kept ? [it.kept] : []), it.ruleId].filter(Boolean)));

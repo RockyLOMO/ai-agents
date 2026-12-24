@@ -102,7 +102,7 @@ try {
   eq((await health()).persist, null, '1a health.persist 没开时是 null');
   const page0 = await (await get('/__relay_proxy_recent')).text();
   ok(page0.includes('近 24h 数据 <b>仅内存</b>') && page0.includes('只放内存，重启清零') && !page0.includes('已落盘'), '1b 没开时页面还是「仅内存」「只放内存，重启清零」');
-  ok((await (await get('/__relay_proxy_recent?tab=sessions')).text()).includes('· 重启清空 · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>'), '1b2 没开时会话页的标题还是「重启清空」');
+  ok((await (await get('/__relay_proxy_recent?tab=sessions')).text()).includes('· 重启清空 · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '1b2 没开时会话页的标题还是「重启清空」');
   eq((await state()).persist, null, '1c JSON.persist 没开时是 null');
   const s0 = await save(); eq([s0.status, (await s0.json()).why], [409, 'off'], '1d 没开时 POST ?save=1 回 409 off');
   const noAuth = await fetch(relay + '/__relay_proxy_health');
@@ -122,7 +122,7 @@ try {
   const page1 = await (await get('/__relay_proxy_recent')).text();
   ok(page1.includes('近 24h 数据 <b>已落盘</b>') && page1.includes('落盘保存，重启不丢') && page1.includes(STATE) && !page1.includes('仅内存'), '2b 开了以后页面写「已落盘」「落盘保存，重启不丢」，悬停能看到文件');
   const pageS = await (await get('/__relay_proxy_recent?tab=sessions')).text();
-  ok(pageS.includes('· 重启不丢 · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>') && !pageS.includes('重启清空'), '2b2 会话页的标题也改成「重启不丢」');
+  ok(pageS.includes('· 重启不丢 · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>') && !pageS.includes('重启清空'), '2b2 会话页的标题也改成「重启不丢」');
   ok(!fs.existsSync(STATE) && !fs.existsSync(path.dirname(STATE)), '2c 目录还没建、文件还没有');
   await call({ id: A, extra: { sample: [100, 20, 2000, 50] }, want: glm });
   ok(await until(() => fs.existsSync(STATE) && saved().recent.length === 1), '2d 第 1 条记录之后 1 秒多就自动存了盘（目录顺手建好）');
@@ -157,7 +157,7 @@ try {
     [[digest(B), digest(A)], [[flash, glm, 'new-api', 'weekday-peak', '']], [[flash, flash, 'opencode', 'requested-model', '']], true, true, 3, A12, 'new-api', 1, null, false, null, false],
     '2o 状态文件里的会话（v2，2026-12-17c 起恢复记录作为绑定的可选第 9 项、不再有 night 字段）：按最久没活动 → 最近排（B、A）；A 对 Flash 的请求绑在 GLM / new-api 上（规则 weekday-peak），B 绑在 Flash / opencode 上；统计各 3 次 / 1 次；不带在途计数、没有强制');
   eq([sa[1].bindings[0].length, typeof sa[1].bindings[0][3], sa[1].bindings[0][3].length, sa[1].bindings[0][5] >= T0, sb[1].bindings[0][3].length], [8, 'string', 4, true, 4], '2o2 绑定那一项 8 个元素；key 只有末 4 位，绑定时刻是北京时间今天');
-  ok(raw.includes(digest(A)) && raw.includes(digest(B)) && !raw.includes(A) && !raw.includes(B), '2o3 会话的键是 ID 的 sha256，文件里没有原始 ID');
+  ok(raw.includes(digest(A)) && raw.includes(digest(B)) && sa[0] === digest(A) && sb[0] === digest(B) && sa[2].cliId === A.toLowerCase() && sb[2].cliId === B.toLowerCase(), '2o3 会话的键仍是 ID 的 sha256，原始 UUID 仅保存在展示字段 cliId 里');
   before = j1;
   ok(before.usage.total === 5 && before.usage.failed === 1 && before.usage.quota.total === 2 && glmRow(before).fallbacks === 1 && glmRow(before).tokens.read === 7000 && glmRow(before).tps > 0 && before.recent.every(r => r.ms > 0), `2p 重启前的数：${before.usage.total} 次成功、失败 ${before.usage.failed}、额度限制 ${before.usage.quota.total} 次（这一条 429 被当成 key 自身限额，同一个 key 试了两回）、兜底 ${glmRow(before).fallbacks} 次、缓存读 ${glmRow(before).tokens.read}`);
 
@@ -357,6 +357,24 @@ try {
   eq([by[idOf(X)], by[idOf(Y)], by[idOf(Z)]], [[4, 'new-api'], [10, 'opencode'], [6, 'opencode']], '10c 下一条请求各走各的：X 还在 GLM 上；Y、Z 在 Flash 上（高峰期的新会话才去 GLM，这两个不是新的；既有 Flash 会话要空闲满 10 分钟才迁）；次数都接着数');
   await save();
   eq(saved().sessions.map(x => x[0]).sort(), [digest(X), digest(Y), digest(Z)].sort(), '10d 来过请求的会话都换成了完整的键');
+
+  // ---- 10e. 24d cliId 与 priority 落盘重启保留 + 旧状态无 cliId/priority 兼容回退 12 位摘要 ----
+  const prRes = await fetch(relay + '/__relay_proxy_recent?priority=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: JSON.stringify({ session: idOf(X), priority: 1 }) });
+  eq(prRes.status, 200, '10e 设置 X 优先级为 1');
+  await save();
+  const st10e = saved();
+  const oldSt = st10e.sessions.find(s => s[0] === digest(Y));
+  if (oldSt) { delete oldSt[1].priority; if (oldSt[2]) delete oldSt[2].cliId; }
+  const oldRec = st10e.recent.find(r => r.session === idOf(Y));
+  if (oldRec) delete oldRec.cliId;
+  fs.writeFileSync(STATE, JSON.stringify(st10e));
+  await stop(); setTime('10:42:00'); await start();
+  const j10f = await state();
+  const sx = j10f.sessions.find(s => s.id === idOf(X)), sy = j10f.sessions.find(s => s.id === idOf(Y));
+  const rx = j10f.recent.find(r => r.session === idOf(X));
+  const hs10f = await (await get('/__relay_proxy_recent?tab=sessions')).text();
+  eq([sx?.priority, sx?.cliId, rx?.cliId, sy?.priority, sy?.cliId], [1, X.toLowerCase(), X.toLowerCase(), undefined, undefined], '10f 重启后 X 的 priority=1 和 cliId（会话+最近记录）保留，旧会话 Y 无 cliId/priority 兼容读回');
+  ok(hs10f.includes(`data-copy="${X.toLowerCase()}"`) && hs10f.includes(`>${X.toLowerCase().slice(0, 8)}</code>`) && hs10f.includes(`<code class="sid" title="会话摘要 ${idOf(Y)}`), '10g 页面上 X 展示 8 位 UUID+data-copy，无 cliId 的 Y 退回 12 位摘要');
 
   // ================= 19b C-08：关闭热重载 / 同端口重启 / 不同端口 / 损坏 v1 / 写失败重试 / UTC 跨日 =================
   console.log('=== 19b C-08 免费身份状态保护 ===');

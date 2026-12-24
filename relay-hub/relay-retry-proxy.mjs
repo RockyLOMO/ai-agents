@@ -253,6 +253,7 @@
 //      配合 3s 共享软繁忙提示 rgBusyUntil 优先避开刚限流的中转分组。③ 修复 403-concurrent 在 sends === maxAttempts 时仍白睡退避再报 429 的 bug。④ 健康检查/看板透出 adaptiveConcurrency，POST ?reset=1 一并清空。
 // 2026-12-22e（纯展示：模型名右边显示思考级别）：「调用」tab 每条记录的模型名右边加一个小标签显示这次请求的思考级别（会话强制的用强制的值并高亮，没强制的读客户端 output_config.effort）；
 // 「会话」tab 模型名右边也显示（优先当前强制思考，否则最近一次请求的思考级别）。只在请求结束时用 Buffer.lastIndexOf 读一次，不在热路径解析整份 JSON。不改路由 / 重试 / 选 key。
+// 2026-12-24d（Claude CLI Session ID 展示 + 会话并发优先级 + 强制模型加入 go-free）：① 展示原始 x-claude-code-session-id（前 8 位，悬停全量、点击复制完整 36 位 UUID），保留内部 12 位摘要兼容历史会话/备注/强制/接口；② 「会话」tab 增加「优先级」列（优先 > 普通 > 低优），POST ?priority=1 落盘并即时作用于动态并发排队（含超发槽）；③ go_free.enabled 时「强制模型」加入 OpenCode 逻辑模型 go-free。
 // 2026-12-22d（403 并发限流也跨中转分组立即换 key）：线上 18:40 实测发现 new-api 对 kimi 并发限流有时回的是 HTTP 403（正文同样是 "concurrent request limit"），
 // 22c 只接管了 429，403 仍走老分支（只按 WAITS 退避 75s，且 sticky 下反复落在少数组盯着的 key 上，耗尽后 concurrent429）。现在 403 并发也在本请求内先换到
 // 非空 relayGroup 且不同的可用 key（避开本请求刚限流的 key）立即重试；没有跨组可换的 key 时原样走老的 403 退避 / 让给下一层 / concurrent-limit-exhausted 归一，旧契约不变。
@@ -286,9 +287,10 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-24c';
+const BUILD = '2026-12-24d';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
+const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 
 // ---- 启动：读配置、建连接池和 key 池、编译规则 ----
@@ -521,7 +523,7 @@ function plainChat(h, body) {
 }
 const primary = transport.addEndpoint(PRIMARY, cfg.upstream, cfg.max_concurrent);   // 主站 New API
 primary.spec = cfg;
-const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log });
+const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log, priorityOf: sid => store.priorityOf(sid) });
 const rgBusyUntil = new Map();                            // 2026-12-23a：共享 3 秒软繁忙提示（provider|model|relayGroup → 到期毫秒），只用来优先挑没刚撞限流的中转分组，不熔断
 const UP = primary.url;
 const upstreams = [primary];                              // 页面和健康检查按这个顺序列各上游（主站永远排第一）
@@ -736,7 +738,11 @@ function forceModelList() {                               // 能强制成哪些�
   for (const e of sessions.values()) if (e.force && e.force.as !== e.force.model) add(e.force.as);       // ④ 强制记录里的写法：和归一名字不同的，一定是当初从清单里选的真实写法（不然 forceAs 会把 glm-5.4[1m] 换成 glm-5.4）
   const known = new Set(names.values());
   for (const s of [...Object.keys(SNAP.fallbacks), ...primary.pool.knownSources, ...tele.useByModel.keys()]) if (!known.has(s)) { add(s); known.add(s); }   // ⑤ 只知道归一名字的：已经有真实写法的不重复列
-  const pref = ['deepseek-v4.1-flash', 'kimi-k3.2-flash', 'glm-5.4', 'minimax-m3.1-flash', 'glm-5.3-flash', 'kimi-k3'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
+  if (goFreePool && SNAP.goFree?.enabled && registry.hasProvider(GO_PROVIDER)) {
+    via.set(GO_FREE_ALIAS, GO_PROVIDER);
+    names.set(GO_FREE_ALIAS, GO_FREE_ALIAS);
+  }
+  const pref = ['deepseek-v4.1-flash', GO_FREE_ALIAS, 'kimi-k3.2-flash', 'glm-5.4', 'minimax-m3.1-flash', 'glm-5.3-flash', 'kimi-k3'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
   return [...names].map(([as, model]) => ({ model, as, via: via.get(model), chain: (Object.hasOwn(SNAP.chains, model) ? SNAP.chains[model] : []).slice() }))
     .sort((x, y) => rank(x.model) - rank(y.model) || x.model.localeCompare(y.model) || x.as.localeCompare(y.as));
 }
@@ -1243,8 +1249,10 @@ async function handle(clientReq, clientRes, rawBody) {
     noteDecision();
     nightNow = nightActive(now);
     const nestedCount = decision.nestedFreeCount;
-    if (isGoSpecial || nestedCount) {
+    const isForcedGoFree = !isGoSpecial && decision.intentModel === GO_FREE_ALIAS && decision.intentRuleId === 'manual-force';
+    if (isGoSpecial || isForcedGoFree || nestedCount) {
       if (!allowed) { replyJson(clientRes, 401, errorBody('authentication_error', 'Invalid relay credential')); return false; }
+      if (isForcedGoFree && (!goFreePool || !snap.goFree?.enabled)) { buildGoReply({ status: 503, code: 'go-free-disabled', message: 'go-free pool is disabled.' }); return false; }
       if (nestedCount && !nestedCount.valid) { buildGoReply({ status: 503, code: 'go-free-binding-unavailable' }); return false; }
       if (!decision.providerAllowed) {
         const end = providerRouter.windowEnd(now), left = Number.isFinite(end) ? Math.max(1, Math.ceil((end - now) / 1000)) : snap.retry.finalRetryAfterS;
@@ -1256,10 +1264,10 @@ async function handle(clientReq, clientRes, rawBody) {
       const chat = isGoChat && plainChat(decision.history, parsed);
       const flash = chat && (!decision.allowedProviders || decision.allowedProviders.includes(FLASH_PROVIDER)) ? flashTarget() : null;
       const seg = goFreePool.buildFreeSegment({
-        chat, mode: nestedCount ? 'pool' : goClass.kind, pinnedId: goClass.pinnedId || '', entry: nestedCount ? 'fallback' : 'direct',
+        chat, mode: (nestedCount || isForcedGoFree) ? 'pool' : goClass.kind, pinnedId: isForcedGoFree ? '' : (goClass.pinnedId || ''), entry: nestedCount ? 'fallback' : isForcedGoFree ? 'forced' : 'direct',
         history: count ? null : decision.history, calib: entryNow?.stats,
-        policy: snap.policy, binding: nestedCount?.binding || (isGoDirect ? binding : null),
-        fromCaps: binding?.model ? goFreePool.snapshot.byModel.get(binding.model)?.caps || null : null,
+        policy: snap.policy, binding: nestedCount?.binding || ((isGoDirect || (isForcedGoFree && binding?.via === GO_FREE_ALIAS)) ? binding : null),
+        fromCaps: binding?.model ? (binding.via === GO_FREE_ALIAS ? (goFreePool.snapshot.byModel.get(binding.model)?.caps || goFreePool.snapshot.unavailable.find(u => u.id === binding.model)?.caps) : registry.caps(binding.model, binding.providerId)) || null : null,
         attemptedFreeIds, now, count,
       });
       if (chat && !seg.stop && SNAP.goFree?.enabled) {
@@ -1275,8 +1283,8 @@ async function handle(clientReq, clientRes, rawBody) {
         }
       }
       if (!seg.units.length) {
-        tr.viaNode = isGoDirect ? requested : '';
-        tr.routePath = isGoDirect ? `${requested} -> none` : `${goClass.pinnedId} -> none`;
+        tr.viaNode = isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : '');
+        tr.routePath = isForcedGoFree ? `${GO_FREE_ALIAS} -> none` : (isGoDirect ? `${requested} -> none` : `${goClass.pinnedId} -> none`);
         buildGoReply(seg.reject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
         return false;
       }
@@ -1288,17 +1296,17 @@ async function handle(clientReq, clientRes, rawBody) {
         fbOn = false;
         return true;
       }
-      goFreeEntered = isGoDirect;
-      goFreeSegmentMeta = makeFreeMeta(seg, { direct: isGoDirect, entry: 'direct', parentIntent: decision.intentModel });
+      goFreeEntered = isGoDirect || isForcedGoFree;
+      goFreeSegmentMeta = makeFreeMeta(seg, { direct: isGoDirect, entry: isForcedGoFree ? 'forced' : 'direct', parentIntent: decision.intentModel });
       goFreeSegmentMeta.entered = true;
       if (!isGoPinned && !count) {
         tr.goFreeEntered = true;
-        if (isGoDirect) { routeSteps ||= []; addRouteStep(requested); }
+        if (isGoDirect || isForcedGoFree) { routeSteps ||= []; addRouteStep(isForcedGoFree ? GO_FREE_ALIAS : requested); }
       }
-      tr.viaNode = isGoDirect ? requested : '';
-      levels = [{ model: isGoDirect ? requested : goClass.pinnedId, kind: isGoDirect ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], targets: seg.units.map(u => ({ ...u, logicalModel: u.actualId, isGoFree: true })) }];
+      tr.viaNode = isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : '');
+      levels = [{ model: isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : goClass.pinnedId), kind: (isGoDirect || isForcedGoFree) ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], ...(isForcedGoFree ? { entry: 'forced' } : {}), targets: seg.units.map(u => ({ ...u, logicalModel: u.actualId, isGoFree: true })) }];
       units = levels[0].targets.map(t => ({ lv: levels[0], t, fails: 0, failMs: 0, done: false }));
-      fbOn = isMsg && isGoDirect;
+      fbOn = isMsg && (isGoDirect || isForcedGoFree);
       quotaGaveUp.clear();
       return true;
     }
@@ -1633,8 +1641,9 @@ async function handle(clientReq, clientRes, rawBody) {
     const u = units[ui], model = u.t.logicalModel, providerId = u.t.providerId, dest = transport.endpoint(providerId), home = poolOf(providerId), pooled = pooledFor(u);
     const isGoUnit = !!u.t.isGoFree, isFlash = !!u.t.isZhipu;
     if (probeChain) { probeChain = false; probing = true; }   // 回探失败后换下一把 key 接着探（同一条回探链）：这一次仍然算回探，不受"它还在熔断"的限制
-    via = u.lv === levels[0] && !isGoDirect ? '' : model;                 // via 非空 = 本次请求已改用兜底模型
-    if (isGoUnit && u.lv === levels[0] && !isGoDirect) via = '';
+    const isGoPoolHead = isGoDirect || u.lv.entry === 'forced';
+    via = u.lv === levels[0] && !isGoPoolHead ? '' : model;                 // via 非空 = 本次请求已改用兜底模型
+    if (isGoUnit && u.lv === levels[0] && !isGoPoolHead) via = '';
     tr.upstream = providerId;                              // 这条记录算在哪个上游头上（没等到 2xx 就被换掉的尝试也要有：页面的色条、统计都按它）
     let pool = home;                                       // pool = 读 / 记这把 key 状态用的"此刻的那一份池子"（key 池可能在这个请求排队 / 等请求体 / 压缩的期间热加载过 → 每次 await 之后 resync()）；home = 选 key、登记回探时的那一份
     // 2026-12-17e：key 的状态一律按稳定 ID 到"此刻的那一份池子"里重新找，不认发请求那一刻的实例和下标。返回这把 key 在当前池里的下标；
@@ -1695,7 +1704,7 @@ async function handle(clientReq, clientRes, rawBody) {
         let knownBytes = (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || Number(clientReq.headers['content-length']) || 0;
         const getBytes = () => (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || knownBytes;
         let preWarmCancelled = false;
-        if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes }) && !forceEffort && u.t.wireModel === clientModelRaw) {
+        if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes, session: modelSession }) && !forceEffort && u.t.wireModel === clientModelRaw) {
           const preBuf = body instanceof Buffer ? body : (wholeBuf || (!live && Buffer.isBuffer(rawBody) ? rawBody : null));
           if (preBuf && preBuf.length) {
             knownBytes = preBuf.length;
@@ -1846,11 +1855,12 @@ async function handle(clientReq, clientRes, rawBody) {
       const bind = count && isGoUnit ? null : tracked ? () => {                        // 确实拿到有效应答才确认会话绑定（非流式 = HTTP 完整结束；SSE = 完整有效的 message_start 事件，见 passThrough）；恢复提交也走这里（generation / CAS）
         if (isGoUnit) confirmFreeSuccess();
         const isNestedFree = isGoUnit && u.lv.entry === 'fallback';
+        const isForcedFree = isGoUnit && u.lv.entry === 'forced';
         const keepTarget = decision.restore && decision.restoreTarget && decision.intentRuleId === 'existing-binding' && decision.intentModel === decision.restoreTarget.model ? decision.restoreTarget : null;
         const keep = decision.intentRuleId === 'existing-binding' ? (keepTarget || binding) : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
-        const want = isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : (model !== decision.intentModel ? decision.intentModel : keep?.want || '');   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
+        const want = isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : isForcedFree ? '' : (model !== decision.intentModel ? decision.intentModel : keep?.want || '');   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
         const clearRestore = !!decision.restorePending && model === decision.intentModel && (!!decision.restore || (decision.crossModel && (decision.intentRuleId === 'manual-force' || decision.intentRuleId === 'weekday-peak')));
-        const extraBind = isNestedFree ? { via: GO_FREE_ALIAS, parentIntent: decision.nestedFreeBinding?.parentIntent || decision.intentModel } : {};
+        const extraBind = (isNestedFree || isForcedFree) ? { via: GO_FREE_ALIAS, parentIntent: isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : GO_FREE_ALIAS } : {};
         if (store.confirm(sKey, requested, { model, providerId, keyId: key?.id || '', keyTail: key ? tail4(key.label) : '', group: key?.group || '', by: keep?.by || decision.intentRuleId, ...(want && want !== model ? { want } : {}), ...(clearRestore ? { clearRestore: true } : {}), ...extraBind }, binding?.gen || 0, Date.now(), decision.nightRestore || null) && (decision.crossModel ? model === decision.intentModel : model !== decision.fromModel)) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
@@ -2543,6 +2553,7 @@ function observeSession(tr, tok, at) {                    // 会话统计（"会
   s.cached = (s.cached || 0) + (tok && tok.read > 0 ? 1 : 0);   // 输入命中缓存的次数（缓存率 = cached ÷ calls）
   s.switches = (s.switches || 0) + (tr.cross ? 1 : 0);          // 跨模型切换的次数
   s.peak = input ? Math.max(s.peak || 0, input) : s.peak;
+  if (tr.cliId) s.cliId = tr.cliId;
   Object.assign(s, { at, model, upstream: tr.upstream, input, bytes: tr.bytes });
 }
 function noteRecent(tr, clientRes) {
@@ -2571,6 +2582,7 @@ function noteRecent(tr, clientRes) {
       const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok || (tr.served >= 200 && tr.served < 300) ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0, tokens, tps, gen,
       outcome: tr.outcome || (ok ? 'incomplete' : ''), attempts: tr.attempts || 0 };   // outcome = complete / incomplete / error / ''（2026-12-17 起）；attempts = 一共发了几次上游
     if (tr.routePath) rec.routePath = cut(tr.routePath, 160);
+    if (tr.cliId) rec.cliId = tr.cliId;
     if (tr.viaNode) rec.viaNode = cut(tr.viaNode, 40);
     if (tr.billing) rec.billing = tr.billing;
     if (effNow && effNow.effort) { rec.effort = effNow.effort; if (effNow.forced) rec.effortForced = true; }
@@ -2592,6 +2604,7 @@ function sessionStatsOf(st) {                             // 文件 / 页面 JSO
   if (Number.isFinite(st.firstDropAt)) stats.firstDropAt = st.firstDropAt;
   if (FORCE_EFFORTS.includes(st.effort)) stats.effort = st.effort;   // 2026-12-22e：会话最近一次思考级别落盘读回
   if (Number.isInteger(st.cached) && st.cached >= 0 && st.cached <= st.calls) { stats.cached = st.cached; stats.switches = num(st.switches); }
+  if (typeof st.cliId === 'string' && UUID_RE.test(st.cliId)) stats.cliId = st.cliId.toLowerCase();
   return stats;
 }
 
@@ -2719,6 +2732,7 @@ function sessionList(fl) {                                // "会话"tab / JSON 
     if (e.stats.cached !== undefined) extra.cacheRate = e.stats.calls ? Math.round(e.stats.cached * 1000 / e.stats.calls) / 10 : 0;
     if (e.pendingSwitch) extra.pendingSwitch = { target: e.pendingSwitch.target, deadline: new Date(e.pendingSwitch.deadline).toISOString() };
     if (e.deferred) extra.deferred = { rule: e.deferred.rule, reason: e.deferred.reason, at: e.deferred.at };   // 想切到别的模型、但这段历史过不了跨模型校验：在等安全点
+    if (e.priority === 1 || e.priority === -1) extra.priority = e.priority;
     if (!e.force && !note && !Object.keys(extra).length) return e.stats;
     return { ...e.stats, ...extra, ...(e.force ? { force: { model: e.force.model, as: forceAs(e.force, fl), ...(forceEffortOf(e.force) ? { effort: forceEffortOf(e.force) } : {}), at: e.force.at } } : {}), ...(note ? { note } : {}) };
   }).filter(Boolean).reverse();
@@ -2906,11 +2920,13 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     })() : '';
     const adItems = (d.adaptiveConcurrency || []).filter(a => a.provider === name);
     const adLabel = SNAP.CONC_MODE === 'smooth' ? '动态并发（稳态 23c）' : '动态并发（压榨）';
+    const adLive = name === primary.name ? Object.entries(counts.models).filter(([m, n]) => n > 0 && registry.providersOf(m)[0] === primary.name).map(([m, n]) => `${esc(m)} 在途 <b>${n}</b>`).join('；') : '';
     const adHtml = name === primary.name && SNAP.CONC_MODE === 'legacy'
       ? `<div class="upq"><span class="qlabel">并发限流</span><span class="qna">传统换 key 退避（旧方式 22e）</span></div>`
       : adItems.length ? `<div class="upq"><span class="qlabel">${adLabel}</span><span class="qna" title="检测到上游并发限流后自动探测基准并按超发槽位放行，无限流自动解除">${adItems.map(a => (a.effectiveLimit != null && a.limit != null && a.effectiveLimit > a.limit)
         ? `${esc(a.model)} 放行 <b>${a.effectiveLimit}</b>（基准 ${a.limit}+超发 ${a.effectiveLimit - a.limit}）· 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : a.boostPausedMs ? ` · 超发歇 ${Math.ceil(a.boostPausedMs / 1000)}s` : ''}`
-        : `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}`).join('；')}</span></div>` : '';
+        : `${esc(a.model)} 上限 <b>${a.limit ?? '不限'}</b> · 在途 ${a.inFlight} · 排队 ${a.queued}${a.pausedMs ? ` · 退避 ${Math.ceil(a.pausedMs / 1000)}s` : ''}`).join('；')}</span></div>`
+      : name === primary.name ? `<div class="upq"><span class="qlabel">${adLabel}</span><span class="qna" title="当前未触发上游并发限流；遇到并发限流后自动探测基准并按超发槽位放行">${adLive ? `${adLive} · ` : ''}未限流（不限${SNAP.CONC_MODE === 'adaptive' ? `，超发 +${SNAP.CONC_BOOST}` : ''}）</span></div>` : '';
     return `<section class="up${isGo ? ' wide' : ''}"><div class="uph">${upstreamBadge(name)}<span class="un" title="成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${isGo ? '官方剩余额度' : name === FLASH_PROVIDER ? '策略' : '剩余额度'}</span>${qHtml}</div>${adHtml}${gfHtml}</section>`;
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
@@ -2928,6 +2944,17 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const tokTip = (t, scope = '') => `${scope}共 ${fmtInt(billOf(t))} = 输入 ${fmtInt(inputOf(t))}（非缓存读 ${fmtInt(uncachedOf(t))} = 输入 ${fmtInt(t.input)} + 写缓存 ${fmtInt(t.create)}；缓存读 ${fmtInt(t.read)}）+ 输出 ${fmtInt(t.output)}`;
   const billCell = (t, scope = '') => t ? `<td class="n" title="${esc(tokTip(t, scope))}">${fmtTok(billOf(t))}</td>` : '<td class="n"></td>';   // 用量图例的格子：只写总数。没有 token 数据的留空
   const relayOfTail = new Map(d.groups.flatMap(g => g.keys.map(k => [scoped(g.upstream, keyTail(k.label)), k])));   // 最近记录里的 key 只写"序号(*末 4 位)"：按末 4 位找到它的信息，放进鼠标提示
+  const cliBySid = new Map(), prioBySid = new Map();
+  for (const e of sessions.values()) if (e.stats?.id) {
+    if (e.stats.cliId) cliBySid.set(e.stats.id, e.stats.cliId);
+    if (e.priority === 1 || e.priority === -1) prioBySid.set(e.stats.id, e.priority);
+  }
+  const sidCode = (shortId, cliId) => {
+    const cid = cliId || cliBySid.get(shortId) || '';
+    return cid
+      ? `<code class="sid" data-copy="${esc(cid)}" title="${esc(`Claude CLI Session ID：${cid}（点击复制完整 UUID；摘要 ${shortId}）`)}">${esc(cid.slice(0, 8))}</code>`
+      : `<code class="sid" title="${esc(`会话摘要 ${shortId}（历史记录，收到新请求后自动显示 Claude CLI Session ID；点击复制）`)}">${esc(shortId)}</code>`;
+  };
   const rRows = d.recent.map(r => {
     const ok = r.status < 300, type = ok ? (r.via ? 'fb' : 'ok') : 'er', name = { ok: '正常', fb: '兜底', er: '错误' }[type];
     // 说明一栏的头一段：兜底 / 会话分流 / 强制（以前就有）；夜间规则改发的（2026-12-16h）写"原模型 → 实际发的模型（夜间规则…）"，并写明哪一样安排暂不生效
@@ -2935,7 +2962,9 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const detail = [r.night ? (r.night === 3 || !r.requested ? r.model : r.requested + " → " + r.model) + "（夜间规则" + nWhy + "）" : r.requested && r.requested !== r.model ? r.requested + " → " + r.model + (r.forced ? "（强制）" : "（会话分流）") : r.forced ? "强制 " + r.model : "", r.reason, r.switches ? `换 key ${r.switches} 次` : ''].filter(Boolean).join('，') + (ok && r.reason && !r.reason.startsWith('动态并发排队') ? '，重试后成功' : '');
     const ki = r.key ? relayOfTail.get(scoped(r.upstream, keyTail(r.key))) : null;
     const rgTip = r.key ? (ki && (!r.relayGroup || ki.relayGroup === r.relayGroup) ? relayTitle(ki) : r.relayGroup ? `中转分组 ${r.relayGroup}` : relayTitle(null)) : '';
-    const sidCell = r.session ? `<code class="sid">${esc(r.session)}</code>${rNote ? `<span class="sn" title="备注：${esc(rNote)}">${esc(rNote)}</span>` : ''}` : '<span class="dim">无</span>';   // 会话摘要：和"会话"tab 里的是同一个（会话 ID 的 sha256 前 12 位）；后面灰色的是备注（2026-12-16h，在"会话"tab 里写）
+    const rPrio = r.session ? (prioBySid.get(r.session) || 0) : 0;
+    const prioTag = rPrio > 0 ? '<span class="spb hi" title="优先会话（并发排队优先）">优先</span>' : rPrio < 0 ? '<span class="spb lo" title="低优会话（并发排队让位）">低优</span>' : '';
+    const sidCell = r.session ? `${sidCode(r.session, r.cliId)}${prioTag}${rNote ? `<span class="sn" title="备注：${esc(rNote)}">${esc(rNote)}</span>` : ''}` : '<span class="dim">无</span>';   // 会话 ID：有原始 UUID 时显示前 8 位（悬停/点击复制全量），否则退回 12 位摘要；后面可带优先级标签和灰色备注
     // 组和中转分组合成一格（2026-12-16d）："组 - 中转分组"。没有中转分组（不带 key、别的上游、或者还没读到）的只写组；"还没读到"的原因放在这一格的鼠标提示里
     const noRg = r.key && r.upstream === primary.name ? ' title="中转分组还没读到（令牌限定了模型范围时读不到）"' : '';
     const rgCell = r.group ? `<td${r.relayGroup ? '' : noRg}>${groupBadge(r.group, scoped(r.upstream, r.group))}${r.relayGroup ? `<span class="sep">-</span><span class="rgc" title="${esc(rgTip)}">${esc(r.relayGroup)}</span>` : ''}</td>` : '<td><span class="dim">无</span></td>';
@@ -2986,7 +3015,12 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const missing = s.force && !fModels.some(m => m.as === s.force.as);   // 强制的写法已经不在清单里（JSON 里的 as 按清单换算过，见 forceAs）
     const eff = s.force && FORCE_EFFORTS.includes(s.force.effort) ? s.force.effort : '';   // 2026-12-22c：思考级别下拉框和模型下拉框放在同一格（仍是第 13 列），改哪个都把这两个值一起 POST 上去
     const effTip = '强制思考级别（output_config.effort）：「思考跟随」= 不改客户端发来的思考级别；选 low / medium / high / max 后这个会话的 /v1/messages 请求都带上该思考级别（请求里关了 thinking 的会改成 adaptive）。要先选一个强制模型';
-    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(registry.providersOf(s.force.model)[0] || PRIMARY)} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${FORCE_EFFORTS.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select></div></td>`;
+    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(s.force.model === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(s.force.model)[0] || PRIMARY))} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${FORCE_EFFORTS.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select></div></td>`;
+  };
+  const prioCell = s => {
+    const p = s.priority === 1 ? 1 : s.priority === -1 ? -1 : 0;
+    const cls = p > 0 ? ' hi' : p < 0 ? ' lo' : '';
+    return `<td class="pc"><select class="sp${cls}" data-sid="${esc(s.id)}" aria-label="并发优先级" title="并发限流排队优先级：优先 > 普通 > 低优"><option value="1"${p === 1 ? ' selected' : ''}>优先</option><option value="0"${p === 0 ? ' selected' : ''}>普通</option><option value="-1"${p === -1 ? ' selected' : ''}>低优</option></select></td>`;
   };
   const sessionRows = cur === 'sessions' && d.sessions.map(s => {
     // 数值和"调用"tab 一样带 K / M（2026-12-16e），鼠标停上去是精确数；"时间"只写时刻，日期在鼠标提示里（最近压缩那一格隔着几天，日期照写）
@@ -2994,15 +3028,15 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const when = t => fmtDay(t) + ' ' + fmtClock(t);
     const drop = s.lastDrop, dropTip = drop && Number.isFinite(drop.before) && Number.isFinite(drop.after) ? ` title="${fmtInt(drop.before)} → ${fmtInt(drop.after)}"` : '';
     const avg = s.averageMs == null ? '无' : s.averageMs < 60000 ? (s.averageMs / 1000).toFixed(1) + ' 秒' : (s.averageMs / 60000).toFixed(1) + ' 分钟';
-    const note = (d.notes || {})[s.id] || '';   // 会话备注（2026-12-16h）：显示在会话摘要后面；✎ 点开是输入框（页面脚本 noteEdit）。备注单独存，所以写进了 data-note
+    const note = (d.notes || {})[s.id] || '';   // 会话备注（2026-12-16h）：显示在会话 ID 后面；✎ 点开是输入框（页面脚本 noteEdit）。备注单独存，所以写进了 data-note
     const sEff = s.force && FORCE_EFFORTS.includes(s.force.effort) ? s.force.effort : (FORCE_EFFORTS.includes(s.effort) ? s.effort : ''), sEffForced = !!(s.force && FORCE_EFFORTS.includes(s.force.effort));   // 会话模型名右边：优先当前强制思考，其次最近一次请求的思考
     // 行的样式和"最近调用"一样（2026-12-16d）：时间灰色、圆角、鼠标停上去高亮，左侧一条色条 —— 这里是上游的颜色（New API 蓝、OpenCode 紫；调用那边是组的颜色，会话不记组）
-    return `<tr class="sr${s.upstream === primary.name ? ' p1' : ' p2'}"><td class="t" title="${when(s.at)}">${fmtClock(s.at)}</td><td class="nc" data-sid="${esc(s.id)}" data-note="${esc(note)}"><code class="sid">${esc(s.id)}</code>${note ? `<span class="snt" title="备注：${esc(note)}">${esc(note)}</span>` : ''}<button type="button" class="nb" title="${note ? '编辑备注' : '给这个会话写一句备注'}" aria-label="${note ? '编辑' : '写'}会话 ${esc(s.id)} 的备注">✎</button></td><td>${upstreamBadge(s.upstream)}</td><td>${modelName(s.model)}${effortTag(sEff, sEffForced, '最近一次请求的思考级别（客户端 output_config.effort）')}</td><td class="n">${fmtInt(s.calls)}</td><td class="n"${tip(s.input)}>${n(s.input)}</td><td class="n"${tip(s.peak)}>${n(s.peak)}</td><td class="n">${s.peak ? s.drops : '无'}</td><td class="n">${avg}</td><td class="n">${s.peak ? Math.max(0,s.drops-1) : '无'}</td><td>${drop ? when(drop.at) : '无'}</td><td class="n"${dropTip}>${drop ? n(drop.before) + ' → ' + n(drop.after) : '无'}</td>${forceCell(s)}</tr>`;
+    return `<tr class="sr${s.upstream === primary.name ? ' p1' : ' p2'}"><td class="t" title="${when(s.at)}">${fmtClock(s.at)}</td><td class="nc" data-sid="${esc(s.id)}" data-note="${esc(note)}">${sidCode(s.id, s.cliId)}${note ? `<span class="snt" title="备注：${esc(note)}">${esc(note)}</span>` : ''}<button type="button" class="nb" title="${note ? '编辑备注' : '给这个会话写一句备注'}" aria-label="${note ? '编辑' : '写'}会话 ${esc(s.id)} 的备注">✎</button></td><td>${upstreamBadge(s.upstream)}</td><td>${modelName(s.model)}${effortTag(sEff, sEffForced, '最近一次请求的思考级别（客户端 output_config.effort）')}</td><td class="n">${fmtInt(s.calls)}</td><td class="n"${tip(s.input)}>${n(s.input)}</td><td class="n"${tip(s.peak)}>${n(s.peak)}</td><td class="n">${s.peak ? s.drops : '无'}</td><td class="n">${avg}</td><td class="n">${s.peak ? Math.max(0,s.drops-1) : '无'}</td><td>${drop ? when(drop.at) : '无'}</td><td class="n"${dropTip}>${drop ? n(drop.before) + ' → ' + n(drop.after) : '无'}</td>${prioCell(s)}${forceCell(s)}</tr>`;
   }).join('');
   const fltRecent = rRows ? '<div class="flt" data-for="recent"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="err">仅错误</button><button type="button" class="fc" data-f="fb">仅兜底</button></div><input class="fs" type="search" placeholder="过滤模型 / 会话 / key / 组 / 说明…" aria-label="过滤最近调用"></div>' : '';
-  const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤摘要 / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
+  const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="prio">已调优先级</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤会话 ID / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
   const panes = {
-    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话摘要一栏也跟着显示">会话摘要</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-22c 起旁边还能强制思考级别 low/medium/high/max（思考跟随 = 不改）">强制模型</th></tr>${sessionRows || '<tr><td colspan="13">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
+    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话 ID 一栏也跟着显示">会话 ID</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">疑似压缩次数</th><th class="n" title="相邻两次疑似压缩之间的平均间隔（含空闲时间）">平均压缩间隔</th><th class="n" title="用来计算平均压缩间隔的间隔数：相邻两次疑似压缩算 1 个，= 疑似压缩次数 - 1">压缩间隔数</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="最近一次疑似压缩前后这一轮的输入 token">压缩前 → 后</th><th title="并发限流排队优先级（2026-12-24d）：在 kimi 等模型触发动态并发排队时，「优先」会话先拿并发槽（含超发槽），「低优」让位给普通/优先会话；同优先级内仍按会话公平排队，修改后对排队中请求立即生效">优先级</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-22c 起旁边还能强制思考级别 low/medium/high/max（思考跟随 = 不改）">强制模型</th></tr>${sessionRows || '<tr><td colspan="14">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
     usage: `<h2>用量<span>每 10 分钟一个点 · New API $0.01/次 · OpenCode 按订阅标价 · 免费 $0${u.unpriced ? ' · * ' + fmtInt(u.unpriced) + ' 次未报价，未计入金额' : ''} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>
@@ -3010,7 +3044,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
 </div>
 <section class="q"><h3>额度限制<span>哪个 key × 模型被额度 / 限额拒过 · 每次上游报错算一次（含回探）${u.quota.total ? ` · 共 ${fmtInt(u.quota.total)} 次` : ''} · 悬停或点击看报错原文 · 小条 = 过去各小时各几次（最右是当前小时）</span></h3>${quotaList()}</section>`,
     recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${fltRecent}
-<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="会话摘要 = 会话 ID（请求头 x-claude-code-session-id）的 sha256 前 12 位，和“会话”tab 里的是同一个；后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+<div class="wrap">${rRows ? `<table><tr><th>时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要；后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
     groups: `<h2>分组负载<span>各上游独立轮询 · 占比按站内权重计算 · × 数字为当前并发 · 悬停中转分组查看模型清单</span></h2>
 <div class="wrap"><table class="tg"><tr>${upstreams.length > 1 ? "<th>上游</th>" : ""}<th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n" title="最近 ${d.recentMax} 条记录里这个组的调用数">最近调用</th><th>key（序号 · 末 4 位）· 中转分组</th><th>状态</th></tr>${gRows}</table></div>`,
   };
@@ -3072,14 +3106,22 @@ const PAGE_JS = String.raw`<script>
         else if (st.m === 'fb') ok = !!r.querySelector('.b.fb');
       } else {
         if (st.m === 'forced') ok = !!r.querySelector('.fm.on');
+        else if (st.m === 'prio') ok = !!r.querySelector('.sp.hi,.sp.lo');
         else if (st.m === 'noted') ok = !!r.querySelector('.snt');
       }
       if (ok && q) {
         var text = r.textContent;
         if (kind === 'sessions') {
-          var fm = r.querySelector('select.fm');
-          if (fm) text = text.slice(0, -fm.textContent.length) + (fm.value ? fm.selectedOptions[0].textContent : '');
+          var sels = r.querySelectorAll('select');
+          for (var si = 0; si < sels.length; si++) {
+            var sel = sels[si];
+            text = text.replace(sel.textContent, '') + ' ' + (sel.value && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '');
+          }
+          var nc = r.querySelector('td.nc');
+          if (nc) text += ' ' + (nc.getAttribute('data-sid') || '');
         }
+        var sidC = r.querySelector('code.sid');
+        if (sidC && sidC.getAttribute('data-copy')) text += ' ' + sidC.getAttribute('data-copy');
         ok = text.toLowerCase().indexOf(q) >= 0;
       }
       r.hidden = !ok;
@@ -3248,7 +3290,7 @@ const PAGE_JS = String.raw`<script>
     var fc = e.target.closest('.flt button.fc');
     if (fc) { var box = fc.closest('.flt'); if (box && fltState[box.getAttribute('data-for')]) { fltState[box.getAttribute('data-for')].m = fc.getAttribute('data-f') || 'all'; applyFilter(); } return; }
     var sidEl = e.target.closest('code.sid');
-    if (sidEl && !(window.getSelection && String(window.getSelection()))) { copyText(sidEl.textContent, '已复制会话摘要 ' + sidEl.textContent); return; }
+    if (sidEl && !(window.getSelection && String(window.getSelection()))) { var cv = sidEl.getAttribute('data-copy') || sidEl.textContent; copyText(cv, (sidEl.getAttribute('data-copy') ? '已复制会话 ID ' : '已复制会话摘要 ') + cv); return; }
     var nb = e.target.closest('button.nb');             // "会话"tab 的 ✎：写会话备注（2026-12-16h）
     if (nb) { e.stopPropagation(); clearTimeout(qHide); noteEdit(nb.closest('td.nc')); return; }
     var qi = e.target.closest('.qi,tr.r[data-q]'); if (!qi) return;
@@ -3262,7 +3304,15 @@ const PAGE_JS = String.raw`<script>
     var box = fs.closest('.flt');
     if (box && fltState[box.getAttribute('data-for')]) { fltState[box.getAttribute('data-for')].q = fs.value; applyFilter(); }
   });
-  pane.addEventListener('change', function (e) {       // "会话"tab 的强制模型 / 强制思考级别（2026-12-16f 模型、2026-12-22c 思考级别）：两个下拉框的值一起 POST 回代理，成功后马上取一次；失败就在右上角提示，下一轮刷新把下拉框改回去
+  pane.addEventListener('change', function (e) {       // "会话"tab 的并发优先级（2026-12-24d）、强制模型 / 强制思考级别（2026-12-16f / 22c）
+    var sp = e.target.closest('select.sp');
+    if (sp) {
+      sp.disabled = true;
+      post('?priority=1', { session: sp.getAttribute('data-sid'), priority: Number(sp.value) })
+        .then(function () { err.textContent = ''; if (sp.blur) sp.blur(); load(); })
+        .catch(function (e2) { sp.disabled = false; err.textContent = ''; err.appendChild(document.createTextNode('优先级没设置上（' + e2.message + '），下一轮刷新会改回去')); });
+      return;
+    }
     var s = e.target.closest('select.fm,select.fe');
     if (!s) return;
     var box = s.closest('.fwrap') || s.parentNode, fm = box ? box.querySelector('select.fm') : null, fe = box ? box.querySelector('select.fe') : null;
@@ -3543,6 +3593,14 @@ code.sid{font:12px ui-monospace,Consolas,"Courier New",monospace;color:var(--fg)
 .fm.on,.fe.on{color:var(--accent);border-color:var(--accent);font-weight:600}
 .fe{width:118px;min-width:104px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
 .fm:disabled{opacity:.6;cursor:default}
+.sp{background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;cursor:pointer}
+.sp:hover{border-color:var(--dim)}
+.sp.hi{color:var(--ok);border-color:var(--ok);font-weight:600}
+.sp.lo{color:var(--fb);border-color:var(--fb);font-weight:600}
+.sp:disabled{opacity:.6;cursor:default}
+.spb{display:inline-block;margin-left:5px;padding:0 5px;border-radius:999px;font-size:10px;line-height:15px;font-weight:600}
+.spb.hi{background:var(--okbg);color:var(--ok)}
+.spb.lo{background:var(--fbbg);color:var(--fb)}
 .fr{margin:6px 2px 0;color:var(--dim);font-size:12px}.fr summary{cursor:pointer}.fr p{margin:4px 0 0;line-height:1.6}.sep{color:var(--dim);margin:0 6px}
 tr.r[data-q]{cursor:pointer}tr.r:hover td,tr.gr:hover td,.ut tr:hover td,tr.sr:hover td,tr.r.act td{background:#1b283b}.ehint{color:#8fb4ff;font-size:11px}
 td.t{color:var(--dim)}td.d{white-space:normal;color:var(--dim);font-size:12px;min-width:120px}
@@ -3783,7 +3841,7 @@ ${PAGE_JS}
 const WWW_AUTH = { 'www-authenticate': 'Basic realm="relay-retry-proxy", charset="UTF-8"' };
 function serveAdmin(req, res) {
   const url = req.url, get = req.method === 'GET', post = req.method === 'POST';
-  const matches = [...url.matchAll(/[?&](force|note|settings|save|reset|go_free_refresh)=1(?:&|$)/g)];
+  const matches = [...url.matchAll(/[?&](force|note|priority|settings|save|reset|go_free_refresh)=1(?:&|$)/g)];
   if (post && matches.length > 1) return replyJson(res, 400, { ok: false, error: '不能同时指定多个写动作' });
   const kind = matches[0]?.[1];
   const known = (url === '/__relay_proxy_health' && get) || (/^\/__relay_proxy_recent(\?.*)?$/.test(url) && (get || (post && kind)));   // 写操作只认 POST，而且要带 ?force|note|settings|save|reset|go_free_refresh=1
@@ -3948,9 +4006,9 @@ async function saveSettingsNow(p) {
   const restart = restartNeeded() ? ['model_upstreams', 'model_providers'] : [];   // 这两项是启动时才读的：文件里的和启动时读的不一样 = 有一份改动还没生效（可能不是这一次改的）
   return { changed, restart };
 }
-// 查询页面上的写操作：POST /__relay_proxy_recent?force=1（强制模型）| ?note=1（会话备注）| ?settings=1（设置）| ?save=1（立刻存一份）| ?reset=1（清空熔断）。返回 true = 已经回应
+// 查询页面上的写操作：POST /__relay_proxy_recent?force=1（强制模型）| ?note=1（会话备注）| ?priority=1（并发优先级）| ?settings=1（设置）| ?save=1（立刻存一份）| ?reset=1（清空熔断）。返回 true = 已经回应
 function serveWrite(req, res) {
-  const kind = (/[?&](force|note|settings|save|reset|go_free_refresh)=1(?:&|$)/.exec(req.url) || [])[1];
+  const kind = (/[?&](force|note|priority|settings|save|reset|go_free_refresh)=1(?:&|$)/.exec(req.url) || [])[1];
   if (kind === 'go_free_refresh') {
     return serveJsonPost(req, res, 4096, (o, answer) => {
       if (!isObj(o) || Object.keys(o).length > 0) return answer(400, { ok: false, error: '请求体必须是空 JSON 对象 {}' });
@@ -3992,6 +4050,17 @@ function serveWrite(req, res) {
       store.setNote(id, text); tele.dirty = true;
       if (was !== text) log(`会话 ${id} ${text ? `备注：${text}` : '删除备注'}`);
       return answer(200, { ok: true, session: id, note: text });
+    }
+    if (kind === 'priority') {                            // {"session":"<12 位会话摘要>","priority":1|0|-1}
+      if (!/^[\da-f]{12}$/.test(id)) return answer(400, { ok: false, error: '请求格式不对：要 {"session":"<12 位会话摘要>","priority":1|0|-1}' });
+      if (!o || (o.priority !== 1 && o.priority !== 0 && o.priority !== -1)) return answer(400, { ok: false, error: 'priority 只支持 1（优先）/ 0（普通）/ -1（低优）' });
+      const [, entry] = store.byShort(id);
+      if (!entry || !entry.stats) return answer(404, { ok: false, error: '没有这个会话' });
+      const p = o.priority, was = entry.priority === 1 || entry.priority === -1 ? entry.priority : 0;
+      if (p) entry.priority = p; else delete entry.priority;
+      tele.dirty = true;
+      if (was !== p) log(`会话 ${id} 并发优先级：${p > 0 ? '优先' : p < 0 ? '低优' : '普通'}`);
+      return answer(200, { ok: true, session: id, priority: p });
     }
     if (kind === 'settings') {                            // { refreshS?, night?, session?, policy?, pool?, groups?, routing? }（见 saveSettings）：校验、写文件、热加载都在那里，这里只负责回应
       saveSettings(o).then(r => answer(200, { ok: true, ...r, settings: settingsInfo() }), e => answer(e.code ? 500 : 400, { ok: false, error: e.message }));
@@ -4047,10 +4116,11 @@ const peakHours = time => { const local = new Date(time + 8 * 3600e3), day = loc
 const server = http.createServer((clientReq, clientRes) => {
   clientReq.url = targetPath(clientReq.url);
   if (/^\/__relay_proxy/.test(clientReq.url)) return serveAdmin(clientReq, clientRes);   // 管理路径都在这里应答（不认识的回 404），绝不转给上游
-  const sid = clientReq.headers['x-claude-code-session-id'];
-  const session = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(sid || '') ? sha256(sid.toLowerCase()) : '';
+  const sidRaw = String(clientReq.headers['x-claude-code-session-id'] || '').trim().toLowerCase();
+  const cliId = UUID_RE.test(sidRaw) ? sidRaw : '';
+  const session = cliId ? sha256(cliId) : '';
   // 查询页面的原始记录，handle 里往里填。budget = 这个请求留住的 Buffer 的记账单（收着的请求体、改写副本、gzip 副本），结束时放掉
-  clientReq.trace = { session, t0: Date.now(), model: '', via: '', key: '', group: '', switches: 0, reason: '', served: 0, bytes: 0, gzBytes: 0, readMs: 0, attempts: 0, failures: {}, budget: transport.budget() };
+  clientReq.trace = { session, cliId, t0: Date.now(), model: '', via: '', key: '', group: '', switches: 0, reason: '', served: 0, bytes: 0, gzBytes: 0, readMs: 0, attempts: 0, failures: {}, budget: transport.budget() };
   const controller = new AbortController();
   clientReq.relaySignal = controller.signal;
   clientRes.once('close', () => {                         // 响应结束或连接断开：收进最近记录、放掉预算

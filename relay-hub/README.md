@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24d`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24d Claude CLI Session ID 展示 + 会话并发优先级 + 强制模型加入 go-free + 动态并发常驻行
+
+- **改了什么（保持 9 个 core 模块与 DAG、不改 `ROUTING_KEYS` 27 项）**：
+  - `core/session-store.mjs`：新增 `priorityOf()` / `setPriority()`；优先会话（`priority === 1`）淘汰时受保护；`snapshot()` / `restore()` 在会话元对象内可选保存 `priority`（`1` / `-1`，兼容旧状态文件）。
+  - `core/telemetry.mjs`：`recentOf()` 校验并保留合法 UUID 格式的 `cliId`（转小写）。
+  - `core/transport.mjs`：`AdaptiveConcurrency` 支持动态 `priorityOf(session)`（已入队请求调优先级立即生效），基准槽严格按 `1 > 0 > -1` 排队（同级保持会话公平），超发快路径与 `_boostWaiterIndex` 不允许低优请求偷走可超发高优队头的槽（饱和态队头 `>512 KiB` 不可超发时仍允许小请求探针）。
+  - `core/model-router.mjs`：`switchOk` 支持强制 `go-free`（工具循环中退让等安全点）；`outerHasGoFree` 放行强制 `go-free` 的已绑定续接；夜间 `whenUnavailable` 与 `providerAllowed` 识别 `go-free → opencode`。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24d'`；① **会话 ID 展示**：捕获 `x-claude-code-session-id` 为 `cliId`（`调用` / `会话` 表头改为「会话 ID」，展示前 8 位、悬停看全量、点击复制完整 36 位 UUID，内部键/接口/`data-sid`/备注仍用 12 位摘要兼容历史数据，无 `cliId` 的旧条目回退显示 12 位摘要）；② **会话优先级**：「会话」tab 新增第 14 列「优先级」（`优先` / `普通` / `低优`，位于「强制模型」前），新增 `POST /__relay_proxy_recent?priority=1`（不受 `claude_session_force` 限制），「调用」tab 会话 ID 旁显示 `优先`/`低优` 徽章，搜索支持前 8 位/全量 UUID/12 位摘要与「已调优先级」筛选；③ **强制模型加入 `go-free`**：`go_free.enabled` 时 `forceModels` 自动加入 `OpenCode · go-free`（不触发套餐兜底）；④ **动态并发常驻行**：未限流时 New API 卡片也常驻显示 `动态并发（压榨） <在途模型> · 未限流（不限，超发 +N）`。
+- **版本 / 快照**：`BUILD = '2026-12-24d'`，入口 SHA-256 前 16 位 `7B0B7D2E5FBE110B`，快照 `builds\relay-retry-proxy.2026-12-24d\`（保留 `24c` / `24b` / `24a` / `23c` / `23b` / `23a` 快照未改）。
 
 ## 2026-12-24c 补 kimi-k3.2-flash 能力表 + 4 模型过滤 + API/实际速率 + 40/50 上限 + 饿态超发续命
 

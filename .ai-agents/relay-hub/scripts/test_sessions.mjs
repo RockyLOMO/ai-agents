@@ -137,7 +137,7 @@ try {
   assert.equal(d.groups[0].keys[0].usable, true);
   assert.equal(d.groups[1].keys[0].usable, false);
   assert.ok(d.usage.quota.rows.some(r => r.upstream === 'opencode')); assert.ok(d.usage.quota.rows.some(r => r.upstream === 'new-api'));
-  assert.ok(!JSON.stringify(d).includes(morning));
+  assert.ok(d.sessions.every(s => /^[0-9a-f]{12}$/.test(s.id)) && !JSON.stringify(d.groups).includes(morning) && d.sessions.some(s => s.cliId === morning.toLowerCase()));
   assert.ok(!JSON.stringify(d).includes('main-1234'));
   assert.ok(!JSON.stringify(d).includes('alternate-1234'));
   await stop();
@@ -176,7 +176,7 @@ try {
   const data = await state(), row0 = data.sessions[0];
   assert.equal(row0.drops, 2); assert.equal(row0.averageMs, 600000); assert.equal(row0.peak, 51000);
   assert.equal(row0.input, 19000); assert.equal(data.usage.upstreams[0].quota, null);
-  assert.equal(data.recent[0].session, row0.id); assert.ok(!JSON.stringify(data).includes(tracked));
+  assert.equal(data.recent[0].session, row0.id); assert.equal(data.recent[0].cliId, tracked.toLowerCase()); assert.equal(row0.cliId, tracked.toLowerCase());
   const view = await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json();
   assert.ok(view.pane.includes('10.0 分钟') && view.pane.includes(row0.id));
   assert.ok(view.head.includes('剩余额度') && view.head.includes('无官方数据') && !/undefined|null/.test(view.head + view.pane));
@@ -303,6 +303,9 @@ try {
     const j1 = await state(), rec1 = j1.recent.find(r => r.session === e12), ses1 = j1.sessions.find(s => s.id === e12);
     const rPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, sPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
     const myR = trRow(rPane, /<tr class="r"[\s\S]*?<\/tr>/g, e12), myS = trRow(sPane, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
+    assert.equal(rec1.cliId, eSid.toLowerCase()); assert.equal(ses1.cliId, eSid.toLowerCase());
+    assert.ok(myR.includes(`data-copy="${eSid.toLowerCase()}"`) && myR.includes(`>${eSid.toLowerCase().slice(0, 8)}</code>`), '调用 tab 展示前 8 位 UUID 并带 data-copy：' + myR.slice(0, 400));
+    assert.ok(myS.includes(`data-copy="${eSid.toLowerCase()}"`) && myS.includes(`>${eSid.toLowerCase().slice(0, 8)}</code>`), '会话 tab 展示前 8 位 UUID 并带 data-copy：' + myS.slice(0, 400));
     assert.equal(rec1.effort, 'max'); assert.ok(!('effortForced' in rec1)); assert.equal(ses1.effort, 'max');
     assert.ok(myR.includes('<span class="ef" title="本次请求的思考级别（output_config.effort）">max</span>') && myR.indexOf('class="mn"') < myR.indexOf('class="ef"'), '调用 tab 模型名右边有客户端思考 max 标签（非高亮）：' + myR.slice(0, 400));
     assert.ok(myS.includes('<span class="ef" title="最近一次请求的思考级别（客户端 output_config.effort）">max</span>'), '会话 tab 模型名右边有思考 max 标签：' + myS.slice(0, 400));

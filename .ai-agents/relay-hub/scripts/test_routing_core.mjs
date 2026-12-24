@@ -1477,6 +1477,100 @@ try {
         [false, false, false, true, true],
         'AC17e wouldQueue() 精确匹配 acquire 快路径与排队条件');
       adL.reset();
+
+      // S_prio: SessionStore priorityOf / setPriority / 淘汰保护 / snapshot & restore（含旧状态兼容）
+      const ssP = new SS.SessionStore({ now: () => ft, max: 2, ttlMs: 60000 });
+      const kHi = 'a'.repeat(64), kNorm = 'b'.repeat(64), kNew = 'c'.repeat(64), kLeg = 'd'.repeat(12);
+      ssP.ensure(kHi, ft); ssP.stats = null; ssP.setPriority(kHi, 1);
+      ssP.ensure(kNorm, ft + 1);
+      eq([ssP.priorityOf(kHi), ssP.priorityOf(kNorm), ssP.priorityOf(kHi.slice(0, 12) + '0'.repeat(52))], [1, 0, 0], 'S_prio1 priorityOf 默认 0，设 1 生效');
+      ssP.ensure(kNew, ft + 2);
+      eq([ssP.peek(kHi) !== null, ssP.peek(kNorm), ssP.peek(kNew) !== null], [true, null, true], 'S_prio2 淘汰时优先会话受保护（先淘汰普通会话）');
+      ssP.peek(kHi).stats = { id: kHi.slice(0, 12), calls: 1 };
+      ssP.peek(kNew).stats = { id: kNew.slice(0, 12), calls: 1 };
+      ssP.setPriority(kNew, -1);
+      const snapP = ssP.snapshot(ft);
+      const ssR = new SS.SessionStore({ now: () => ft, max: 5, ttlMs: 60000 });
+      ssR.restore([...snapP, [kLeg, { last: ft, bindings: [] }, { id: kLeg, calls: 2 }, null]]);
+      eq([ssR.priorityOf(kHi), ssR.priorityOf(kNew), ssR.priorityOf(kLeg)], [1, -1, 0], 'S_prio3 snapshot/restore 往返保留 priority 1/-1，旧条目兼容默认为 0');
+      ssP.setPriority(kHi, 0);
+      eq(ssP.priorityOf(kHi), 0, 'S_prio4 设为 0 清除 priority');
+
+      // AC18a: 基准槽优先级 1 > 0 > -1（同优先级仍按公平顺序）
+      const prioMap = new Map([['hi', 1], ['lo', -1]]);
+      const adP = new TR.AdaptiveConcurrency({ now: () => ft, boost: 0, fair: true, timerProbe: false, priorityOf: s => prioMap.get(s) || 0 });
+      const KP = 'new-api|prio-base';
+      await adP.acquire(KP, null, { session: 'seed' }); adP.releaseOnLimit(KP);
+      const holdP = await adP.acquire(KP, null, { session: 'holder' });
+      const ordP = [];
+      const wLo = adP.acquire(KP, null, { session: 'lo' }).then(r => { ordP.push('lo'); return r; });
+      ft += 5;
+      const wN1 = adP.acquire(KP, null, { session: 'n1' }).then(r => { ordP.push('n1'); return r; });
+      ft += 5;
+      const wHi = adP.acquire(KP, null, { session: 'hi' }).then(r => { ordP.push('hi'); return r; });
+      adP.release(KP, { session: 'holder', enteredAt: holdP.enteredAt });
+      const r1P = await wHi; adP.release(KP, { session: 'hi', enteredAt: r1P.enteredAt });
+      const r2P = await wN1; adP.release(KP, { session: 'n1', enteredAt: r2P.enteredAt });
+      const r3P = await wLo; adP.release(KP, { session: 'lo', enteredAt: r3P.enteredAt });
+      eq(ordP, ['hi', 'n1', 'lo'], 'AC18a 基准槽严格按优先级 1 > 0 > -1 放行（后到的优先会话插队到早到的普通/低优前面）');
+
+      // AC18b: 排队中动态调整 priorityOf，下次 drain 立即生效
+      const prioLive = new Map();
+      const adP2 = new TR.AdaptiveConcurrency({ now: () => ft, boost: 0, fair: true, timerProbe: false, priorityOf: s => prioLive.get(s) || 0 });
+      const KP2 = 'new-api|prio-live';
+      await adP2.acquire(KP2, null, { session: 'seed' }); adP2.releaseOnLimit(KP2);
+      const holdP2 = await adP2.acquire(KP2, null, { session: 'holder' });
+      const ordP2 = [];
+      const qA = adP2.acquire(KP2, null, { session: 'A' }).then(r => { ordP2.push('A'); return r; });
+      ft += 10;
+      const qB = adP2.acquire(KP2, null, { session: 'B' }).then(r => { ordP2.push('B'); return r; });
+      prioLive.set('B', 1); // B 已经在排队中，动态升为优先
+      adP2.release(KP2, { session: 'holder', enteredAt: holdP2.enteredAt });
+      const rBP = await qB; adP2.release(KP2, { session: 'B', enteredAt: rBP.enteredAt });
+      const rAP = await qA; adP2.release(KP2, { session: 'A', enteredAt: rAP.enteredAt });
+      eq(ordP2, ['B', 'A'], 'AC18b 已在排队中的请求被动态调为优先后，下一次释放立即优先放行');
+
+      // AC18c: 超发槽不让低优先级请求偷走高优先级（可超发）队头的槽；但饱和态队头 >512KiB 不能超发时，允许小请求继续探针
+      const prioB = new Map([['hiL', 1], ['loS', -1], ['nS', 0]]);
+      const adP3 = new TR.AdaptiveConcurrency({ now: () => ft, boost: 1, fair: true, timerProbe: false, priorityOf: s => prioB.get(s) || 0 });
+      const KP3 = 'new-api|prio-boost';
+      await adP3.acquire(KP3, null, { session: 'seed' }); adP3.releaseOnLimit(KP3); // limit=1, eff=2
+      const h3 = await adP3.acquire(KP3, null, { session: 'h3' });
+      const s3 = adP3.gates.get(KP3); s3.boostPauseUntil = ft + 5000;
+      const ordP3 = [];
+      const qHiB = adP3.acquire(KP3, null, { session: 'hiL', bodyBytes: 300000 }).then(r => { ordP3.push('hiL'); return r; });
+      const wqLoBlocked = adP3.wouldQueue(KP3, { allowBoost: true, bodyBytes: 1000, session: 'loS' });
+      const qLoB = adP3.acquire(KP3, null, { session: 'loS', bodyBytes: 1000 }).then(r => { ordP3.push('loS'); return r; });
+      s3.boostPauseUntil = ft;
+      adP3._drain(KP3, s3, ft);
+      const rHiB = await qHiB;
+      eq([wqLoBlocked, ordP3[0], rHiB.boosted], [true, 'hiL', true], 'AC18c1 队头是可超发的优先请求时，低优小请求既不能 fast-path 也不能 drain 偷走超发槽');
+      adP3.release(KP3, { session: 'hiL', enteredAt: rHiB.enteredAt });
+      const rLoB = await qLoB;
+      adP3.release(KP3, { session: 'loS', enteredAt: rLoB.enteredAt });
+      adP3.release(KP3, { session: 'h3', enteredAt: h3.enteredAt });
+      // 饱和态下优先队头 >512KiB（不可超发）→ 允许小请求先走超发探针
+      s3.limit = 2; s3.confirmed = 2; s3.boostConsecFails = 1; s3.boostPauseUntil = ft + 5000;
+      const h4a = await adP3.acquire(KP3, null, { session: 'a' });
+      const h4b = await adP3.acquire(KP3, null, { session: 'b' });
+      const qBigHi = adP3.acquire(KP3, null, { session: 'hiL', bodyBytes: 900000 });
+      const qSmallN = adP3.acquire(KP3, null, { session: 'nS', bodyBytes: 1000 });
+      s3.boostPauseUntil = ft; adP3._drain(KP3, s3, ft);
+      const rSmallN = await qSmallN;
+      eq([rSmallN.boosted, rSmallN.queued], [true, true], 'AC18c2 饱和态下优先队头 >512KiB 不可超发时，小请求仍能拿超发探针槽');
+      adP3.release(KP3, { session: 'nS', enteredAt: rSmallN.enteredAt });
+      adP3.release(KP3, { session: 'a', enteredAt: h4a.enteredAt });
+      const rBigHi = await qBigHi;
+      adP3.release(KP3, { session: 'hiL', enteredAt: rBigHi.enteredAt });
+      adP3.release(KP3, { session: 'b', enteredAt: h4b.enteredAt });
+      adP3.reset();
+
+      // AC18d: Telemetry.recentOf 保留合法 UUID cliId 并丢弃非法值
+      const telP = new TE.Telemetry({ now: () => ft, redact: x => x });
+      const validUuid = '12345678-ABCD-1234-ABCD-1234567890AB';
+      const rGood = telP.recentOf({ model: 'glm-5.4', upstream: 'new-api', at: ft, status: 200, ms: 100, cliId: validUuid });
+      const rBad = telP.recentOf({ model: 'glm-5.4', upstream: 'new-api', at: ft, status: 200, ms: 100, cliId: 'not-a-uuid' });
+      eq([rGood.cliId, 'cliId' in rBad], [validUuid.toLowerCase(), false], 'AC18d Telemetry.recentOf 保留合法 UUID（转小写）并丢弃非法 cliId');
     }
     // 防止上一测试未释放确认计数
     void adLogs;
@@ -1488,7 +1582,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-24c', '2026-12-24c'], 'J2b buildOf 从入口读出当前版本号（2026-12-24c）');
+  eq([buildOf(), buildIdEntry], ['2026-12-24d', '2026-12-24d'], 'J2b buildOf 从入口读出当前版本号（2026-12-24d）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

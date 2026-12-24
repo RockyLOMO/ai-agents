@@ -30,7 +30,19 @@ export class SessionStore {
     const entry = this.map.get(short);
     this.map.delete(short); this.map.set(key, entry);
   }
-  evictable(e, allowForced = false) { return !e.active && (allowForced || !e.force); }
+  evictable(e, allowForced = false) { return !e.active && (allowForced || (!e.force && !(e.priority > 0))); }
+  priorityOf(key) {
+    if (!key) return 0;
+    const e = this.map.get(key) || (KEY64.test(key) ? this.map.get(key.slice(0, 12)) : null);
+    return e && (e.priority === 1 || e.priority === -1) ? e.priority : 0;
+  }
+  setPriority(key, prio) {
+    const e = this.ensure(key);
+    if (!e) return false;
+    const p = prio > 0 ? 1 : prio < 0 ? -1 : 0;
+    if (p) e.priority = p; else delete e.priority;
+    return true;
+  }
   evict(keep, allowForced = false) {                      // 淘汰最久没活动的（map 里的顺序就是它）；在途的不能淘汰，强制了模型的排在最后
     for (const [id, e] of this.map) if (id !== keep && this.evictable(e, allowForced)) { this.map.delete(id); this.evicted++; return true; }
     return false;
@@ -103,6 +115,7 @@ export class SessionStore {
   // ---- 落盘：[键, { last, bindings }, 统计, 强制]。绑定里只有模型 / provider / key 的末 4 位，没有 key 本身；有夜间恢复目标时在绑定项末尾加第 9 项；在途计数不存 ----
   snapshot(now = this.now()) {
     return [...this.map].map(([id, e]) => [id, { last: e.lastCompleted || e.last || 0,
+      ...(e.priority === 1 || e.priority === -1 ? { priority: e.priority } : {}),
       bindings: [...e.bindings].map(([forModel, b]) => {
         const a = [forModel, b.model, b.providerId, b.keyTail || '', b.group || '', b.since || 0, b.by || '', b.want || ''];
         const ext = (b.via || b.parentIntent) ? { ...(b.via ? { via: b.via } : {}), ...(b.parentIntent ? { parentIntent: b.parentIntent } : {}) } : null;
@@ -133,6 +146,7 @@ export class SessionStore {
       if (KEY12.test(key) ? !stats || stats.id !== key : !KEY64.test(key)) continue;   // 12 位的键必须就是统计里的会话摘要
       const old = s[1] && typeof s[1] === 'object' && !Array.isArray(s[1]) ? s[1] : null;
       const entry = { key, last: old && Number.isFinite(old.last) ? old.last : 0, lastCompleted: old && Number.isFinite(old.last) ? old.last : 0, active: 0, bindings: new Map(), stats, switches: 0 };
+      if (old && (old.priority === 1 || old.priority === -1)) entry.priority = old.priority;
       if (old && Array.isArray(old.bindings)) for (const a of old.bindings) { const b = bind(a, String(a[0])); if (b) entry.bindings.set(b.forModel, b); }
       else if (old && 'glm' in old) {                     // 16h 的状态文件：绑定只有一个"是不是在 GLM 上"的标记（只对 Flash 的请求有意义）
         entry.bindings.set('deepseek-v4.1-flash', { forModel: 'deepseek-v4.1-flash', model: old.glm === true ? 'glm-5.4' : 'deepseek-v4.1-flash', providerId: old.glm === true ? this.primaryId : (providerOf ? providerOf('deepseek-v4.1-flash') : '') || this.primaryId, keyTail: '', group: '', since: entry.last, by: old.glm === true ? 'weekday-peak' : 'requested-model', trusted: false, gen: 0 });

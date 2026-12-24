@@ -432,8 +432,9 @@ export class StreamBody {
 // 稳态模式（smooth = 23c）：boost=0、fair=true、timerProbe=true、15s/60s/300s、无毛刺保护与自动回弹；
 // 排队超时返回短 Retry-After（默认 ≤5s），并保留会话原排队 t0 信用供重连保位，避免客户端停下。
 export class AdaptiveConcurrency {
-  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 8000, maxProbeMs = 30000, idleResetMs = 120000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true, boost = 0, boostPacesMs = [800, 1500, 2500, 4000], boostSatPacesMs = [2000, 4000, 6000], boostLargeBytes = 512 * 1024, spikePauseMs = 500, boostCoalesceMs = 500, spikeGuard = false, spikeWindowMs = 10000, autoRecover = false } = {}) {
+  constructor({ now = () => Date.now(), log = () => {}, baseProbeMs = 8000, maxProbeMs = 30000, idleResetMs = 120000, unlockLimit = 32, maxLimit = 64, fairPenaltyCapMs = 60000, fairHalfLifeMs = 120000, retryCreditTtlMs = 30000, fair = true, timerProbe = true, boost = 0, boostPacesMs = [800, 1500, 2500, 4000], boostSatPacesMs = [2000, 4000, 6000], boostLargeBytes = 512 * 1024, spikePauseMs = 500, boostCoalesceMs = 500, spikeGuard = false, spikeWindowMs = 10000, autoRecover = false, priorityOf = null } = {}) {
     this.now = now; this.log = log;
+    this.priorityOf = typeof priorityOf === 'function' ? priorityOf : null;
     this._defaultBaseProbeMs = baseProbeMs; this._defaultMaxProbeMs = maxProbeMs; this._defaultIdleResetMs = idleResetMs;
     this._defaultBoost = Math.max(0, Math.min(16, Number(boost) || 0));
     this.baseProbeMs = baseProbeMs; this.maxProbeMs = maxProbeMs; this.idleResetMs = idleResetMs;
@@ -505,18 +506,29 @@ export class AdaptiveConcurrency {
     const raw = typeof w.getBytes === 'function' ? Number(w.getBytes()) : Number(w.bodyBytes);
     return Number.isFinite(raw) && raw > 0 ? raw : 0;
   }
+  _waiterPriority(w) {
+    if (typeof this.priorityOf === 'function' && w.session) {
+      const p = this.priorityOf(w.session);
+      if (Number.isFinite(p)) return p > 0 ? 1 : p < 0 ? -1 : 0;
+    }
+    const p = Number(w.priority);
+    return Number.isFinite(p) ? (p > 0 ? 1 : p < 0 ? -1 : 0) : 0;
+  }
   isEngaged(key) { const s = this.gates.get(key); return !!(s && s.limit < Infinity); }
   inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
   limitOf(key) { const s = this.gates.get(key); return s ? s.limit : Infinity; }
   effectiveLimitOf(key) { const s = this.gates.get(key); return s ? this._effectiveLimit(s) : Infinity; }
-  wouldQueue(key, { allowBoost = true, bodyBytes = 0 } = {}) {
+  wouldQueue(key, { allowBoost = true, bodyBytes = 0, session = '', priority = 0 } = {}) {
     const s = this.gates.get(key);
     if (!s || s.limit === Infinity) return false;
     const now = this.now();
     if (s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) return false;
     if (s.inFlight < s.limit && now >= s.pauseUntil) return false;
     const reqBytes = Number(bodyBytes) > 0 ? Number(bodyBytes) : 0;
-    if (allowBoost && this.boost > 0 && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(this._isSaturated(s) && reqBytes > this.boostLargeBytes)) return false;
+    const myPrio = this._waiterPriority({ session, priority });
+    const sat = this._isSaturated(s);
+    const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+    if (allowBoost && this.boost > 0 && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) return false;
     if (this.boost === 0 && s.inFlight >= s.limit && now >= s.pauseUntil && this._canProbeUp(s, now)) return false;
     return true;
   }
@@ -581,15 +593,15 @@ export class AdaptiveConcurrency {
   }
   _fairHeadIndex(s, now) {
     if (!s.queue.length) return -1;
-    if (!this.fair) return 0;
-    let bestIdx = -1, bestActive = Infinity, bestEffT0 = Infinity;
+    let bestIdx = -1, bestPrio = -Infinity, bestActive = Infinity, bestEffT0 = Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       const w = s.queue[i];
-      const active = w.session ? (s.sessionActive.get(w.session) || 0) : 0;
-      const busy = w.session ? this._decayedBusy(s, w.session, now) : 0;
-      const effT0 = w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5);
-      if (active < bestActive || (active === bestActive && effT0 < bestEffT0)) {
-        bestIdx = i; bestActive = active; bestEffT0 = effT0;
+      const prio = this._waiterPriority(w);
+      const active = this.fair && w.session ? (s.sessionActive.get(w.session) || 0) : 0;
+      const busy = this.fair && w.session ? this._decayedBusy(s, w.session, now) : 0;
+      const effT0 = this.fair ? w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5) : w.t0;
+      if (prio > bestPrio || (prio === bestPrio && (active < bestActive || (active === bestActive && effT0 < bestEffT0)))) {
+        bestIdx = i; bestPrio = prio; bestActive = active; bestEffT0 = effT0;
       }
     }
     return bestIdx;
@@ -600,19 +612,16 @@ export class AdaptiveConcurrency {
       const idx = this._fairHeadIndex(s, now);
       return idx >= 0 ? s.queue.splice(idx, 1)[0] : null;
     }
-    if (!this.fair) {
-      const idx = s.queue.findIndex(w => w.allowBoost);
-      return idx >= 0 ? s.queue.splice(idx, 1)[0] : null;
-    }
-    let bestIdx = -1, bestActive = Infinity, bestEffT0 = Infinity;
+    let bestIdx = -1, bestPrio = -Infinity, bestActive = Infinity, bestEffT0 = Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       const w = s.queue[i];
       if (!w.allowBoost) continue;
-      const active = w.session ? (s.sessionActive.get(w.session) || 0) : 0;
-      const busy = w.session ? this._decayedBusy(s, w.session, now) : 0;
-      const effT0 = w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5);
-      if (active < bestActive || (active === bestActive && effT0 < bestEffT0)) {
-        bestIdx = i; bestActive = active; bestEffT0 = effT0;
+      const prio = this._waiterPriority(w);
+      const active = this.fair && w.session ? (s.sessionActive.get(w.session) || 0) : 0;
+      const busy = this.fair && w.session ? this._decayedBusy(s, w.session, now) : 0;
+      const effT0 = this.fair ? w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5) : w.t0;
+      if (prio > bestPrio || (prio === bestPrio && (active < bestActive || (active === bestActive && effT0 < bestEffT0)))) {
+        bestIdx = i; bestPrio = prio; bestActive = active; bestEffT0 = effT0;
       }
     }
     return bestIdx >= 0 ? s.queue.splice(bestIdx, 1)[0] : null;
@@ -621,22 +630,23 @@ export class AdaptiveConcurrency {
     if (!s.queue.length) return -1;
     const headIdx = this._fairHeadIndex(s, now);
     const sat = this._isSaturated(s);
-    let bestIdx = -1, bestBytes = Infinity, bestT0 = -Infinity;
+    const head = headIdx >= 0 ? s.queue[headIdx] : null;
+    const headPrio = head ? this._waiterPriority(head) : -Infinity;
+    const headCanBoost = !!(head && head.allowBoost && !(sat && this._waiterBytes(head) > this.boostLargeBytes));
+    let bestIdx = -1, bestPrio = -Infinity, bestBytes = Infinity, bestT0 = -Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       if (i === headIdx) continue;
       const w = s.queue[i];
       if (!w.allowBoost) continue;
+      const prio = this._waiterPriority(w);
+      if (headCanBoost && prio < headPrio) continue;
       const bytes = this._waiterBytes(w);
-      if (bytes < bestBytes || (bytes === bestBytes && w.t0 > bestT0)) {
-        bestIdx = i; bestBytes = bytes; bestT0 = w.t0;
+      if (prio > bestPrio || (prio === bestPrio && (bytes < bestBytes || (bytes === bestBytes && w.t0 > bestT0)))) {
+        bestIdx = i; bestPrio = prio; bestBytes = bytes; bestT0 = w.t0;
       }
     }
     if (bestIdx >= 0) return bestIdx;
-    if (headIdx >= 0 && s.queue[headIdx].allowBoost) {
-      if (sat && this._waiterBytes(s.queue[headIdx]) > this.boostLargeBytes) return -1;
-      return headIdx;
-    }
-    return -1;
+    return headCanBoost ? headIdx : -1;
   }
   _popBoostWaiter(s, now) {
     const idx = this._boostWaiterIndex(s, now);
@@ -723,7 +733,7 @@ export class AdaptiveConcurrency {
   _cleanup(key, s) {
     if (s.limit === Infinity && s.inFlight === 0 && s.queue.length === 0 && !s.resumeTimer && !s.probeTimer && !s.boostResumeTimer) this.gates.delete(key);
   }
-  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', retryAfterS = 5, allowBoost = true, bodyBytes = 0, getBytes = null } = {}) {
+  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', priority = 0, retryAfterS = 5, allowBoost = true, bodyBytes = 0, getBytes = null } = {}) {
     const now = this.now(), s = this._getOrCreate(key);
     this._maybeDisengage(key, s, now);
     if (s.limit === Infinity || (s.inFlight < s.limit && now >= s.pauseUntil)) {
@@ -734,7 +744,10 @@ export class AdaptiveConcurrency {
     }
     const reqBytesRaw = typeof getBytes === 'function' ? Number(getBytes()) : Number(bodyBytes);
     const reqBytes = Number.isFinite(reqBytesRaw) && reqBytesRaw > 0 ? reqBytesRaw : 0;
-    if (allowBoost && this.boost > 0 && s.limit < Infinity && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(this._isSaturated(s) && reqBytes > this.boostLargeBytes)) {
+    const myPrio = this._waiterPriority({ session, priority });
+    const sat = this._isSaturated(s);
+    const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+    if (allowBoost && this.boost > 0 && s.limit < Infinity && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) {
       s.inFlight++; s.totalBoosted++;
       this._incSession(s, session);
       if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
@@ -773,6 +786,7 @@ export class AdaptiveConcurrency {
       const waiter = {
         t0,
         session,
+        priority: Number(priority) || 0,
         allowBoost: !!allowBoost,
         bodyBytes: Number(bodyBytes) > 0 ? Number(bodyBytes) : 0,
         getBytes: typeof getBytes === 'function' ? getBytes : null,

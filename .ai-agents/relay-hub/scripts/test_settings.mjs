@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24c', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24d', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -149,7 +149,7 @@ try {
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
   check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
-  check('1h 「会话」tab：还是 13 列；「会话摘要」表头的说明里讲了 ✎；小标题里提了备注', (s0.match(/<th[ >]/g) || []).length === 13 && s0.includes('<th title="会话 ID 的 sha256 前 12 位。后面的 ✎ 是给这个会话写一句备注') && s0.includes('· 最后一列可以强制模型 · 会话摘要后面的 ✎ 可以写备注</span></h2>'), '');
+  check('1h 「会话」tab：14 列（含「优先级」）；「会话 ID」表头的说明里讲了 ✎；小标题里提了备注和优先级', (s0.match(/<th[ >]/g) || []).length === 14 && s0.includes('>优先级</th>') && s0.includes('<th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位') && s0.includes('· 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '');
   check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
   check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒、超发 2）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90, boost: 2 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
   check('1k routing 里没有口令的哈希、key 池 / 令牌文件的路径、上游地址、端口、注释项这些不该给页面的', ['recent_page_pass_sha256', 'recent_page_user', 'key_pool_file', 'upstream', 'port', 'host', '_test_comment', 'log_file'].every(k => !(k in g0.j.routing)) && !g0.body.includes('_test_comment') && !/pass_sha256|"upstream":"http/.test(g0.body), '');
@@ -158,7 +158,7 @@ try {
   setTime('16', '22:59:59');
   const b1 = await call(null, glm);
   check('2a 22:59:59 还不在时段内：glm-5.4 照旧发 New API（用池子的 key），记录里没有夜间规则的标记', b1.status === 200 && b1.sent.length === 1 && b1.sent[0].site === 'new-api' && b1.sent[0].model === glm && b1.sent[0].auth === 'Bearer main-1234' && !(await lastRec()).night && b1.h.get('x-relay-proxy-upstream') === 'new-api', json(b1.sent));
-  check('2a2 「调用」tab：「会话摘要」表头的说明里讲了备注（有记录以后才有表头）', (await html('recent')).includes('后面灰色的是这个会话的备注（在“会话”tab 的会话摘要后面点 ✎ 写）">会话摘要</th>'), '');
+  check('2a2 「调用」tab：「会话 ID」表头的说明里讲了备注（有记录以后才有表头）', (await html('recent')).includes('后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th>'), '');
   setTime('16', '23:00:00');
   const b2 = await call(null, glm), l2 = await lastRec(), h2 = await health(), r2 = await html('recent'), p2 = await page();
   check('2b 23:00:00 起生效：glm-5.4 的请求改发 OpenCode，请求体里的模型换成 deepseek-v4.1-flash（用 OpenCode 的 token）；响应头 x-relay-proxy-model / x-relay-proxy-upstream 写明', b2.status === 200 && b2.sent.length === 1 && b2.sent[0].site === 'opencode' && b2.sent[0].uri === '/go/v1/messages?beta=true' && b2.sent[0].model === flash && b2.sent[0].auth === 'Bearer alternate-1234' && b2.h.get('x-relay-proxy-model') === flash && b2.h.get('x-relay-proxy-upstream') === 'opencode', json(b2.sent));
@@ -579,7 +579,8 @@ try {
     const n10b = await ev(`(function () { var c = document.querySelector('${cellN(N1)}'), t = c.querySelector('.snt'); return JSON.stringify({ note: c.getAttribute('data-note'), text: t ? t.textContent : null, title: t ? t.getAttribute('title') : null, input: !!c.querySelector('input'), rawTag: c.innerHTML.includes('<b>&'), err: document.getElementById('err').textContent, btn: c.querySelector('button.nb').getAttribute('title') }); })()`);
     const j10 = await state();
     check('10b 输入备注、回车：代理里存上了（JSON 的 sessions[].note、顶上的 notes）；页面刷新后那一格显示备注（文字原样，HTML 转义了），✎ 的提示变成"编辑备注"；右上角没有报错', JSON.parse(n10b).note === note10 && JSON.parse(n10b).text === note10 && JSON.parse(n10b).title === '备注：' + note10 && JSON.parse(n10b).input === false && JSON.parse(n10b).rawTag === false && JSON.parse(n10b).err === '' && JSON.parse(n10b).btn === '编辑备注' && sessionOf(j10, N1).note === note10 && j10.notes[sid(N1)] === note10, n10b);
-    check('10c 「调用」tab 的会话摘要一栏也跟着显示备注（鼠标停上去是全文）', (await html('recent')).includes(`<code class="sid">${sid(N1)}</code><span class="sn" title="备注：${esc10(note10)}">${esc10(note10)}</span>`), '');
+    const n1Uid = N1.toLowerCase();
+    check('10c 「调用」tab 的会话 ID 一栏显示前 8 位（带 data-copy 全量 UUID）并跟着显示备注（鼠标停上去是全文）', (await html('recent')).includes(`<code class="sid" data-copy="${n1Uid}" title="Claude CLI Session ID：${n1Uid}（点击复制完整 UUID；摘要 ${sid(N1)}）">${n1Uid.slice(0, 8)}</code><span class="sn" title="备注：${esc10(note10)}">${esc10(note10)}</span>`), '');
     await ev(`document.querySelector('${cellN(N1)} button.nb').click(); 1`); await delay(150);
     const n10d = await ev(`(function () { var i = document.querySelector('${cellN(N1)} input.ni'); var v = i ? i.value : null; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); var c = document.querySelector('${cellN(N1)}'); return JSON.stringify({ pre: v, input: !!c.querySelector('input'), text: (c.querySelector('.snt') || {}).textContent }); })()`);
     check('10d 再点 ✎：输入框里是现有的备注；按 Esc 还原成原来的样子（备注还在，没有重新取数）', JSON.parse(n10d).pre === note10 && JSON.parse(n10d).input === false && JSON.parse(n10d).text === note10, n10d);
@@ -596,6 +597,11 @@ try {
     check('10g 保存没成功（脚本硬塞进去 45 个字符，超过 40）：输入框还在、写的内容留着，右上角写「备注没存上（…最长 40 个字符）」', n10g.includes('"input":true') && n10g.includes('"len":45') && n10g.includes('"note":""') && n10g.includes('备注最长 40 个字符'), n10g);
     await ev(`(function () { var i = document.querySelector('${cellN(N2)} input.ni'); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 1; })()`);
     check('10h 整个过程（取数、设置、备注）页面脚本没有抛异常', exceptions === 0, 'exceptions=' + exceptions);
+    await ev(`(function () { var s = document.querySelector('select.sp[data-sid="${sid(N1)}"]'); s.focus(); s.value = '1'; s.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`); await delay(1000);
+    const n10i = await ev(`(function () { var s = document.querySelector('select.sp[data-sid="${sid(N1)}"]'), c = document.querySelector('${cellN(N1)} code.sid'); return JSON.stringify({ cls: s ? s.className : '', val: s ? s.value : '', copy: c ? c.getAttribute('data-copy') : '', txt: c ? c.textContent : '', err: document.getElementById('err').textContent }); })()`);
+    const o10i = JSON.parse(n10i);
+    check('10i 浏览器内切换「优先级」下拉框为优先：POST ?priority=1 生效并高亮 .sp.hi，且 code.sid 展示前 8 位、data-copy 为完整 36 位 UUID', o10i.cls === 'sp hi' && o10i.val === '1' && o10i.copy === N1.toLowerCase() && o10i.txt === N1.toLowerCase().slice(0, 8) && o10i.err === '' && sessionOf(await state(), N1).priority === 1 && exceptions === 0, n10i);
+    await ev(`(function () { var s = document.querySelector('select.sp[data-sid="${sid(N1)}"]'); s.value = '0'; s.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`); await delay(600);
   } finally {
     try { ws?.close(); browser.kill(); } catch { /* 已经走了 */ }
     await delay(600);

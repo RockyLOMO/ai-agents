@@ -12,6 +12,7 @@ const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '
 const isNum = x => typeof x === 'number' && Number.isFinite(x);
 const num = v => Number.isFinite(v) ? v : 0, may = v => Number.isFinite(v) ? v : null, txt = (v, n) => typeof v === 'string' ? v.slice(0, n) : '';
 const stateName = k => typeof k === 'string' && k.length > 0 && k.length <= 80 && k !== '__proto__';   // 能当 Map 键用的名字（组名、上游名、模型名、错误种类）
+const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const useZone = ms => new Date(ms).getTimezoneOffset() * 60e3;                          // 本地时间和 UTC 差多少毫秒
 const useIndexOf = at => Math.floor((at - useZone(at)) / USE_STEP);                      // 本地时间的"第几个 10 分钟"
 const useStartOf = h => { const ms = h * USE_STEP; return ms + useZone(ms + useZone(ms)); };   // 桶序号 → 这一刻的时间戳（时区偏移取两遍，夏令时切换的那一小时也准）
@@ -288,6 +289,7 @@ export class Telemetry {
       tokens: t && (t.read || t.create || t.input || t.output) ? { read: num(t.read), create: num(t.create), input: num(t.input), output: num(t.output) } : null, tps: may(r.tps), gen: num(r.gen),
       outcome: ['complete', 'incomplete', 'error'].includes(r.outcome) ? r.outcome : '', attempts: num(r.attempts) };
     if (typeof r.routePath === 'string' && r.routePath) rec.routePath = de(r.routePath).slice(0, 160);
+    if (typeof r.cliId === 'string' && UUID_RE.test(r.cliId)) rec.cliId = r.cliId.toLowerCase();
     if (typeof r.viaNode === 'string' && r.viaNode) rec.viaNode = txt(r.viaNode, 40);
     if (r.cost === null || (isNum(r.cost) && r.cost >= 0)) rec.cost = r.cost;
     if (['free', 'subscription', 'unknown'].includes(r.billing)) rec.billing = r.billing;
