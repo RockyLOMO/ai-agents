@@ -124,7 +124,7 @@ const raw = (method, p, { headers = {}, body = '' } = {}) => new Promise((res, r
   r.on('error', rej); r.end(body);
 });
 const json = o => JSON.stringify(o);
-const post = (session, model, headers = {}, effort = null) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json(effort === null ? { session, model } : { session, model, effort }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
+const post = (session, model, headers = {}, effort = null, fallback = undefined) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, model, ...(effort === null ? {} : { effort }), ...(fallback === undefined ? {} : { fallback }) }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
 const remote = { host: 'relay.example' }, auth = pw => ({ authorization: 'Basic ' + Buffer.from(USER + ':' + pw).toString('base64') });
 // 真实 Claude Code 的第一条请求有两条消息：user、system；之后才出现 assistant
 const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: '# Environment' }];
@@ -476,7 +476,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24d'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24e'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -687,6 +687,103 @@ try {
     r15l.includes(`<code class="sid" data-copy="${hiUid}"`) && r15l.includes('<span class="spb hi"') &&
     s15lAfter.includes(`<select class="sp" data-sid="${sid(P_HIGH)}"`),
     `codes=${[pBadAuth, pBadType, pBadId, pBadVal, pNotFound, pSetHi, pReset].map(r => r.status).join(',')} order=${finishOrder.join('->')} cliId=${sessionOf(j15l, P_HIGH)?.cliId}`);
+
+  console.log('=== 16 2026-12-24e：强制模型兜底开关（默认允许，关则直接报错）+ 动态并发触顶溢出兜底（新/冷会话走兜底，热会话留原模型，策略 A 空闲回切） ===');
+  const FB_S1 = randomUUID(), FB_S2 = randomUUID();
+  await call(FB_S1, kimi); await call(FB_S2, kimi);
+  const badFb = await post(sid(FB_S1), kimi, {}, null, 'nope');
+  const fDef = JSON.parse((await post(sid(FB_S1), kimi)).body);
+  const fOff = JSON.parse((await post(sid(FB_S1), kimi, {}, null, false)).body);
+  const fOn = JSON.parse((await post(sid(FB_S2), kimi, {}, null, true)).body);
+  const j16a = await state(), s16a = await html('sessions');
+  check('16a POST ?force=1 fallback 校验与默认：非法→400；省略/true 默认允许（JSON 不写 fallback 键）；false 落入 force.fallback=false；会话 tab 仍 14 列且含 .ff 下拉',
+    badFb.status === 400 && fDef.ok && !('fallback' in fDef) && fOff.ok && fOff.fallback === false && fOn.ok && !('fallback' in fOn)
+    && sessionOf(j16a, FB_S1).force.fallback === false && !('fallback' in sessionOf(j16a, FB_S2).force)
+    && (s16a.match(/<th[ >]/g) || []).length === 14
+    && s16a.includes(`<select class="ff off" data-sid="${sid(FB_S1)}"`) && s16a.includes('<option value="0" selected>不兜底</option>'),
+    json([badFb.status, fDef, fOff, sessionOf(j16a, FB_S1).force, sessionOf(j16a, FB_S2).force]));
+  // 持久化 + 损坏修复
+  await reload({ persist_file: statePath }, async () => (await health()).persist?.file === path.resolve(statePath));
+  await save(); await restart();
+  const f16r = sessionOf(await state(), FB_S1)?.force;
+  await save();
+  const t16 = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  t16.sessions.find(s => s[0] === keyOf(FB_S1))[3].fallback = 'bad';
+  fs.writeFileSync(statePath, json(t16)); await restart();
+  const f16bad = sessionOf(await state(), FB_S1)?.force;
+  check('16b fallback=false 持久化读回保留；状态文件被改坏时仅丢掉非法 fallback 恢复默认允许',
+    f16r?.fallback === false && f16bad?.model === kimi && !('fallback' in f16bad), json([f16r, f16bad]));
+  await post(sid(FB_S1), kimi, {}, null, false);
+  // 额度耗尽时：fallback=false 直接报错不切 glm；fallback=true 切 glm
+  await resetCool();
+  mode.kimi = 'down';
+  const c16qOff = await call(FB_S1, kimi, { msgs: est });
+  await resetCool();
+  const c16qOn = await call(FB_S2, kimi, { msgs: est });
+  mode.kimi = 'up';
+  await resetCool();
+  check('16c 额度耗尽：强制且不兜底(FB_S1)直接报 429 且一次不打 glm-5.4；强制且允许兜底(FB_S2)切 glm-5.4 成功 200',
+    c16qOff.status === 429 && c16qOff.sent.every(h => h.model === kimi) && !c16qOff.sent.some(h => h.model === glm)
+    && c16qOn.status === 200 && c16qOn.sent.some(h => h.model === glm),
+    `off=${c16qOff.status}/${models(c16qOff)} on=${c16qOn.status}/${models(c16qOn)}`);
+  await post(sid(FB_S1), ''); await post(sid(FB_S2), '');
+
+  // 16d-16g 并发触顶溢出兜底 E2E（开启 concurrent_overflow_fallback=true, idle=5m, smooth 模式 cap=1 确定性验证）
+  await reload({ concurrent_limit_mode: 'smooth', adaptive_concurrency_boost: 0, concurrent_overflow_fallback: true, concurrent_overflow_idle_minutes: 5, adaptive_queue_timeout_s: 10, max_attempts: 12, retry_waits_ms: [80], key_pick: 'sticky' },
+    async () => (await health()).concurrentOverflowFallback === true && (await health()).concurrentOverflowIdleMinutes === 5 && (await health()).concurrentMode === 'smooth');
+  await resetCool();
+  setTime('20:00');
+  const S_hot = randomUUID(), S_hot2 = randomUUID(), S_cold = randomUUID(), S_coldMid = randomUUID(), S_new = randomUUID(), S_fNo = randomUUID(), S_fYes = randomUUID();
+  await call(S_hot, kimi); await call(S_hot2, kimi); await call(S_cold, kimi); await call(S_coldMid, kimi); await call(S_fNo, kimi); await call(S_fYes, kimi);
+  await post(sid(S_fNo), kimi, {}, null, false);
+  await post(sid(S_fYes), kimi, {}, null, true);
+  // 推进时钟 6 分钟：S_cold / S_coldMid 变成冷会话；再让 S_hot / S_hot2 刚完成变为热会话（idle < 5m）
+  write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + 6 * 60e3));
+  await call(S_hot, kimi); await call(S_hot2, kimi);
+  // 触发 cap=1 限流态（S_hot 已有绑定且热，不会在触发阶段溢出到 glm-5.4）
+  Object.assign(cap, { model: kimi, limit: 1, holdMs: 120, stepMs: 0, active: 0, peak: 0, rejectAllUntil: 0 });
+  await Promise.all([call(S_hot, kimi), call(S_hot, kimi)]);
+  // 占住唯一 kimi 槽（hold 650ms）
+  const h16Start = hits.length;
+  cap.holdMs = 650;
+  const pHold16 = call(S_hot, kimi);
+  await delay(40);
+  const [cNew, cCold, cMid, cFNo, cFYes, cHot2] = await Promise.all([
+    call(S_new, kimi, { msgs: fresh }),
+    call(S_cold, kimi, { msgs: est }),
+    call(S_coldMid, kimi, { msgs: loopOpen }),
+    call(S_fNo, kimi, { msgs: fresh }),
+    call(S_fYes, kimi, { msgs: fresh }),
+    call(S_hot2, kimi, { msgs: est }),
+  ]);
+  await pHold16;
+  offCap();
+  const hitsOf16 = id => hits.slice(h16Start).filter(h => h.sid === id);
+  check('16d 并发触顶溢出：新对话(S_new)、冷安全点旧对话(S_cold)、强制允许兜底(S_fYes)直走 glm-5.4；热会话(S_hot2)与冷 midLoop(S_coldMid)留 kimi',
+    cNew.status === 200 && cNew.h.get('x-relay-proxy-model') === glm
+    && cCold.status === 200 && cCold.h.get('x-relay-proxy-model') === glm
+    && cFYes.status === 200 && cFYes.h.get('x-relay-proxy-model') === glm
+    && cHot2.status === 200 && hitsOf16(S_hot2).length > 0 && hitsOf16(S_hot2).every(h => h.model === kimi)
+    && cMid.status === 200 && hitsOf16(S_coldMid).length > 0 && hitsOf16(S_coldMid).every(h => h.model === kimi),
+    json({ new: [cNew.status, cNew.h.get('x-relay-proxy-model')], cold: [cCold.status, cCold.h.get('x-relay-proxy-model')], fYes: [cFYes.status, cFYes.h.get('x-relay-proxy-model')], hot2: [cHot2.status, hitsOf16(S_hot2).map(h => h.model)], mid: [cMid.status, hitsOf16(S_coldMid).map(h => h.model)] }));
+  check('16e 强制模型且不兜底(S_fNo)撞并发触顶：直接回 429 + x-relay-proxy-reject=force-fallback-disabled，不排队不打 glm-5.4',
+    cFNo.status === 429 && cFNo.h.get('x-relay-proxy-reject') === 'force-fallback-disabled' && hitsOf16(S_fNo).length === 0,
+    `status=${cFNo.status} reject=${cFNo.h.get('x-relay-proxy-reject')} sent=${hitsOf16(S_fNo).length}`);
+  const ad16 = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
+  check('16f 溢出不熔断原模型且计数入 snapshot().totalOverflow',
+    (ad16?.totalOverflow || 0) >= 3 && (await health()).keyPool.keys.filter(k => k.upstream === 'new-api').every(k => k.state === 'active'),
+    `overflow=${ad16?.totalOverflow}`);
+  // 16g 策略 A：S_new 溢出到 glm-5.4 后，10s 内再发仍稳在 glm-5.4；推进 6m 且 kimi 未触顶（idleReset 过后）再发安全点切回 kimi
+  write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + 10e3));
+  const cStay16 = await call(S_new, kimi, { msgs: est });
+  write('now', String(Number(fs.readFileSync(path.join(root, 'now'), 'utf8')) + 6 * 60e3));
+  const cBack16 = await call(S_new, kimi, { msgs: est });
+  check('16g 策略 A 回切：S_new 溢出后 10s 仍稳在 glm-5.4（护缓存）；空闲满 5m 且 kimi 未触顶时在安全点切回 kimi',
+    cStay16.status === 200 && cStay16.sent.every(h => h.model === glm)
+    && cBack16.status === 200 && cBack16.sent.every(h => h.model === kimi),
+    `stay=${models(cStay16)} back=${models(cBack16)}`);
+  await post(sid(S_fNo), ''); await post(sid(S_fYes), '');
+  await reload({ concurrent_overflow_fallback: false, concurrent_overflow_idle_minutes: 5 }, async () => (await health()).concurrentOverflowFallback === false);
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

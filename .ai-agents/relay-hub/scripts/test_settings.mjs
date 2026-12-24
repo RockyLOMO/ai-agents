@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24d', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-24e', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -144,14 +144,14 @@ try {
   check('1a 健康检查：build 2026-12-17f；refreshS 默认 10；night 是默认的那一份（开着、23:00–08:59、此刻 20:00 不在时段内、模型 deepseek-v4.1-flash、upstream opencode；2026-12-17 起多了宽限 300 秒和跨模型策略 aggressive）；policy / sessions 上限 / 资源预算也在', h0.build === BUILD && h0.refreshS === 10 && eq(h0.night, { enabled: true, from: '23:00', to: '08:59', active: false, model: flash, upstream: 'opencode', graceSeconds: 300, policy: 'aggressive' }) && h0.policy === 'aggressive' && eq(h0.sessions, { max: 50, ttlMinutes: 4320, count: 0, overflow: 0 }) && h0.keyPool.pick === 'session-sticky', json([h0.build, h0.refreshS, h0.night, h0.sessions]));
   check('1b 整份 JSON：顶上有 refreshS = 10、night（同上）、notes（有备注的会话，现在是没有）', j0.build === BUILD && j0.refreshS === 10 && j0.night.enabled === true && j0.night.active === false && eq(j0.notes, {}), json([j0.refreshS, j0.night, j0.notes]));
   check('1c 页面改名：标题和页头都是「relay-hub 中转看板」，不再有「relay-retry-proxy 查询」；页头写「每 10 秒自动刷新」', /<title>relay-hub 中转看板<\/title>/.test(p0) && p0.includes('<h1>relay-hub 中转看板</h1>') && !p0.includes('relay-retry-proxy 查询') && p0.includes('（每 10 秒自动刷新）') && !p0.includes('每 5 秒自动刷新'), '');
-  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_boost', 's_conc_wait', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
+  const ids = ['s_free', 's_refresh', 's_night', 's_from', 's_to', 's_route', 's_force', 's_idle', 's_pick', 's_policy', 's_hold', 's_conc_mode', 's_conc_boost', 's_conc_wait', 's_conc_overflow', 's_conc_idle', 's_fb_add', 's_fb_list', 's_groups', 's_json', 's_msg', 'dreset', 'dsave', 'dgx', 'dlgh', 's_nm', 's_nstat'];
   check('1d tab 栏在 .bar 里、页头右上角有「设置」按钮；设置对话框（<dialog>）和它的 20 个控件都在页面里（2026-12-17 多了"跨模型切换"的策略）；选 key 的策略是 会话粘住 / 最小时长 两项（不再有随机）；"New API 分组里的 key""New API 各分组的负载"两块的小标题在；引导脚本里带着刷新间隔 window.__ri=10', p0.includes('<div class="bar"><nav id="tabs" class="tabs">') && p0.includes('aria-haspopup="dialog">设置</button></div>') && p0.includes('<dialog id="dlg" class="dlg" aria-labelledby="dlgh">') && ids.every(id => p0.includes(`id="${id}"`)) && p0.includes(`<option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option>`) && !p0.includes(`<option value="random">`) && p0.includes('<select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select>') && p0.includes('<h4>New API 分组里的 key</h4>') && p0.includes('<h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4>') && p0.includes(`window.__rb="${BUILD}";window.__ri=10</script>`), ids.filter(id => !p0.includes(`id="${id}"`)).join(','));
   check('1e 页头多了一行「夜间规则」：未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash', nightRow(p0) === '未到时段 · 23:00–08:59 · New API 的请求改发 <b>deepseek-v4.1-flash</b>', nightRow(p0));
   check('1f 官方额度的标签：页面里不再有「旧数据」；有「更新中…」用的样式', !p0.includes('旧数据') && p0.includes('.upq em.upd{color:var(--dim)}'), '');
   check('1g ajax 的 JSON 带 refreshS = 10 和 notes', a0.refreshS === 10 && eq(a0.notes, {}) && a0.tab === 'usage' && typeof a0.head === 'string', json([a0.refreshS, a0.notes]));
   check('1h 「会话」tab：14 列（含「优先级」）；「会话 ID」表头的说明里讲了 ✎；小标题里提了备注和优先级', (s0.match(/<th[ >]/g) || []).length === 14 && s0.includes('>优先级</th>') && s0.includes('<th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位') && s0.includes('· 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '');
   check('1i 设置对话框里"New API 分组里的 key"那一块：策略下拉框两项（会话粘住 / 最小时长）和时长输入框', p0.includes('<h4>New API 分组里的 key</h4><label class="fld">组内选 key 的策略 <select id="s_pick">') && p0.includes('<label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label>'), '');
-  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒、超发 2）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90, boost: 2 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
+  check('1j GET ?settings=1：刷新 10、夜间规则默认、会话三项（分流开、强制开、空闲 10 分钟）、分组里选 key 的策略（会话粘住、300 秒；2026-12-17 起默认是 session-sticky）、并发限流（adaptive、90 秒、超发 2、溢出关、空闲 5 分钟）、跨模型策略 aggressive、restartNeeded 否、文件名；routing 只列配置里有的白名单项', g0.status === 200 && g0.j.refreshS === 10 && eq(g0.j.night, h0.night) && eq(g0.j.session, { routing: true, force: true, idleMinutes: 10 }) && eq(g0.j.pool, { pick: 'session-sticky', holdSeconds: 300 }) && eq(g0.j.concurrent, { mode: 'adaptive', queueTimeoutS: 90, boost: 2, overflowFallback: false, overflowIdleMinutes: 5 }) && g0.j.policy === 'aggressive' && eq(g0.j.groups, [{ group: 'a', weight: null, keys: 1, note: '', share: 100 }]) && g0.j.groupsHtml.includes('<input class="gw" data-g="a" type="number" min="0" max="1000" step="1" value="" placeholder="1"') && !g0.j.groupsHtml.includes('已停用') && g0.j.restartNeeded === false && g0.j.file === 'relay-proxy.config.json' && eq(Object.keys(g0.j.routing).sort(), ['fallback_cooldown_ms', 'fallback_error_pattern', 'fallback_probe_ms', 'fallbacks', 'model_upstreams', 'retry_waits_ms']) && eq(g0.j.routing.fallbacks, config.fallbacks) && eq(g0.j.routing.model_upstreams, config.model_upstreams) && eq(g0.j.cli, []), g0.body);
   check('1k routing 里没有口令的哈希、key 池 / 令牌文件的路径、上游地址、端口、注释项这些不该给页面的', ['recent_page_pass_sha256', 'recent_page_user', 'key_pool_file', 'upstream', 'port', 'host', '_test_comment', 'log_file'].every(k => !(k in g0.j.routing)) && !g0.body.includes('_test_comment') && !/pass_sha256|"upstream":"http/.test(g0.body), '');
 
   console.log('=== 2 夜间规则（默认 23:00–08:59）：改发 OpenCode；边界；不转发的几种；OpenCode 挂了也不回 New API ===');
@@ -362,6 +362,7 @@ try {
   const badTxt = await Promise.all([
     setPost({ refreshS: 2 }), setPost({ refreshS: 301 }), setPost({ refreshS: 'abc' }), setPost({ refreshS: 7.5 }), setPost({ night: { from: '24:00' } }), setPost({ night: { to: '8:59' } }), setPost({ night: { enabled: 'yes' } }),
     setPost({ night: 'on' }), setPost({ session: { routing: 'yes' } }), setPost({ session: { idleMinutes: -1 } }), setPost({ session: { idleMinutes: 2000 } }), setPost('[]'), setPost('"x"'),
+    setPost({ concurrent: { overflowFallback: 'yes' } }), setPost({ concurrent: { overflowIdleMinutes: -1 } }), setPost({ concurrent: { overflowIdleMinutes: 1441 } }), setPost({ concurrent: { overflowIdleMinutes: 1.5 } }),
   ]);
   check('7m 路由配置的 14 种错误写法 → 都是 400，说明和预期一致（key_pick / key_hold_seconds 不在路由配置里，它们是表单上的控件）', res7.every((r, i) => r.status === 400 && bad[i][2].test(r.j.error)), res7.map((r, i) => r.status + ' ' + r.j.error).join(' | '));
   check('7n 表单各项的 13 种错误写法（间隔 2 / 301 / 文字 / 小数，时间 24:00 / 8:59，开关写文字，请求体不是对象…）→ 都是 400', badTxt.every(r => r.status === 400 && r.j.ok === false && r.j.error.length > 4), badTxt.map(r => r.status + ' ' + r.j.error).join(' | '));
@@ -369,15 +370,21 @@ try {
   const s7p = await setPost({}), s7p2 = await setPost({ refreshS: 15, pool: { pick: 'session-sticky', holdSeconds: 300 }, session: { routing: true, force: true } });
   check('7p 没有要改的（空对象、或者和现在一样的值）→ 200，changed 是空的，文件没动', s7p.status === 200 && eq(s7p.j.changed, []) && s7p2.status === 200 && eq(s7p2.j.changed, []) && cfgText() === t7l, s7p2.body?.slice(0, 80));
   const up2 = { ...oc, models: [flash, 'mimo-v2.6-flash'] }, s7q = await setPost({ routing: { model_upstreams: { opencode: up2 } } });
-  check('7q 改 model_upstreams（多配一个模型）：200，changed 是 model_upstreams、restart 也是它；settings.restartNeeded 变成 true；文件里是新的一份', s7q.status === 200 && eq(s7q.j.changed, ['model_upstreams']) && eq(s7q.j.restart, ['model_upstreams', 'model_providers']) && s7q.j.settings.restartNeeded === true && eq(cfgObj().model_upstreams.opencode, up2), s7q.body?.slice(0, 120));
+  const cfgAfterQ = cfgObj().model_upstreams.opencode;
   const m7 = await call(null, 'mimo-v2.6-flash');
-  check('7r 重启之前运行中的还是老的一份：mimo-v2.6-flash 还没有被路由，照旧发 New API', m7.sent[0].site === 'new-api' && m7.sent[0].model === 'mimo-v2.6-flash', json(m7.sent));
-  await restart();
-  const m7b = await call(null, 'mimo-v2.6-flash'), g7s = await getSettings();
-  check('7s 重启以后新的一份生效（保存时校验过，起得来）：mimo-v2.6-flash 发 OpenCode；settings.restartNeeded 回到 false', m7b.sent[0].site === 'opencode' && m7b.sent[0].model === 'mimo-v2.6-flash' && m7b.sent[0].uri === '/go/v1/messages?beta=true' && g7s.j.restartNeeded === false, json(m7b.sent));
+  const up3 = { opencode: up2, extra: { base_url: base + '/extra', models: ['extra-m1'], token_file: tok } }, s7r = await setPost({ routing: { model_upstreams: up3 } });
+  const m7e = await call(null, 'extra-m1');
   const s7t = await setPost({ routing: { model_upstreams: config.model_upstreams } });
-  await restart();                                       // 这一次启动读到的又是原来那一份
-  check('7t 把 model_upstreams 改回原来的：还是要重启一次（restart 里列着它）；重启以后 settings.restartNeeded 是 false（文件和启动时读的一样）', s7t.status === 200 && eq(s7t.j.restart, ['model_upstreams', 'model_providers']) && s7t.j.settings.restartNeeded === true && (await getSettings()).j.restartNeeded === false, s7t.body?.slice(0, 80));
+  const m7afterDel = await call(null, 'mimo-v2.6-flash');
+  const m7eAfterDel = await call(null, 'extra-m1');
+  const h7s = await health();
+  check('7q-7t 2026-12-24e 全部热加载：修改 model_upstreams（新增模型 + 新增上游 + 删除）无需重启（restart=[], restartNeeded=false），mimo-v2.6-flash / extra-m1 立即生效且删回后立即回退 new-api',
+    s7q.status === 200 && eq(s7q.j.changed, ['model_upstreams']) && eq(s7q.j.restart, []) && s7q.j.settings.restartNeeded === false && eq(cfgAfterQ, up2)
+    && m7.sent[0].site === 'opencode' && m7.sent[0].model === 'mimo-v2.6-flash' && m7.sent[0].uri === '/go/v1/messages?beta=true'
+    && s7r.status === 200 && eq(s7r.j.restart, []) && m7e.sent[0].uri === '/extra/v1/messages?beta=true'
+    && s7t.status === 200 && eq(s7t.j.restart, []) && s7t.j.settings.restartNeeded === false
+    && m7afterDel.sent[0].site === 'new-api' && m7eAfterDel.sent[0].site === 'new-api' && h7s.started === started7,
+    json([s7q.j.restart, m7.sent[0]?.site, m7e.sent[0]?.uri, m7afterDel.sent[0]?.site, m7eAfterDel.sent[0]?.site, h7s.started === started7]));
   // 口令（和看页面是同一套；2026-12-17 起本机直连也要、没配口令 = 管理端点关闭）
   const noAuth = { authorization: '' };
   const a7u = [(await getSettings(noAuth)).status, (await getSettings({ ...remote, ...noAuth })).status, (await getSettings({ ...remote, ...auth('wrong') })).status, (await getSettings({ ...remote, ...auth(PW) })).status,
@@ -559,6 +566,36 @@ try {
       && disLeg === true && disLegB === true && h9h4a.concurrentMode === 'legacy'
       && disAd === false && disAdB === false && h9h4b.concurrentMode === 'adaptive' && h9h4b.adaptiveConcurrencyBoost === 3 && h9h4c.adaptiveConcurrencyBoost === 2,
       json([disSm, disSmB, h9h4s.concurrentMode, disLeg, disLegB, h9h4a.concurrentMode, disAd, disAdB, h9h4b.concurrentMode, h9h4b.adaptiveConcurrencyBoost, h9h4c.adaptiveConcurrencyBoost]));
+    // 9h5 2026-12-24e：并发触顶溢出兜底控件 + 模型兜底可视化编辑器（与高级 JSON 双向同步 + 保存热生效 + 还原）
+    const ovUi = await ev(`(() => {
+      var ov = document.getElementById('s_conc_overflow'), idle = document.getElementById('s_conc_idle');
+      var initDis = idle.disabled;
+      ov.checked = true; ov.dispatchEvent(new Event('change'));
+      var onDis = idle.disabled;
+      idle.value = '7';
+      document.getElementById('s_fb_add').click();
+      var rows = document.querySelectorAll('#s_fb_list .fbr');
+      var lastRow = rows[rows.length - 1];
+      lastRow.querySelector('.fb-src').value = 'kimi-k3.2-flash';
+      lastRow.querySelector('.fb-dst').value = 'glm-5.4';
+      lastRow.querySelector('.fb-dst').dispatchEvent(new Event('input', { bubbles: true }));
+      var synced = JSON.parse(document.getElementById('s_json').value).fallbacks;
+      return { initDis: initDis, onDis: onDis, synced: synced, rowCount: rows.length };
+    })()`);
+    await saveDlg(``);
+    const h9h5 = await health();
+    const delSynced = await ev(`(() => {
+      var rows = document.querySelectorAll('#s_fb_list .fbr');
+      rows[rows.length - 1].querySelector('.fb-del').click();
+      return JSON.parse(document.getElementById('s_json').value).fallbacks;
+    })()`);
+    await saveDlg(`document.getElementById('s_conc_overflow').checked = false; document.getElementById('s_conc_overflow').dispatchEvent(new Event('change')); document.getElementById('s_conc_idle').value = '5';`);
+    const h9h5r = await health();
+    check('9h5 对话框「并发触顶溢出兜底」与可视化「模型兜底」：未勾禁空闲框，勾选启用；增删兜底规则实时同步高级 JSON 并热加载保存生效，还原恢复',
+      ovUi.initDis === true && ovUi.onDis === false && eq(ovUi.synced['kimi-k3.2-flash'], [glm])
+      && h9h5.concurrentOverflowFallback === true && h9h5.concurrentOverflowIdleMinutes === 7 && eq(h9h5.fallbacks['kimi-k3.2-flash'], [glm])
+      && !('kimi-k3.2-flash' in delSynced) && h9h5r.concurrentOverflowFallback === false && h9h5r.concurrentOverflowIdleMinutes === 5 && !('kimi-k3.2-flash' in h9h5r.fallbacks),
+      json([ovUi, h9h5.concurrentOverflowFallback, h9h5.concurrentOverflowIdleMinutes, h9h5r.concurrentOverflowFallback]));
     await setPost({ groups: { weights: { a: 2, c: 4 } } });
     await key('Escape', 'Escape', 27); await delay(3600);
     const d9i = await ev(`JSON.stringify({ open: document.getElementById('dlg').open, head: document.getElementById('head').textContent })`), d9j = JSON.parse(d9i);

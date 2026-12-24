@@ -110,6 +110,27 @@ export class Transport {
   }
   update({ limits, gzip, idleMs } = {}) { if (limits) this.limits = limits; if (gzip) this.gzip = gzip; if (idleMs) this.idleMs = idleMs; }
   addEndpoint(name, base, maxConcurrent) { const ep = makeEndpoint(name, base, maxConcurrent); this.endpoints.set(name, ep); return ep; }
+  removeEndpoint(name) {
+    const ep = this.endpoints.get(name);
+    if (!ep) return null;
+    this.endpoints.delete(name); ep.retired = true;
+    if (ep.inFlight === 0 && ep.queue.size === 0) { try { ep.agent.destroy(); } catch { /* ignore */ } }
+    return ep;
+  }
+  updateEndpointLimit(ep, maxConcurrent) {
+    if (!ep) return;
+    const limit = Number(maxConcurrent) > 0 ? Number(maxConcurrent) : Infinity;
+    const sockets = Number.isFinite(limit) ? Math.max(64, limit) : Infinity;
+    ep.limit = limit; ep.sockets = sockets; ep.agent.maxSockets = sockets;
+    while (ep.inFlight < ep.limit && ep.queue.size > 0) {
+      const next = ep.queue.values().next().value;
+      ep.queue.delete(next); this.queued--; ep.inFlight++; this.inFlight++; next();
+    }
+  }
+  replaceEndpoint(name, base, maxConcurrent) {
+    this.removeEndpoint(name);
+    return this.addEndpoint(name, base, maxConcurrent);
+  }
   endpoint(name) { return this.endpoints.get(name) || null; }
   stats() { return { inFlight: this.inFlight, queued: this.queued, buffered: this.buffered, peakBuffered: this.peak, maxBuffered: this.limits.maxBufferedBytes, maxQueued: this.limits.maxQueued, rejected: { ...this.rejected }, endpoints: [...this.endpoints.values()].map(e => ({ name: e.name, inFlight: e.inFlight, queued: e.queue.size, maxConcurrent: Number.isFinite(e.limit) ? e.limit : null, sockets: Number.isFinite(e.sockets) ? e.sockets : null })) }; }
   // ---- Buffer 预算 ----
@@ -134,9 +155,13 @@ export class Transport {
     });
   }
   release(ep) {
-    const next = ep.queue.values().next().value;
-    if (!next) { ep.inFlight--; this.inFlight--; return; }
-    ep.queue.delete(next); this.queued--; next();
+    if (ep.inFlight <= ep.limit && ep.queue.size > 0) {
+      const next = ep.queue.values().next().value;
+      ep.queue.delete(next); this.queued--; next();
+      return;
+    }
+    ep.inFlight--; this.inFlight--;
+    if (ep.retired && ep.inFlight === 0 && ep.queue.size === 0) { try { ep.agent.destroy(); } catch { /* ignore */ } }
   }
   // ---- 读完客户端的请求体（不边收边发的那种）：单请求上限、上传无进展超时、Buffer 预算 ----
   readRequest(req, budget = null) {
@@ -489,7 +514,7 @@ export class AdaptiveConcurrency {
         spikeCount: 0, spikeAt: 0,
         sessionActive: new Map(), sessionBusy: new Map(), sessionRetryT0: new Map(),
         peakInFlight: 0, peakConfirmed: 0, totalLimited: 0, totalQueued: 0, totalProbesUp: 0, totalProbeOk: 0,
-        totalBoosted: 0, totalBoostLimited: 0,
+        totalBoosted: 0, totalBoostLimited: 0, totalOverflow: 0,
       };
       this.gates.set(key, s);
     }
@@ -518,6 +543,33 @@ export class AdaptiveConcurrency {
   inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
   limitOf(key) { const s = this.gates.get(key); return s ? s.limit : Infinity; }
   effectiveLimitOf(key) { const s = this.gates.get(key); return s ? this._effectiveLimit(s) : Infinity; }
+  noteOverflow(key) { const s = this.gates.get(key); if (s) s.totalOverflow++; }
+  isAtCeiling(key, now = this.now()) {
+    const s = this.gates.get(key);
+    if (!s || s.limit === Infinity) return false;
+    if (s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) return false;
+    return s.inFlight >= s.limit || now < s.pauseUntil;
+  }
+  shouldOverflow(key, { allowBoost = true, bodyBytes = 0, session = '', priority = 0 } = {}) {
+    const s = this.gates.get(key);
+    if (!s || s.limit === Infinity) return false;
+    const now = this.now();
+    if (s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) return false;
+    if (s.inFlight < s.limit && now >= s.pauseUntil) return false;
+    if (s.queue.length > 0) return true;
+    if (this.boost > 0) {
+      const reqBytes = Number(bodyBytes) > 0 ? Number(bodyBytes) : 0;
+      const myPrio = this._waiterPriority({ session, priority });
+      const sat = this._isSaturated(s);
+      const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+      if (allowBoost && s.inFlight < s.limit + 1 && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) return false;
+      return true;
+    }
+    if (s.inFlight >= s.limit && now >= s.pauseUntil && !s.probingUp && s.limit < this.maxLimit
+        && now - Math.max(s.lastLimitAt, s.lastChangeAt) >= s.probeIntervalMs
+        && (s.successSince >= Math.max(2, s.limit) || (this.timerProbe && s.confirmed >= s.limit && s.confirmed > 0))) return false;
+    return true;
+  }
   wouldQueue(key, { allowBoost = true, bodyBytes = 0, session = '', priority = 0 } = {}) {
     const s = this.gates.get(key);
     if (!s || s.limit === Infinity) return false;
@@ -1001,7 +1053,7 @@ export class AdaptiveConcurrency {
           boostPausedMs: s.boostPauseUntil > now ? s.boostPauseUntil - now : 0,
           peakConfirmed: s.peakConfirmed, totalLimited: s.totalLimited, totalQueued: s.totalQueued,
           totalProbesUp: s.totalProbesUp, totalProbeOk: s.totalProbeOk,
-          totalBoosted: s.totalBoosted, totalBoostLimited: s.totalBoostLimited,
+          totalBoosted: s.totalBoosted, totalBoostLimited: s.totalBoostLimited, totalOverflow: s.totalOverflow,
         });
       }
       this._cleanup(key, s);

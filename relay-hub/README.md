@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24d`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24e`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-24e 并发触顶溢出兜底 + 全部设置热加载 + 模型兜底可视化 + 强制模型兜底开关
+
+- **改了什么（保持 9 个 core 模块与 DAG、不改 `ROUTING_KEYS` 27 项）**：
+  - `core/config-store.mjs`：新增热加载 **`concurrent_overflow_fallback`**（默认 `false`，按需开启）和 **`concurrent_overflow_idle_minutes`**（`0–1440`，默认 `5`）；将 `model_upstreams` / `model_providers` / `idle_timeout_ms` / `max_concurrent` / `upstream` 全部纳入 `HOT_KEYS` 并补齐校验（仅 `port` / `host` / `log_file` 仍为启动读取）。
+  - `core/transport.mjs`：`Transport` 新增优雅热变更 `removeEndpoint()` / `updateEndpointLimit()` / `replaceEndpoint()`（`release()` 在调低上限时保护并等 retired 在途归零再 `agent.destroy()`）；`AdaptiveConcurrency` 新增 `totalOverflow` / `noteOverflow()` / `isAtCeiling()` / `shouldOverflow()`（保留 `_isSaturated()` 原有双态逻辑不变）。
+  - `core/session-store.mjs`：`snapshot()` 仅在 `force.fallback === false` 时持久化 `fallback: false`（默认 `true` 省略，兼容旧状态文件）。
+  - `core/model-router.mjs`：`ModelRouter.evaluate()` 新增 `forceFallbackDisabled` / `forceHasConfiguredChain`，`force.fallback === false` 时移除跨模型兜底但保留 `same-model-failover`；实现 **策略 A**：`concurrent-overflow` 绑定仅在空闲满 `concurrent_overflow_idle_minutes`、原模型未触顶且处于安全点时切回原模型（`count_tokens` 维持原绑定；用户改强制模型或关 `fallback` 立即生效）。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24e'`；① `syncUpstreams()` 差量热同步所有上游 endpoint 与连接池、动态 `goEndpoint()`、`restartNeeded = () => false` / `restart = []`；② 动态并发触顶溢出：新对话或空闲满阈值且处于安全点的旧对话不排队、不熔断原模型直接走兜底（进行中热会话与 `midLoop` 留在原模型）；③ `POST ?force=1` 支持布尔 `fallback`（默认 `true`），「会话」tab 仍保持 14 列并在 `.fwrap` 新增 `允许兜底 / 不兜底` 下拉，关闭后额度耗尽 / 503 / 并发触顶溢出均直接报错返回（并发触顶回 `429` + `x-relay-proxy-reject: force-fallback-disabled`）；④ 设置对话框 `New API` 分组新增「并发触顶时溢出走兜底」「旧对话空闲分钟数」及可视化「模型兜底」规则编辑器（与高级 JSON 双向同步），移除“需重启代理”提示。
+- **版本 / 快照**：`BUILD = '2026-12-24e'`，入口 SHA-256 前 16 位 `FEA22EB0D8E1823C`，快照 `builds\relay-retry-proxy.2026-12-24e\`（2026-12-24 14:47:51 起已发布上线，并已热开启 `concurrent_overflow_fallback: true` / `concurrent_overflow_idle_minutes: 5`）。
 
 ## 2026-12-24d Claude CLI Session ID 展示 + 会话并发优先级 + 强制模型加入 go-free + 动态并发常驻行
 

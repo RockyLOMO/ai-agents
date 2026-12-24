@@ -1571,6 +1571,92 @@ try {
       const rGood = telP.recentOf({ model: 'glm-5.4', upstream: 'new-api', at: ft, status: 200, ms: 100, cliId: validUuid });
       const rBad = telP.recentOf({ model: 'glm-5.4', upstream: 'new-api', at: ft, status: 200, ms: 100, cliId: 'not-a-uuid' });
       eq([rGood.cliId, 'cliId' in rBad], [validUuid.toLowerCase(), false], 'AC18d Telemetry.recentOf 保留合法 UUID（转小写）并丢弃非法 cliId');
+
+      // ---- 12) 2026-12-24e：validateConfig 新项 + AdaptiveConcurrency shouldOverflow/isAtCeiling/noteOverflow + force.fallback=false + Policy A ----
+      {
+        const vcDef = CS.validateConfig({});
+        eq([vcDef.concurrent_overflow_fallback, vcDef.concurrent_overflow_idle_minutes, vcDef.max_concurrent, vcDef.upstream],
+          [false, 5, 3, ''], 'VC24e1 新配置项默认值（overflow=false, idle=5, max_concurrent=3, upstream=""）');
+        const vcOn = CS.validateConfig({ concurrent_overflow_fallback: true, concurrent_overflow_idle_minutes: 0, max_concurrent: 0, upstream: 'https://example.com' });
+        eq([vcOn.concurrent_overflow_fallback, vcOn.concurrent_overflow_idle_minutes, vcOn.max_concurrent, vcOn.upstream],
+          [true, 0, 0, 'https://example.com'], 'VC24e2 新配置项合法覆盖');
+        let badVc = 0;
+        for (const bad of [{ concurrent_overflow_fallback: 'yes' }, { concurrent_overflow_idle_minutes: -1 }, { concurrent_overflow_idle_minutes: 1441 }, { max_concurrent: -1 }, { upstream: 'ftp://example.com' }, { upstream: 'https://u:p@example.com' }]) {
+          try { CS.validateConfig(bad); } catch { badVc++; }
+        }
+        eq(badVc, 6, 'VC24e3 非法新配置项全部拒绝');
+      }
+      {
+        let ovT = 100000;
+        const adO = new TR.AdaptiveConcurrency({ now: () => ovT, baseProbeMs: 8000, maxProbeMs: 30000, idleResetMs: 120000, unlockLimit: 32, maxLimit: 64 });
+        adO.setMode('adaptive', { boost: 2 });
+        const KO = 'new-api|kimi-ov';
+        eq([adO.isAtCeiling(KO), adO.shouldOverflow(KO)], [false, false], 'OV1 未限流时既不触顶也不溢出');
+        await adO.acquire(KO, null); adO.releaseOnLimit(KO); // limit=1
+        ovT += 1000;
+        eq([adO.isAtCeiling(KO), adO.shouldOverflow(KO)], [false, false], 'OV2 limit=1 但基准槽空闲：不触顶不溢出');
+        const h1 = await adO.acquire(KO, null);
+        // 基准满但无超发节流：允许 1 路探针（shouldOverflow=false）
+        eq([adO.isAtCeiling(KO), adO.shouldOverflow(KO, { allowBoost: true })], [true, false], 'OV3 基准满且未节流：允许 1 路超发探针不溢出');
+        const p1 = await adO.acquire(KO, null);
+        // 已占 1 路超发探针（inFlight=2 >= limit+1）：后续新请求溢出
+        eq([adO.shouldOverflow(KO, { allowBoost: true }), adO.shouldOverflow(KO, { allowBoost: false })], [true, true], 'OV4 已占 1 路探针（inFlight=limit+1）：直接溢出');
+        adO.releaseOnLimit(KO, { boosted: p1.boosted }); // boostPauseUntil active
+        eq(adO.shouldOverflow(KO, { allowBoost: true }), true, 'OV5 超发节流期：直接溢出不入队');
+        adO.noteOverflow(KO);
+        eq(adO.snapshot(ovT).find(x => x.key === KO)?.totalOverflow, 1, 'OV6 noteOverflow 累计进 snapshot().totalOverflow');
+        // 排队非空直接溢出
+        const wq = adO.acquire(KO, null, { allowBoost: false });
+        ovT += 10000; // boostPause expired, but queue non-empty
+        eq(adO.shouldOverflow(KO, { allowBoost: true }), true, 'OV7 队列非空时即使节流结束也直接溢出');
+        adO.release(KO);
+        await wq; adO.release(KO);
+        // idleResetMs 过后恢复未限流
+        ovT += 130000;
+        eq([adO.isAtCeiling(KO), adO.shouldOverflow(KO)], [false, false], 'OV8 闲置超过 idleResetMs 后恢复不触顶不溢出');
+        void h1;
+        // smooth 模式（boost=0）：未到上探窗口直接溢出，到上探窗口放 1 个探针
+        adO.setMode('smooth');
+        const KS = 'new-api|kimi-ov-sm';
+        await adO.acquire(KS, null); adO.releaseOnLimit(KS); // limit=1, lastLimitAt=ovT
+        const hs = await adO.acquire(KS, null); adO.markConfirmed(KS);
+        ovT += 1000;
+        eq(adO.shouldOverflow(KS), true, 'OV9 smooth 模式未到上探间隔：触顶溢出');
+        ovT += 20000;
+        eq(adO.shouldOverflow(KS), false, 'OV10 smooth 模式已到上探间隔且 confirmed>=limit：放行上探不溢出');
+        adO.release(KS, { confirmed: true });
+        void hs;
+      }
+      {
+        // ModelRouter: force.fallback=false & Policy A (concurrent-overflow)
+        const mrO = new MR.ModelRouter({ registry: reg });
+        const snapO = mkSnap({ fallbacks: { [KIMI]: [GLM] }, concOverflowIdleMs: 5 * 60e3 });
+        mrO.setSnapshot(snapO);
+        const nowO = at('10:00:00');
+        const safeBody = { messages: [{ role: 'user', content: 'hi' }] };
+        const midBody = { messages: [{ role: 'user', content: 'go' }, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'f', input: {} }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }] };
+        const dNoFb = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkSession(nowO), force: { model: KIMI, as: KIMI, fallback: false, at: nowO }, count: false, loadHistory: async () => safeBody });
+        const dWithFb = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkSession(nowO), force: { model: KIMI, as: KIMI, at: nowO }, count: false, loadHistory: async () => safeBody });
+        eq([dNoFb.forceFallbackDisabled, dNoFb.forceHasConfiguredChain, dNoFb.orderedModels, dNoFb.matchedRuleIds.includes('same-model-failover'), dWithFb.forceFallbackDisabled, dWithFb.orderedModels],
+          [true, true, [KIMI], true, false, [KIMI, GLM]],
+          'MR_FB1 force.fallback=false 移除跨模型兜底但保留 same-model-failover，并标记 forceHasConfiguredChain');
+        const mkOvSess = lastCompleted => {
+          const e = mkSession(lastCompleted, {}, { lastCompleted });
+          e.bindings.set(KIMI, { forModel: KIMI, model: GLM, providerId: 'new-api', keyTail: '', group: '', since: lastCompleted, by: 'concurrent-overflow', want: KIMI, trusted: true, lastOk: lastCompleted, gen: 1 });
+          return e;
+        };
+        const dStayHot = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 60e3), modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        const dStayBusy = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), modelAtCeiling: () => true, loadHistory: async () => safeBody });
+        const dStayMid = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), modelAtCeiling: () => false, loadHistory: async () => midBody });
+        const dBack = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        const dForceStay = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 60e3), force: { model: KIMI, as: KIMI, at: nowO }, modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        const dForceBack = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), force: { model: KIMI, as: KIMI, at: nowO }, modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        const dForceNoFbNow = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 60e3), force: { model: KIMI, as: KIMI, fallback: false, at: nowO }, modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        const dCountStay = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), count: true, modelAtCeiling: () => false, loadHistory: async () => safeBody });
+        eq([dStayHot.intentModel, dStayBusy.intentModel, dStayMid.intentModel, dBack.intentModel, dBack.reason, dForceStay.intentModel, dForceBack.intentModel, dForceNoFbNow.intentModel, dCountStay.intentModel],
+          [GLM, GLM, GLM, KIMI, '并发恢复，切回原模型', GLM, KIMI, KIMI, GLM],
+          'MR_OV1 策略 A：未满 5m / 原模型触顶 / 工具循环中均稳在兜底；满 5m 且未触顶且安全点切回原模型；强制同模型且 fallback=false 立即回原模型；count_tokens 保持绑定');
+      }
     }
     // 防止上一测试未释放确认计数
     void adLogs;
@@ -1582,7 +1668,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-24d', '2026-12-24d'], 'J2b buildOf 从入口读出当前版本号（2026-12-24d）');
+  eq([buildOf(), buildIdEntry], ['2026-12-24e', '2026-12-24e'], 'J2b buildOf 从入口读出当前版本号（2026-12-24e）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

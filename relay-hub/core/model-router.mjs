@@ -494,7 +494,7 @@ export class ModelRouter {
       intentModel: ctx.requested, currentModel: ctx.requested, orderedModels: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
       restorePending: false, restoreTarget: null, nightRestore: null,
-      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null };
+      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null, forceFallbackDisabled: false, forceHasConfiguredChain: false };
     const s = ctx.hasSession ? ctx.session : null;
     const bindingOf = m => (s && m ? s.bindings.get(canon(m)) : null) || null;
     const actualBinding = bindingOf(ctx.requested);        // 这个 requested 最后一次已确认的实际应答绑定（模型 / provider）；fromModel 与历史来源只认它
@@ -571,7 +571,13 @@ export class ModelRouter {
 
     // ---- intent：取最高优先级的那条有效意图。"和约束配套的"规则（带宽限 / whenUnavailable）排在最前面，优先级也必须最高 ----
     const rules = snap.rules.intent, linked = r => r.switch.forceAfterSeconds > 0 || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）
-    const back = !!binding?.want && binding.want === ctx.requested;   // 这个会话现在是兜底模型在答（限额 / 故障），而客户端要的正是规则想回去的那个模型：到了安全点让出意图、回到请求的模型
+    const isOverflowBound = actualBinding?.by === 'concurrent-overflow' && !!actualBinding.want;
+    const overflowIdleMs = snap.concOverflowIdleMs ?? 5 * MIN;
+    const overflowIdleOk = isOverflowBound && !ctx.count && idleMs !== null && idleMs >= overflowIdleMs;
+    const overflowOriginBusy = overflowIdleOk && typeof ctx.modelAtCeiling === 'function' && !!ctx.modelAtCeiling(actualBinding.want, now);
+    const overflowNeedHistory = overflowIdleOk && !overflowOriginBusy;
+    const overflowReturn = overflowNeedHistory && !!h && h.safe;
+    const back = isOverflowBound ? overflowReturn : (!!binding?.want && binding.want === ctx.requested);   // 这个会话现在是兜底模型在答（限额 / 故障 / 并发溢出），到了策略允许的时机让出意图、回到原模型
     if (isNestedFreeActual && h && !h.safe && !ctx.count) {
       const stillInOuter = outerHasGoFree();
       const nf = stillInOuter && typeof ctx.nestedFreeStatus === 'function' ? ctx.nestedFreeStatus(actualBinding, { history: h, policy: snap.policy, estimate: h ? estimateContext(h, s?.stats) || 0 : 0, maxTokens: h?.maxTokens || 0, needs: h ? historyNeeds(h) : {}, toolChoice: h?.toolChoice || '', imageMimes: h?.imageMimes || [], midLoop: false }) : null;
@@ -600,7 +606,8 @@ export class ModelRouter {
         if (a.type === 'preferModel') return { ruleId: r.id, model: canon(a.model), rule: r };
         if (a.type === 'keepBinding') {
           if (!binding) continue;
-          if (back || (isNestedFreeActual && (!h || h.safe))) {
+          if (isOverflowBound && overflowNeedHistory && !h) { d.needHistory = true; }
+          else if (back || (isNestedFreeActual && (!h || h.safe))) {
             if (!h) { d.needHistory = true; }
             else if (h.safe) continue;
           }
@@ -609,7 +616,17 @@ export class ModelRouter {
           if (next && next.rule.action.type === 'preferModel') continue;
           return { ruleId: r.id, model: binding.model, rule: r };
         }
-        if (a.type === 'useForcedModel') { if (force) return { ruleId: r.id, model: canon(force.model), rule: r }; continue; }
+        if (a.type === 'useForcedModel') {
+          if (force) {
+            const fm = canon(force.model);
+            if (isOverflowBound && !ctx.count && force.fallback !== false && fm === actualBinding.want && !overflowReturn) {
+              if (overflowNeedHistory && !h) d.needHistory = true;
+              else continue;
+            }
+            return { ruleId: r.id, model: fm, rule: r };
+          }
+          continue;
+        }
         return { ruleId: r.id, model: ctx.requested, rule: r };
       }
       return null;
@@ -652,6 +669,7 @@ export class ModelRouter {
         if (h && !h.safe) d.reason = '夜间规则，强制切换';
       }
     } else if (d.restore && d.restoreTarget && d.intentModel === d.restoreTarget.model) d.reason = '夜间结束，恢复原来的模型';
+    else if (!d.nightApplied && overflowReturn && d.intentModel === actualBinding.want && !d.reason) d.reason = '并发恢复，切回原模型';
     else if (!restoreEligible && it.ruleId === 'weekday-peak' && !force && actualBinding?.by !== 'weekday-peak') d.reason = '时段分流';
     d.fromModel = d.currentModel;                            // 这段历史是哪个模型生成的：始终是当前 requested 最后一次已确认的实际应答模型
     d.crossModel = d.intentModel !== d.fromModel;
@@ -662,6 +680,8 @@ export class ModelRouter {
 
     // ---- fallback：只在分类失败 / 候选耗尽时由 handle 激活；这里先按顺序列出来、去重，也不能扩大 constraint ----
     // 兜底规则里的 logicalModels 说的是"哪个模型失败了" = 这次的意图模型（时段分流把 Flash 会话派给了 GLM，会失败的也是 GLM），不是客户端请求的那个
+    const noForceFb = it.ruleId === 'manual-force' && force?.fallback === false;
+    if (noForceFb) d.forceFallbackDisabled = true;
     const intentBase = { ...base, requested: d.intentModel, failureKinds: null };
     for (const r of snap.rules.fallback) {
       if (!r.enabled || !this.matches(r, intentBase)) continue;
@@ -674,12 +694,14 @@ export class ModelRouter {
           if (d.orderedModels.includes('go-free')) continue;
           if (!reg.hasProvider('opencode')) continue;
           if (allowed && !allowed.includes('opencode')) continue;
+          if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
           d.orderedModels.push('go-free'); d.fallbacks.push({ model: 'go-free', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
           d.matchedRuleIds.push(r.id);
           continue;
         }
         if (m === d.intentModel || d.orderedModels.includes(m)) continue;
         if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
+        if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
         d.orderedModels.push(m); d.fallbacks.push({ model: m, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
         d.matchedRuleIds.push(r.id);
       }
