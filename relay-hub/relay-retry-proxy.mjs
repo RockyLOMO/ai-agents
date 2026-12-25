@@ -220,6 +220,22 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-25a（上游不可达实时区红色提醒 + 60s 轻量 DNS/TCP 探针 + 点击重测）：
+//   ① 新增 upstreamHealth 状态跟踪（被动：请求遇 ENOTFOUND/ECONNREFUSED/ETIMEDOUT 等立刻标 down，收到响应头立刻恢复；主动：每 60s 轻量 DNS+TCP 握手探测，夜间跳过 new-api）；
+//   ② 看板实时条 .rt-strip 在上游不可达时显示红色告警胶囊（原因 + 排查提示 + 持续分钟，点击 POST ?upstream_check=1 立即重测）；上游详情抽屉同步展示不可达标记与探测 RTT；
+//   ③ /__relay_proxy_health 与 ?json=1 透出 upstreamHealth；502 错误文案对常见网络错误附带中文排查提示。
+// 2026-12-24i（识别 kimi-k3.2-flash 403/429 "Concurrency limit triggered: ..." 并发限流走重试）：
+//   ① core/provider-adapter.mjs：RE.concurrent 与 RE.concLimit 统一覆盖 concurrent / concurrency（如 "Concurrency limit triggered: ..."）及中文并发限流文案；
+//   ② 其余 403 处理链路（跨中转分组快切、动态并发队列、退避耗尽归一 429、forwardPlain）自动复用，不冷却 key、不记额度。
+// 2026-12-24h（Go 免费模型能力展示 + 不兼容子原因透传 + go-free 兜底链起点）：
+//   ① core/go-free-pool.mjs + 入口：summary({ detail: true }).candidates 透出 vision / reasoning / structuredOutput / maxOutput，Go 免费模型表「能力」列显示 看图 / 纯文本 / 看图?、思考、结构化 标签（悬停看最大输出）；
+//   ② buildFreeSegment 的 400 go-free-incompatible 透出具体子原因（如 vision / context / output），写进 tr.reason / tr.err 与响应正文，响应头 x-relay-proxy-reject 保持精确 go-free-incompatible；
+//   ③ core/config-store.mjs + 入口：允许 fallbacks["go-free"] 作为兜底链起点（go-free-chat 仍仅允许直接调用），当免费池不可用/不兼容或候选均失败时自动转入配置的兜底模型（如 MiniMax-M3.1-Flash）。
+// 2026-12-24g（修复 Go 免费池探针连锁死锁 + 单线程 1s 完成间隔 + 探针日志 + 候选排序）：
+//   ① core/provider-adapter.mjs：GO_MODEL_429_RE 识别 OpenCode 429 "The inference service is overloaded. Please try again later." 为模型级过载（go-model-429，保留工作区头/配额词/HTML/截断保护）；
+//   ② core/go-free-pool.mjs：PROBE_SPACING_MS 调为 1000ms 且改为从目录 GET / 探针完成时刻起严格串行间隔；probe_on_change 下先探 unverified 再探曾失败项，瞬时失败（429/503/timeout/transport-error/delivery-unknown）满 refresh_minutes 允许定时重试；遇到未知工作区 429 跳过剩余 unverified 时按冷却到期+1s 自动补探；探针通过/失败输出脱敏单行日志；不可用免费候选排到 paid/non-chat 前面；
+//   ③ 入口：refreshQuotas 多 key 之间串行间隔 1s。
+// 2026-12-24f（看板精简美化）：实时监控条 + 可折叠上游详情抽屉 + 设置改为独立 tab + 会话单行 + 手机端适配。
 // 2026-12-24e（并发触顶溢出兜底 + 全部设置热加载 + 模型兜底可视化 + 强制模型兜底开关）：
 //   ① core/config-store.mjs + 入口：新增热加载 concurrent_overflow_fallback（默认 false）/ concurrent_overflow_idle_minutes（默认 5），
 //      并将 model_upstreams / model_providers / idle_timeout_ms / max_concurrent / upstream 全部纳入热加载（差量增删/替换 endpoint，旧连接池待在途归零再 destroy）；
@@ -278,6 +294,8 @@
 //   · "会话粘住"（session-sticky，默认）不变。会话绑定照常记（记录 / 页面 / 夜间恢复用它），只是 sticky 下不参与选 key；热加载在两种策略之间切换后，下一条请求就按新策略来。
 // =====================================================================================================================
 import http from 'node:http';
+import net from 'node:net';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -295,7 +313,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-24f';
+const BUILD = '2026-12-25a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -396,7 +414,7 @@ function checkModelUpstreams(c) {
   }
   if (isObj(c.fallbacks)) for (const [src, chain] of Object.entries(c.fallbacks)) {
     const srcC = canon(src);
-    if (isFreeAlias(srcC)) throw Error('fallbacks.' + src + '：go-free 不能作为兜底链起点');
+    if (srcC === GO_CHAT_ALIAS) throw Error('fallbacks.' + src + '：go-free-chat 只允许直接调用');
     const targets = [chain].flat();
     for (const id of targets) {
       const m = canon(id);
@@ -626,7 +644,13 @@ function syncUpstreams(next, { first = false } = {}) {
   for (const [name] of oldByName) {
     transport.removeEndpoint(name);
     pools.delete(name);
+    upstreamHealth.delete(name);
     if (name === GO_PROVIDER) { goProxyAgent = null; goChanged = true; }
+  }
+  for (const d of nextList) {
+    const prev = d === primary ? prevPrimary : oldByName.get(d.name)?.spec;
+    const prevUrl = prev ? (d === primary ? prev.upstream : prev.base_url) : '';
+    if (prevUrl && new URL(prevUrl).href !== d.url.href) upstreamHealth.delete(d.name);
   }
   upstreams.splice(0, upstreams.length, ...nextList);
   rebuildRedactor();
@@ -736,6 +760,94 @@ async function probeKeys() {
 }
 function scheduleKeyInfo() { setTimeout(() => probeKeys().catch(() => {}), 20).unref(); }   // 等这一轮加载落定（同步盘一次保存可能连着触发几次加载）
 setInterval(scheduleKeyInfo, KEY_INFO_RETRY_MS).unref();
+
+// ---- 上游连通性监测（2026-12-25a）：被动即时告警 + 每 60s 轻量 DNS+TCP 探针（不耗 API 额度，夜间严守准入跳过 new-api）----
+const UPSTREAM_PROBE_MS = 60e3, UPSTREAM_PROBE_TIMEOUT_MS = 3000;
+const UPSTREAM_NET_ERRS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE']);
+const upstreamHealth = new Map();
+const upstreamName = id => id === 'new-api' ? 'New API' : id === 'opencode' ? 'OpenCode' : id === FLASH_PROVIDER ? '智谱 Flash' : esc(id);
+const upstreamErrHint = (name, code) => {
+  const c = String(code || '').toUpperCase();
+  if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') return name === PRIMARY ? '域名无法解析，请检查内网/VPN' : '域名无法解析，请检查网络/DNS';
+  if (c === 'ECONNREFUSED') return '连接被拒绝，请检查上游服务';
+  if (c === 'ETIMEDOUT' || /TIMEOUT/.test(c)) return '连接超时，请检查网络/VPN';
+  if (c === 'EHOSTUNREACH' || c === 'ENETUNREACH') return '网络不可达，请检查内网/VPN';
+  return '连接失败，请检查网络或上游';
+};
+const upstreamErrSuffix = (name, code) => code && UPSTREAM_NET_ERRS.has(String(code).toUpperCase()) ? ` (${upstreamErrHint(name, code)})` : '';
+function noteUpstreamOk(name, rttMs = null, source = 'traffic') {
+  const now = Date.now(), cur = upstreamHealth.get(name);
+  if (cur && cur.state === 'ok' && rttMs === null) { cur.checkedAt = now; return; }
+  const wasDown = cur?.state === 'down';
+  upstreamHealth.set(name, { state: 'ok', code: '', hint: '', rttMs: Number.isFinite(rttMs) ? Math.max(0, Math.round(rttMs)) : (cur?.rttMs ?? null), checkedAt: now, since: cur?.state === 'ok' ? cur.since : now, failCount: 0, source });
+  if (wasDown) log(`上游已恢复连通 [${name}]（${Number.isFinite(rttMs) ? rttMs + 'ms，' : ''}来源 ${source}）`);
+}
+function noteUpstreamDown(name, code, source = 'traffic') {
+  const now = Date.now(), cur = upstreamHealth.get(name);
+  const norm = String(code || 'ERROR').trim().slice(0, 40) || 'ERROR';
+  const hint = upstreamErrHint(name, norm);
+  const wasDown = cur?.state === 'down';
+  upstreamHealth.set(name, { state: 'down', code: norm, hint, rttMs: null, checkedAt: now, since: wasDown ? cur.since : now, failCount: (wasDown ? cur.failCount : 0) + 1, source });
+  if (!wasDown || cur.code !== norm) log(`上游不可达 [${name}] ${norm}（${hint}，来源 ${source}）`);
+}
+function probeTcpEndpoint(url, timeoutMs = UPSTREAM_PROBE_TIMEOUT_MS) {
+  const port = Number(url.port) || (url.protocol === 'https:' ? 443 : 80);
+  const host = url.hostname;
+  return new Promise(resolve => {
+    let settled = false, sock = null, timer = null;
+    const t0 = Date.now();
+    const finish = r => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sock) { try { sock.destroy(); } catch { /* ignore */ } }
+      resolve(r);
+    };
+    timer = setTimeout(() => finish({ ok: false, code: 'ETIMEDOUT' }), timeoutMs);
+    timer.unref?.();
+    dns.promises.lookup(host).then(({ address }) => {
+      if (settled) return;
+      sock = net.createConnection({ host: address, port });
+      sock.once('connect', () => finish({ ok: true, rttMs: Date.now() - t0 }));
+      sock.once('error', e => finish({ ok: false, code: e?.code || 'ERROR' }));
+      sock.setTimeout(Math.max(100, timeoutMs - (Date.now() - t0)), () => finish({ ok: false, code: 'ETIMEDOUT' }));
+    }).catch(e => finish({ ok: false, code: e?.code || 'ENOTFOUND' }));
+  });
+}
+async function probeOneUpstream(dest, { confirmRetry = true } = {}) {
+  if (!dest) return { skipped: true };
+  if (dest.name === PRIMARY && !primaryAdmitted()) return { skipped: true };
+  let r = await probeTcpEndpoint(dest.url);
+  if (!r.ok && confirmRetry && upstreamHealth.get(dest.name)?.state !== 'down') {
+    await new Promise(res => setTimeout(res, 800));
+    if (dest.name === PRIMARY && !primaryAdmitted()) return { skipped: true };
+    r = await probeTcpEndpoint(dest.url);
+  }
+  if (r.ok) noteUpstreamOk(dest.name, r.rttMs, 'probe');
+  else noteUpstreamDown(dest.name, r.code, 'probe');
+  return r;
+}
+let upstreamProbeBusy = null;
+function probeUpstreams({ force = false } = {}) {
+  if (upstreamProbeBusy) return upstreamProbeBusy;
+  upstreamProbeBusy = (async () => {
+    try {
+      await Promise.all([...upstreams].map(d => probeOneUpstream(d, { confirmRetry: !force })));
+    } finally { upstreamProbeBusy = null; }
+    return upstreamHealthList();
+  })();
+  return upstreamProbeBusy;
+}
+function upstreamHealthList() {
+  return upstreams.map(d => {
+    const h = upstreamHealth.get(d.name);
+    return { name: d.name, label: d.name === PRIMARY ? 'New API' : d.name === 'opencode' ? 'OpenCode' : d.name === FLASH_PROVIDER ? '智谱 Flash' : d.name,
+      state: h?.state || 'unknown', ok: h ? h.state === 'ok' : null, code: h?.code || '', hint: h?.hint || '',
+      rttMs: h?.rttMs ?? null, checkedAt: h?.checkedAt || 0, since: h?.since || 0, failCount: h?.failCount || 0, source: h?.source || '' };
+  });
+}
+setTimeout(() => { probeUpstreams().catch(() => {}); }, 1500).unref();
+setInterval(() => { probeUpstreams().catch(() => {}); }, UPSTREAM_PROBE_MS).unref();
 
 function presentedKey(req) {
   const x = req.headers['x-api-key'];
@@ -991,6 +1103,7 @@ async function forwardPlain(clientReq, clientRes, body) {
         return '';
       };
       const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, signal: clientReq.relaySignal, admitted }, tr);
+      noteUpstreamOk(dest.name, null, 'traffic');
       sends++;
       const status = res.statusCode;
       if (!(status === 403 || (req.gzipped && (status === 400 || status === 415)))) {       // 其余状态（含真鉴权 403、SSE）原样透传
@@ -1029,6 +1142,7 @@ async function forwardPlain(clientReq, clientRes, body) {
         log(`过载（${e.code}）：${clientReq.method} ${clientReq.url} inFlight=${transport.inFlight} queued=${transport.queued} buffered=${transport.buffered}`);
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
       }
+      if (UPSTREAM_NET_ERRS.has(e?.code) || /idle timeout/i.test(String(e?.message || ''))) noteUpstreamDown(dest.name, e?.code || 'ETIMEDOUT', 'traffic');
       if (attempt < snap.WAITS.length && (NET_RETRYABLE.has(e.code) || /idle timeout/.test(e.message))) {
         log(`网络错误 ${e.code || e.message} ${clientReq.url} → 休眠 ${snap.WAITS[attempt]}ms 后重试`);
         if (!(await transport.sleep(snap.WAITS[attempt], clientReq.relaySignal)) || clientRes.destroyed) return;
@@ -1036,7 +1150,7 @@ async function forwardPlain(clientReq, clientRes, body) {
       }
       if (lastErr) return passError(clientRes, lastErr, tr);
       log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}`);
-      return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+      return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(dest.name, e?.code)}`));
     }
   }
   if (lastErr) return passError(clientRes, lastErr, tr);
@@ -1221,6 +1335,7 @@ async function handle(clientReq, clientRes, rawBody) {
   let freeKeyRetried = null;                                // 已为某个真实 ID 用过一次 401 换 key 机会（惰性创建）
   let keyRetryPermit = null;                              // { model, keyId }：本次创建只允许该组合越过去重，创建请求时消费
   let outerAttemptedAfterFree = false;                    // 离开免费段后是否真的发过外层目标
+  let goFreeFallbackReject = null;                        // go-free 无可用免费模型转兜底前的原始拒绝（兜底也未发出时交回）
   let fatalFreeReject = null;                             // 嵌套段全组认证拒绝时终止整条请求
   let halfOpenTokens = null;                              // 本请求持有的半开冷却令牌（惰性分配，finish 幂等释放）
   let wsProbeTokens = null;                               // 本请求持有的工作区 429 恢复试请求令牌（惰性分配，finish 幂等释放）
@@ -1245,11 +1360,13 @@ async function handle(clientReq, clientRes, rawBody) {
   const pooledFor = u => allowed && poolOf(u.t.providerId).KEYS.length > 0 && (isMsg || u.t.isGoFree || (count && (u.t.providerId !== PRIMARY || nightNow || decision.intentModel !== requested)));
   const buildGoReply = (reject) => {
     const code = reject?.status || 503;
-    const hdr = { 'x-relay-proxy-reject': reject?.code || 'go-free-empty' };
+    const rejectCode = reject?.code || 'go-free-empty';
+    const hdr = { 'x-relay-proxy-reject': rejectCode };
     if (reject?.retryAfterS) hdr['retry-after'] = String(reject.retryAfterS);
     else if (code === 503 || code === 429) hdr['retry-after'] = String(snap.retry.finalRetryAfterS);
-    tr.rejectCode = reject?.code || 'go-free-empty';
-    tr.reason = (reject?.code || 'go-free-empty').slice(0, 60);
+    tr.rejectCode = rejectCode;
+    tr.reason = (reject?.detail ? `${rejectCode} (${reject.detail})` : rejectCode).slice(0, 60);
+    if (reject?.detail && !tr.err) tr.err = String(reject.message || '').slice(0, 200);
     return replyJson(clientRes, code, errorBody(code === 400 ? 'invalid_request_error' : code === 429 ? 'rate_limit_error' : code === 404 ? 'not_found_error' : code === 403 ? 'permission_error' : 'api_error', reject?.message || 'No eligible OpenCode Go free model is available.'), hdr);
   };
   const addRouteStep = step => {
@@ -1372,7 +1489,32 @@ async function handle(clientReq, clientRes, rawBody) {
             eligibleKeyIds: new Set(poolOf(FLASH_PROVIDER).KEYS.map(k => k.id)) });
         }
       }
+      const goFbModels = (!isGoChat && !isGoPinned && !count && (isGoDirect || (isForcedGoFree && !decision.forceFallbackDisabled)))
+        ? (snap.fallbacks[GO_FREE_ALIAS] || []) : [];
+      const goFbLevels = goFbModels.length
+        ? providerRouter.levels({
+            ...decision,
+            orderedModels: goFbModels.map(canon).filter(m => m && m !== GO_FREE_ALIAS && m !== GO_CHAT_ALIAS),
+            fallbacks: goFbModels.map(m => ({ model: canon(m), ruleId: 'configured-model-chain', kinds: ['any'] })),
+          }, {
+            binding: binding?.via === GO_FREE_ALIAS ? null : binding,
+            preferRegistry: !binding || decision.history?.safe === true,
+            wireHints: Object.fromEntries(goFbModels.map(m => [canon(m), m])),
+          })
+        : [];
       if (!seg.units.length) {
+        if (goFbLevels.length > 0) {
+          goFreeFallbackReject = seg.reject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' };
+          levels = goFbLevels;
+          units = goFbLevels.flatMap(l => l.targets.map(t => ({ lv: l, t, fails: 0, failMs: 0, done: false })));
+          fbOn = isMsg;
+          tr.viaNode = GO_FREE_ALIAS;
+          routeSteps ||= []; addRouteStep(GO_FREE_ALIAS);
+          tr.reason = `${goFreeFallbackReject.detail ? `${goFreeFallbackReject.code} (${goFreeFallbackReject.detail})` : goFreeFallbackReject.code} → 兜底 ${goFbLevels[0].model}`.slice(0, 60);
+          log(`${GO_FREE_ALIAS} 无可用免费模型（${goFreeFallbackReject.code}${goFreeFallbackReject.detail ? ':' + goFreeFallbackReject.detail : ''}），转兜底 ${goFbLevels.map(l => l.model).join(' → ')} ${clientReq.url}`);
+          quotaGaveUp.clear();
+          return true;
+        }
         tr.viaNode = isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : '');
         tr.routePath = isForcedGoFree ? `${GO_FREE_ALIAS} -> none` : (isGoDirect ? `${requested} -> none` : `${goClass.pinnedId} -> none`);
         buildGoReply(seg.reject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
@@ -1394,8 +1536,9 @@ async function handle(clientReq, clientRes, rawBody) {
         if (isGoDirect || isForcedGoFree) { routeSteps ||= []; addRouteStep(isForcedGoFree ? GO_FREE_ALIAS : requested); }
       }
       tr.viaNode = isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : '');
-      levels = [{ model: isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : goClass.pinnedId), kind: (isGoDirect || isForcedGoFree) ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], ...(isForcedGoFree ? { entry: 'forced' } : {}), targets: seg.units.map(u => ({ ...u, logicalModel: u.actualId, isGoFree: true })) }];
-      units = levels[0].targets.map(t => ({ lv: levels[0], t, fails: 0, failMs: 0, done: false }));
+      const freeLv = { model: isForcedGoFree ? GO_FREE_ALIAS : (isGoDirect ? requested : goClass.pinnedId), kind: (isGoDirect || isForcedGoFree) ? 'pool' : 'pinned', isGoFree: true, checked: true, ruleId: decision.intentRuleId, kinds: ['any'], ...(isForcedGoFree ? { entry: 'forced' } : {}), targets: seg.units.map(u => ({ ...u, logicalModel: u.actualId, isGoFree: true })) };
+      levels = [freeLv, ...goFbLevels];
+      units = [...freeLv.targets.map(t => ({ lv: freeLv, t, fails: 0, failMs: 0, done: false })), ...goFbLevels.flatMap(l => l.targets.map(t => ({ lv: l, t, fails: 0, failMs: 0, done: false })))];
       fbOn = isMsg && (isGoDirect || isForcedGoFree);
       quotaGaveUp.clear();
       return true;
@@ -1571,7 +1714,7 @@ async function handle(clientReq, clientRes, rawBody) {
     if (goFreeEntered && !isGoPinned) {
       const meta = goFreeSegmentMeta;
       const hadSend = !!meta?.hadRealSend;
-      if (isGoDirect) {
+      if (isGoDirect && !outerAttemptedAfterFree) {
         settleFreeSegment(leaveFreeOutcome(meta));
         if (hadSend) {
           const sub = await trySubscriptionFallback();
@@ -1580,7 +1723,7 @@ async function handle(clientReq, clientRes, rawBody) {
         }
       }
       if (!hadSend) {
-        if (isGoDirect) {
+        if (isGoDirect && !outerAttemptedAfterFree) {
           buildGoReply(meta?.wsReject || meta?.lastReject || { status: 503, code: 'go-free-empty', message: 'No eligible OpenCode Go free model is available.' });
           return true;
         }
@@ -1628,6 +1771,10 @@ async function handle(clientReq, clientRes, rawBody) {
       const left = Number.isFinite(until) && until > Date.now() ? Math.max(1, Math.ceil((until - Date.now()) / 1000)) : 0;
       log(`${decision.intentModel} 上所有 key 都在熔断中，把最近一次的上游报错 ${remembered.status}${isConcurrentErr(remembered) ? '（并发限流归一为 429）' : ' 原样'}带回${left ? `（约 ${left} 秒后有 key 恢复，Retry-After）` : ''} ${clientReq.url}${tag()}`);
       passError(clientRes, remembered, tr, left ? { 'retry-after': String(left) } : null);
+      return true;
+    }
+    if (!attempted && !lastErr && goFreeFallbackReject) {
+      buildGoReply(goFreeFallbackReject);
       return true;
     }
     let until = Infinity;
@@ -1947,6 +2094,7 @@ async function handle(clientReq, clientRes, rawBody) {
         return '';
       };
       const { req, res } = await transport.send(dest, { method: clientReq.method, path: clientReq.url, headers, clientHeaders: clientReq.headers, body, agentFor, logicalModel: model, wireModel: u.t.wireModel, signal: clientReq.relaySignal, admitted, onCreated }, tr).catch(e => { if (sendCounted && e instanceof TransportError && e.code === 'budget') { sends--; sendCounted = false; } throw e; });   // 发之前就因为压缩副本放不进缓冲预算被拒的不算一次
+      noteUpstreamOk(providerId, null, 'traffic');
       attemptToken = admittedToken; attemptWsToken = admittedWsToken; attemptCoolGen = admittedCoolGen; attemptWsGen = admittedWsGen;
       keyIdx = resync();                                    // 发送期间（异步 gzip）key 池可能又热加载过：结果要记到当前池里的同一把 key 上
       attempted = true; tr.attempts = sends;
@@ -2481,6 +2629,7 @@ async function handle(clientReq, clientRes, rawBody) {
           tr.reason = ('上游错误响应不完整 ' + (e.code || e.message)).slice(0, 60);
           return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream response aborted`));
         }
+        if (UPSTREAM_NET_ERRS.has(e?.code) || /idle timeout/i.test(String(e?.message || ''))) noteUpstreamDown(providerId, e?.code || 'ETIMEDOUT', 'traffic');
         const st = e?.sendState;
         const created = !!(st && st.created);
         if (created && !st.connected && !st.responseReceived && !clientRes.headersSent) {
@@ -2493,9 +2642,9 @@ async function handle(clientReq, clientRes, rawBody) {
           finish();
           if (isGoPinned || isFlash || count) {
             tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
-            tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+            tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`, redact);
             log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
-            return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+            return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`));
           }
           u.done = true; ui++; haveKey = false; continue;
         }
@@ -2506,16 +2655,16 @@ async function handle(clientReq, clientRes, rawBody) {
           settleFreeSegment('failed');
           if (clientRes.headersSent || clientRes.destroyed) { try { clientRes.destroy(); } catch { /* ignore */ } return; }
           tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
-          tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+          tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`, redact);
           log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
-          return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+          return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`));
         }
         finish();
         settleFreeSegment('failed');
         tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
-        tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+        tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`, redact);
         log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${tag()}`);
-        return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+        return replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`));
       }
       finish();
       if (e === CLIENT_ABORTED || e?.code === 'client-aborted' || e?.code === 'aborted' || clientRes.destroyed || clientReq.uploadFailed) return;   // 客户端在发请求体的途中 / 排队 / 等重试时就断了，或上传中途出了问题（入口已经应答了）：没什么可重发的
@@ -2571,15 +2720,16 @@ async function handle(clientReq, clientRes, rawBody) {
         return replyJson(clientRes, 503, errorBody('overloaded_error', `relay-retry-proxy overloaded (${e.code}); retry later`), { 'retry-after': String(e.retryAfter || snap.retry.finalRetryAfterS) });
       }
       if (e?.code === 'upstream-aborted' || e?.code === 'upstream-too-large') { if (lastErr) return passError(clientRes, lastErr, tr); if (await giveUp('上游的应答不完整')) return; continue; }
+      if (UPSTREAM_NET_ERRS.has(e?.code) || /idle timeout/i.test(String(e?.message || ''))) noteUpstreamDown(providerId, e?.code || 'ETIMEDOUT', 'traffic');
       if (waits < snap.WAITS.length && (NET_RETRYABLE.has(e.code) || /idle timeout/.test(e.message))) {   // 网络错误：没给客户端回任何内容之前可以有限地重试（上游可能已经处理 / 计费，记在日志里）
         log(`网络错误 ${e.code || e.message} ${clientReq.url} → 休眠 ${snap.WAITS[waits]}ms 后重试`);
         if (!(await transport.sleep(snap.WAITS[waits++], clientReq.relaySignal)) || clientRes.destroyed) return;
         continue;
       }
       tr.reason = ('网络错误 ' + (e.code || e.message)).slice(0, 60);
-      tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}`, redact);
+      tr.errMsg = quotaMsg(`relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`, redact);
       log(`失败 ${e.code || e.message} ${clientReq.method} ${clientReq.url}${e instanceof TransportError ? '' : ' ' + String(e.stack || e.message).split('\n').slice(0, 3).join(' | ')}`);
-      replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}`));
+      replyJson(clientRes, 502, errorBody('api_error', `relay-retry-proxy upstream error: ${e.code || e.message}${upstreamErrSuffix(providerId, e?.code)}`));
       return;
     }
   }
@@ -2866,7 +3016,7 @@ function recentData() {
   for (const [m, c] of modelColorMap([...usage.models.map(s => s.model).filter(m => m !== OTHER), ...usage.quota.rows.map(r => r.model)])) colors.models[m] = c;   // 走势图和"额度限制"里有的模型：图例、最近记录、额度限制用同一个颜色（用量里有的先排，它们的后排，不会挤掉前者）
   const relayByTail = new Map(out.flatMap(g => g.keys.map(k => [scoped(g.upstream, keyTail(k.label)), k.relayGroup || ''])));   // 启动刚进来时还没探到的记录：后台探到后刷新就能补上中转分组
   const recent = [...RECENT].reverse().map(r => (r.key && !r.relayGroup && relayByTail.get(scoped(r.upstream, keyTail(r.key))) ? { ...r, relayGroup: relayByTail.get(scoped(r.upstream, keyTail(r.key))) } : r));
-  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
+  return { build: BUILD, started: START.toISOString(), now: Date.now(), goQuota, concurrency: counts, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, inFlight: transport.inFlight, queued: transport.queued, recentMax: RECENT_MAX, refreshS: REFRESH_S, night: nightInfo(), upstreamHealth: upstreamHealthList(), groups: out, colors, palettes: { groups: GROUP_COLORS, keys: PALETTE, models: MODEL_COLORS }, recent, usage, persist: persistInfo(),
     policy: SNAP.policy, sessionsMax: SNAP.SESSION_MAX, sessionTtlMinutes: SNAP.SESSION_TTL_MS / 60000, tele: tele.view(), resources: transport.stats(), config: config.status(), routing: routingInfo(true) };
 }
 // 看板、日志和测试直接消费这一份，不在别处重复计算规则：此刻生效的规则（按阶段）和每个源模型的有效兜底链
@@ -2893,9 +3043,10 @@ async function refreshQuotas(dest) {
   dest.checkingQuota = true;
   const pool = poolOf(dest.name);
   try {
-    for (const k of pool.KEYS) {
+    for (let i = 0; i < pool.KEYS.length; i++) {
       if (poolOf(dest.name) !== pool) break;
-      await refreshGoQuota(dest, k);
+      if (i > 0) await transport.sleep(1000);
+      await refreshGoQuota(dest, pool.KEYS[i]);
     }
     if (poolOf(dest.name) === pool) dest.nextCheck = Date.now() + 60000;
   } finally { dest.checkingQuota = false; }
@@ -3039,7 +3190,6 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const groupBadge = (g, id = g) => `<span class="g" style="background:${gc[id] || groupColor(id)}"${noteOf(id) ? ` title="${esc(noteOf(id))}"` : ''}>${esc(g)}</span>`;   // 备注放在 title 里：鼠标停在徽章上能看到
   const modelName = m => `<span class="mn" style="color:${mc[m] || modelColor(m)}"><span class="dot">●</span>${esc(m)}</span>`;
   const effortTag = (eff, forced, what) => (eff && FORCE_EFFORTS.includes(eff)) ? `<span class="ef${forced ? ' on' : ''}" title="${forced ? '会话强制思考级别' : esc(what || '思考级别（output_config.effort）')}">${esc(eff)}</span>` : '';   // 2026-12-22e：模型名右边的思考小标签（不另加列，仍是 13 列）
-  const upstreamName = id => id === 'new-api' ? 'New API' : id === 'opencode' ? 'OpenCode' : id === FLASH_PROVIDER ? '智谱 Flash' : esc(id);
   const upstreamBadge = id => `<span class="provider${id === primary.name ? '' : ' alt'}">${upstreamName(id)}</span>`;
   const counts = d.concurrency;
   // 实时并发（2026-12-16d 从页头挪进下面两张图例的"并发"一栏）：此刻正在发往上游的请求数，排队、退避和后台探测不计。模型那栏记在实际应答的模型上，图例里没有的模型
@@ -3073,17 +3223,36 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const gfHtml = gfTop ? (() => {
     const refStr = gfTop.lastRefreshAt ? fmtClock(Date.parse(gfTop.lastRefreshAt)) : '未刷新';
     const cands = Array.isArray(gfTop.candidates) ? gfTop.candidates : [];
-    const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td><td>${c.available ? (c.chatOnly ? "聊天" : "编码＋聊天") : "—"}</td><td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
+    const capCell = c => {
+      const base = c.available ? (c.chatOnly ? '聊天' : '编码＋聊天') : (c.vision !== null && c.vision !== undefined ? '待用' : '—');
+      if (c.vision === null || c.vision === undefined) return `<td>${base}</td>`;
+      const vTxt = c.vision === true ? '看图' : c.vision === false ? '纯文本' : '看图?';
+      const tags = [`<span class="gfc${c.vision === true ? ' on' : ''}">${vTxt}</span>`];
+      if (c.reasoning) tags.push('<span class="gfc">思考</span>');
+      if (c.structuredOutput) tags.push('<span class="gfc">结构化</span>');
+      const tip = `视觉：${c.vision === true ? '支持看图' : c.vision === false ? '纯文本（不支持图片）' : '未知'} · 推理：${c.reasoning ? '支持' : '否/未知'} · 结构化输出：${c.structuredOutput ? '支持' : '否/未知'}${c.maxOutput ? ' · 最大输出 ' + fmtTok(c.maxOutput) : ''}`;
+      return `<td title="${esc(tip)}">${base} ${tags.join('')}</td>`;
+    };
+    const rows = cands.slice(0, 128).map(c => `<tr class="${c.available ? '' : 'offg'}"><td>${c.rank ?? '-'}</td><td class="m">${esc(c.id)}${usesGoProxy(SNAP.goFree, c.id) ? ' <small title="127.0.0.1:1080">代理</small>' : ''}</td>${capCell(c)}<td class="n">${esc(c.score || '-')}</td><td class="n">${c.scoreParts ? `${c.scoreParts.B}/${c.scoreParts.F}/${c.scoreParts.C}/${c.scoreParts.H}` : '-'}</td><td>${esc(c.tierSource || '-')}</td><td class="n">${c.context ? fmtTok(c.context) : '-'}</td><td>${c.probeAt ? fmtClock(Date.parse(c.probeAt)) : '-'}</td><td class="n">${c.medianTtftMs !== null && c.medianTtftMs !== undefined ? c.medianTtftMs + 'ms' : '-'}</td><td>${c.training === true ? '是' : c.training === false ? '否' : '未知'}</td><td>${c.zdr === true ? '是' : c.zdr === false ? '否' : '未知'}</td><td>${c.limitedRegions ? '受限核对' : '否'}</td><td>${esc(c.reason || (c.coolLeftS > 0 ? `冷却 ${c.coolLeftS}s` : '可用'))}</td></tr>`).join('');
     return `<details class="gfp" data-gf-state="${esc(gfTop.state)}" data-gf-leader="${esc(gfTop.leader || '')}"><summary><span class="sk">Go 免费模型</span><span class="gfs ${esc(gfTop.state)}">${esc(gfStLbl)}</span><span>首选 <b>${esc(gfTop.leader || '无')}</b></span><span title="go-free">编码可用 <b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b></span><span title="go-free-chat">聊天 <b>${gfTop.chatEligibleCount}</b></span></summary><div class="gfmeta"><span>刷新 ${esc(refStr)}</span><span>训练 ${gfTop.allowTraining ? '已授权' : '禁用'}</span><span>今日探测 ${gfTop.probeUsed}/${gfTop.probeLimit}</span>${gfTop.workspaceRestrictions?.count ? `<span class="err">受限 ${gfTop.workspaceRestrictions.count} · 拒绝 ${gfTop.workspaceRestrictions.blocked403} · 限流 ${gfTop.workspaceRestrictions.cooling429}（${gfTop.workspaceRestrictions.minLeftS}s）</span>` : ''}<button type="button" id="gf_ref" class="act gfb"${gfTop.refreshing || !gfTop.enabled ? ' disabled' : ''}>同步并分类</button></div><div class="gftw">${rows ? `<table class="gft"><tr><th>#</th><th>模型</th><th>能力</th><th class="n">总分</th><th class="n">B/F/C/H</th><th>来源</th><th class="n">上下文</th><th>验证</th><th class="n">TTFT</th><th>训练</th><th>ZDR</th><th>地区</th><th>状态</th></tr>${rows}</table>` : `<div class="dim">暂无候选（${esc(gfTop.lastErrorCode || gfStLbl)}）</div>`}</div></details>`;
   })() : '';
+  const uhByName = new Map((d.upstreamHealth || []).map(x => [x.name, x]));
+  const downUps = (d.upstreamHealth || []).filter(x => x.state === 'down');
+  const upAlertHtml = downUps.map(x => {
+    const durS = x.since ? Math.max(0, Math.round((d.now - x.since) / 1000)) : 0;
+    const dur = durS >= 60 ? ` · ${Math.floor(durS / 60)}m` : '';
+    const tip = `上游 ${x.label}（${x.name}）不可达：${x.code}（${x.hint}）${x.checkedAt ? ' · 最近检测 ' + fmtClock(x.checkedAt) : ''} · 点击立即重新检测`;
+    return `<button type="button" class="rt-pill rt-up-err" data-up-down="${esc(x.name)}" title="${esc(tip)}"><i class="dot" aria-hidden="true"></i><b>${esc(x.label)} 不可达</b><span>${esc(x.code)}${x.hint ? ' · ' + esc(x.hint) : ''}${dur}</span></button>`;
+  }).join('');
   const overview = u.upstreams.map(({name,calls,queued,quotaErrors},i) => {
-    const keys = upstreams[i].pool.KEYS, isGo = !!go && name === go.name;
+    const keys = upstreams[i].pool.KEYS, isGo = !!go && name === go.name, uh = uhByName.get(name);
+    const uhTag = uh?.state === 'down' ? `<span class="up-st down" title="${esc(uh.hint)}">不可达 ${esc(uh.code)}</span>` : uh?.state === 'ok' && uh.rttMs !== null ? `<span class="un" title="最近一次轻量 TCP 探测延迟">${uh.rttMs}ms</span>` : '';
     const metaLabel = isGo ? '免费池' : name === FLASH_PROVIDER ? '策略' : '剩余额度';
     const metaHtml = name === FLASH_PROVIDER ? '<span class="qna">聊天末位 · 并发上限 1</span>'
       : !isGo ? '<span class="qna" title="该上游没有提供官方剩余额度接口">无官方数据</span>'
         : gfTop ? `<span class="qna">首选 <b>${esc(gfTop.leader || '无')}</b> · 编码 <b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b> · 聊天 <b>${gfTop.chatEligibleCount}</b></span>`
           : '<span class="qna">官方额度见上方实时条</span>';
-    return `<section class="up"><div class="uph">${upstreamBadge(name)}<span class="un" title="近 24h 成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${metaLabel}</span>${metaHtml}</div></section>`;
+    return `<section class="up"><div class="uph">${upstreamBadge(name)}${uhTag}<span class="un" title="近 24h 成功调用次数"><b>${fmtInt(calls)}</b> 次</span><span class="un" title="当前正在发往上游的请求数${queued ? `；另有 ${queued} 个在等本地并发槽` : ''}">并发 <b>${counts.upstreams[name] || 0}</b></span>${queued ? `<span class="un" title="达到本地并发上限（max_concurrent）后等待空位的请求数">排队 <b>${queued}</b></span>` : ''}<span class="un" title="这个上游的活动 key 数">key <b>${keys.length}</b></span><span class="un qerr" title="因额度 / 限额被上游拒绝的次数（含换 key 重试与回探）">限额错误 <b>${fmtInt(quotaErrors)}</b></span></div><div class="upq"><span class="qlabel">${metaLabel}</span>${metaHtml}</div></section>`;
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
   const forcedN = [...sessions.values()].filter(e => e.force && e.stats).length;   // 强制了模型的会话数（"会话"tab 里设的，2026-12-16f）
@@ -3091,7 +3260,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const nightActiveNow = SNAP.night.on && nightActive(d.now);
   const nightPill = SNAP.night.providers.length ? `<span class="rt-pill rt-night${nightActiveNow ? ' on' : ''}" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限；优先于会话分流和「强制模型」。在「设置」tab 里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActiveNow ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></span>` : '';
   const gfPill = gfTop ? `<button type="button" class="rt-pill rt-gf" data-gf-state="${esc(gfTop.state)}" data-gf-leader="${esc(gfTop.leader || '')}" title="点击展开 Go 免费模型候选表">免费池 <span class="gfs ${esc(gfTop.state)}">${esc(gfStLbl)}</span><b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b></button>` : '';
-  const rtStrip = `<div class="rt-strip"><div class="rt-seg rt-load"><span class="rt-badge"><i class="pulse"></i>实时</span><span class="rt-kv${d.inFlight ? ' hot' : ''}">在途 <b>${d.inFlight}</b></span><span class="rt-kv${d.queued ? ' warn' : ''}">排队 <b>${d.queued}</b></span>${actModels}</div><div class="rt-seg rt-conc${adLimited ? ' lim' : ''}">${adSummary}</div>${go ? `<div class="rt-seg rt-quota"><span class="qlabel">官方剩余额度</span>${goQuotaHtml}</div>` : ''}<div class="rt-seg rt-right"><span class="rt-pill${totalQuotaErr ? ' qerr' : ''}" title="近 24 小时所有上游限额错误总数">限额错 <b>${fmtInt(totalQuotaErr)}</b></span>${gfPill}${routePill}${nightPill}<button type="button" id="up_tog" class="rt-tog" aria-expanded="false" aria-controls="up_drawer" title="展开/收起各上游 24h 汇总、key 数、策略与 Go 免费模型明细"><span>上游详情</span><i class="chev" aria-hidden="true"></i></button></div></div>`;
+  const rtStrip = `<div class="rt-strip"><div class="rt-seg rt-load"><span class="rt-badge"><i class="pulse"></i>实时</span><span class="rt-kv${d.inFlight ? ' hot' : ''}">在途 <b>${d.inFlight}</b></span><span class="rt-kv${d.queued ? ' warn' : ''}">排队 <b>${d.queued}</b></span>${actModels}</div>${upAlertHtml}<div class="rt-seg rt-conc${adLimited ? ' lim' : ''}">${adSummary}</div>${go ? `<div class="rt-seg rt-quota"><span class="qlabel">官方剩余额度</span>${goQuotaHtml}</div>` : ''}<div class="rt-seg rt-right"><span class="rt-pill${totalQuotaErr ? ' qerr' : ''}" title="近 24 小时所有上游限额错误总数">限额错 <b>${fmtInt(totalQuotaErr)}</b></span>${gfPill}${routePill}${nightPill}<button type="button" id="up_tog" class="rt-tog" aria-expanded="false" aria-controls="up_drawer" title="展开/收起各上游 24h 汇总、key 数、策略与 Go 免费模型明细"><span>上游详情</span><i class="chev" aria-hidden="true"></i></button></div></div>`;
   const upDrawer = `<div id="up_drawer" class="up-drawer" hidden><div class="live">${overview}</div>${gfHtml}</div>`;
   const gRows = d.groups.map(g => {
     const bad = g.keys.filter(k => !k.usable), okN = g.keys.length - bad.length, paused = g.weight === 0;   // 状态一栏只写不可用的 key，省地方；权重 0 标明已暂停
@@ -3768,6 +3937,17 @@ const PAGE_JS = String.raw`<script>
     if (tog) { upOpen = !upOpen; applyDrawer(); return; }
     var gfpBtn = e.target.closest('.rt-gf');
     if (gfpBtn) { upOpen = true; gfpOpen = true; applyDrawer(); var gfEl = head.querySelector('.gfp'); if (gfEl) gfEl.scrollIntoView({ block: 'nearest' }); return; }
+    var upErrBtn = e.target.closest('.rt-up-err');
+    if (upErrBtn) {
+      e.preventDefault(); e.stopPropagation();
+      upErrBtn.disabled = true;
+      post('?upstream_check=1', {}).then(function (j) {
+        var downs = (j.upstreams || []).filter(function (x) { return x.state === 'down'; });
+        toast(downs.length ? '仍不可达：' + downs.map(function (x) { return x.label + ' ' + x.code; }).join('、') : '上游已恢复连通', downs.length > 0);
+        load();
+      }).catch(function (er) { upErrBtn.disabled = false; toast('检测失败：' + er.message, true); });
+      return;
+    }
     var b = e.target.closest('#gf_ref');
     if (!b) return;
     e.preventDefault(); e.stopPropagation();
@@ -3838,6 +4018,12 @@ h1{font-size:14px;margin:0;letter-spacing:.2px;display:inline-flex;align-items:c
 .rt-pill.ov{background:rgba(94,234,212,.09);border-color:rgba(94,234,212,.32);color:var(--accent)}
 .rt-pill.qerr b{color:var(--fb)}
 .rt-pill.rt-night.on{background:rgba(196,181,253,.12);border-color:rgba(196,181,253,.4);color:var(--up2)}
+.rt-pill.rt-up-err{background:rgba(255,95,86,.18);border-color:rgba(255,143,134,.75);color:var(--er);font-weight:500}
+.rt-pill.rt-up-err b{color:#ffd2ce}
+.rt-pill.rt-up-err .dot{width:7px;height:7px;border-radius:50%;background:#ff5f56;box-shadow:0 0 0 3px rgba(255,95,86,.25);flex:0 0 auto;animation:upPulse 1.6s ease-in-out infinite}
+.rt-pill.rt-up-err:hover{background:rgba(255,95,86,.28);border-color:var(--er);color:#ffe4e1}
+.up-st.down{padding:1px 6px;border-radius:999px;background:var(--erbg);border:1px solid rgba(255,143,134,.55);color:var(--er);font-size:11px;font-weight:600}
+@keyframes upPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.85)}}
 .rt-pill .sk{flex:0 0 auto;color:var(--dim)}.rt-pill .sv{color:var(--dim)}.rt-pill .sv b{color:var(--accent)}
 button.rt-pill{font-family:inherit;cursor:pointer;transition:border-color .15s,color .15s}button.rt-pill:hover{border-color:var(--accent);color:var(--fg)}
 .rt-tog{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border:1px solid var(--line2);border-radius:999px;background:var(--card);color:var(--fg);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap;transition:border-color .15s,color .15s,background .15s}
@@ -3996,6 +4182,8 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .gftw{overflow-x:auto;margin-top:4px;max-height:36vh;overscroll-behavior:contain}
 .gft{width:100%;border-collapse:collapse;font-size:11px}.gft th,.gft td{padding:2px 5px;border-bottom:1px solid var(--line)}
 .gft th{position:sticky;top:0;background:var(--card2)}.gft tr.offg td{opacity:.65}
+.gfc{display:inline-block;margin-left:3px;padding:0 4px;border-radius:3px;border:1px solid var(--line);color:var(--dim);font-size:10px;line-height:14px;white-space:nowrap}
+.gfc.on{border-color:#2a7f62;color:#3dd6a5;background:#102920}
 .gfp summary .sk{flex-basis:auto;white-space:nowrap}
 .gfp summary:before{content:"";width:6px;height:6px;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 .gfp[open] summary:before{transform:rotate(45deg)}
@@ -4106,10 +4294,10 @@ ${PAGE_JS}
 const WWW_AUTH = { 'www-authenticate': 'Basic realm="relay-retry-proxy", charset="UTF-8"' };
 function serveAdmin(req, res) {
   const url = req.url, get = req.method === 'GET', post = req.method === 'POST';
-  const matches = [...url.matchAll(/[?&](force|note|priority|settings|save|reset|go_free_refresh)=1(?:&|$)/g)];
+  const matches = [...url.matchAll(/[?&](force|note|priority|settings|save|reset|go_free_refresh|upstream_check)=1(?:&|$)/g)];
   if (post && matches.length > 1) return replyJson(res, 400, { ok: false, error: '不能同时指定多个写动作' });
   const kind = matches[0]?.[1];
-  const known = (url === '/__relay_proxy_health' && get) || (/^\/__relay_proxy_recent(\?.*)?$/.test(url) && (get || (post && kind)));   // 写操作只认 POST，而且要带 ?force|note|settings|save|reset|go_free_refresh=1
+  const known = (url === '/__relay_proxy_health' && get) || (/^\/__relay_proxy_recent(\?.*)?$/.test(url) && (get || (post && kind)));   // 写操作只认 POST，而且要带 ?force|note|settings|save|reset|go_free_refresh|upstream_check=1
   if (!known) return replyJson(res, 404, { ok: false, error: '没有这个管理路径（管理端点一律不转发）' });
   if (!RECENT_USER || !RECENT_HASH) return replyJson(res, 403, { ok: false, error: '管理端点没有配置口令（relay-proxy.config.json 里的 recent_page_user / recent_page_pass_sha256），已关闭' });
   if (!adminAllowed(req)) {
@@ -4126,7 +4314,7 @@ function serveHealth(req, res) {                          // 健康检查：进�
     keyPool: { file: SNAP.raw.key_pool_file || null, groupWeights: pool.GROUP_WEIGHTS, groupNotes: pool.GROUP_NOTES, keys: pool.keysOpenNow(), allowCount: pool.allow.length, pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000, sticky: SNAP.KEY_PICK === 'sticky' ? pool.holds() : {} },
     persist: persistInfo(), pid: process.pid, started: START.toISOString(),
     // 2026-12-17 起：跨模型策略、规则表、会话上限、资源预算、attempt 汇总、配置文件的热加载状态、能力注册表
-    policy: SNAP.policy, routing: routingInfo(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, adaptiveQueueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), adaptiveConcurrencyBoost: SNAP.CONC_BOOST, concurrentOverflowFallback: SNAP.CONC_OVERFLOW, concurrentOverflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN, limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
+    policy: SNAP.policy, routing: routingInfo(), upstreamHealth: upstreamHealthList(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, adaptiveQueueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), adaptiveConcurrencyBoost: SNAP.CONC_BOOST, concurrentOverflowFallback: SNAP.CONC_OVERFLOW, concurrentOverflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN, limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
   res.end(JSON.stringify(body));
 }
@@ -4279,7 +4467,13 @@ async function saveSettingsNow(p) {
 }
 // 查询页面上的写操作：POST /__relay_proxy_recent?force=1（强制模型）| ?note=1（会话备注）| ?priority=1（并发优先级）| ?settings=1（设置）| ?save=1（立刻存一份）| ?reset=1（清空熔断）。返回 true = 已经回应
 function serveWrite(req, res) {
-  const kind = (/[?&](force|note|priority|settings|save|reset|go_free_refresh)=1(?:&|$)/.exec(req.url) || [])[1];
+  const kind = (/[?&](force|note|priority|settings|save|reset|go_free_refresh|upstream_check)=1(?:&|$)/.exec(req.url) || [])[1];
+  if (kind === 'upstream_check') {
+    return serveJsonPost(req, res, 4096, (o, answer) => {
+      if (!isObj(o) || Object.keys(o).length > 0) return answer(400, { ok: false, error: '请求体必须是空 JSON 对象 {}' });
+      probeUpstreams({ force: true }).then(list => answer(200, { ok: true, upstreams: list }), e => answer(500, { ok: false, error: '探测失败：' + e.message }));
+    });
+  }
   if (kind === 'go_free_refresh') {
     return serveJsonPost(req, res, 4096, (o, answer) => {
       if (!isObj(o) || Object.keys(o).length > 0) return answer(400, { ok: false, error: '请求体必须是空 JSON 对象 {}' });

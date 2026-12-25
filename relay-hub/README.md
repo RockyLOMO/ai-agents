@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-24f`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,40 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-25a 上游不可达监测与实时区红色告警
+
+- **起因（2026-12-25 10:06 线上排查）**：AnZhi-PC 切到 `Cowell_Lobby_Guest` 且 Cisco AnyConnect VPN 断开时，请求 `new-api.gaojihealth.cn` 触发 `HTTP 502 relay-retry-proxy upstream error: ENOTFOUND`，看板页面无显眼提醒。
+- **改了什么（仅改 `relay-retry-proxy.mjs`，9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - **被动即时告警 + 60s TCP 连通性探针**：维护 `upstreamHealth` 状态表（经 `recentData()` 与 `/__relay_proxy_health` 透出）；流量成功/失败即时更新，同时启动 1500ms 后每 60s 主动 TCP 探测一次（非强制探测首次失败后 800ms 复核，避免抖动误报；单飞合并并发探测）；夜间窗口跳过 `new-api` 主动探测。
+  - **502 文案与手动重测接口**：502 错误信息与 `tr.errMsg` 附加原因排查提示（如 DNS 解析失败/连接被拒绝/超时）；新增 `POST /__relay_proxy_recent?upstream_check=1`（需 Basic Auth、`application/json`、`{}`）。
+  - **看板实时条红色告警**：`.rt-strip` 在任意上游 `state === 'down'` 时渲染红色脉冲胶囊按钮 `.rt-pill.rt-up-err`（含上游名、错误码、排查提示与持续分钟数），点击触发 `POST ?upstream_check=1` 立即重测；`#up_drawer` 卡片同步显示 `不可达 <code>` 或探测 RTT（`<rttMs>ms`）。
+- **版本 / 快照**：`BUILD = '2026-12-25a'`，入口 SHA-256 前 16 位 `D21650BF9D2FB8B8`，快照 `builds\relay-retry-proxy.2026-12-25a\`（2026-12-25 11:13:52 已发布上线）。
+
+## 2026-12-24i 识别 `kimi-k3.2-flash` 403/429 `"Concurrency limit triggered: ..."` 并发限流走重试
+
+- **起因（2026-12-24 23:25–23:30 线上日志）**：`new-api` / `kimi-k3.2-flash` 返回 HTTP `403` `{"error":{"type":"<nil>","message":"Concurrency limit triggered: Potential API key leakage or unauthorized service distribution has been detected. Access is currently restricted. To appeal or resolve this issue, please contact code@***.ai. ..."}}`。原 `RE.concurrent` 为 `/concurrent/i`，未匹配 `Concurrency`，导致按 `403-其他(透传)` 直接交回客户端而未走重试。
+- **改了什么（保持 9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - `core/provider-adapter.mjs`：`RE.concurrent` 与 `RE.concLimit` 统一覆盖 `concurrent` / `concurrency`（如 `"Concurrency limit triggered: ..."`）及中文并发限流文案；原有 403 链路（跨中转分组快切、动态并发队列、退避耗尽归一 429、`forwardPlain`）自动复用，不冷却 key、不记额度。无并发关键词的通用 403 限制文案仍返回 `pass`。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24i'`。
+- **版本 / 快照**：`BUILD = '2026-12-24i'`，入口 SHA-256 前 16 位 `5421F52E102BDA82`，`core/provider-adapter.mjs` SHA-256 前 16 位 `3FFF82CB852A38A9`，快照 `builds\relay-retry-proxy.2026-12-24i\`。
+
+## 2026-12-24h Go 免费模型能力展示 + 不兼容子原因透传 + `go-free` 兜底链起点
+
+- **改了什么（保持 9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - `core/go-free-pool.mjs`：`summary({ detail: true }).candidates[]` 透出 `vision` / `reasoning` / `structuredOutput` / `maxOutput`；`buildFreeSegment` 的 `400 go-free-incompatible` 透传具体子原因 `detail`（如 `vision` / `context` / `output`）及可读文案。
+  - `core/config-store.mjs`：允许 `go-free` 作为 `fallbacks` 兜底链起点（`go-free-chat` 仍仅允许直接调用）。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24h'`；看板 Go 免费模型表「能力」列显示 `看图` / `纯文本` / `看图?`、`思考`、`结构化` 标签（悬停看最大输出）；`buildGoReply` 将子原因写入 `tr.reason` / `tr.err`（响应头 `x-relay-proxy-reject` 保持精确 `go-free-incompatible`）；`go-free` 不可用/不兼容或免费候选全部失败时自动按 `fallbacks["go-free"]`（如 `["MiniMax-M3.1-Flash"]`）转入兜底模型。
+- **版本 / 快照**：`BUILD = '2026-12-24h'`，入口 SHA-256 前 16 位 `06FD5BDA14B2CB95`，快照 `builds\relay-retry-proxy.2026-12-24h\`。
+
+## 2026-12-24g 修复 Go 免费池探针连锁死锁 + 单线程 1s 完成间隔 + 探针日志 + 候选排序
+
+- **起因（2026-12-24 15:12–16:00 线上复盘）**：目录中 `iceman-contributor-free` 排在 `beam-contributor` 前面，上游返回 HTTP `429`（`retry-after: 7`、`The inference service is overloaded. Please try again later.`）；`classifyGoFailure` 未匹配该文案，保守归入工作区级 `go-account-429` 并锁工作区 7s，导致紧随其后的 `beam-contributor` 被 `_probeAllowed` 跳过，且 `probe_on_change` 下手动点「同步并分类」每次仍先探 `iceman` 而重复死锁；此外旧间隔从探针开始时刻起算且未覆盖目录 GET 后。
+- **改了什么（保持 9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - `core/provider-adapter.mjs`：`GO_MODEL_429_RE` 增补匹配 OpenCode 429 `"The inference service is overloaded. Please try again later."`（及 `temporarily overloaded`），保留全部 `!wide && !unknown && !ambiguous` 保护（工作区头、配额词、HTML、截断仍停链）。
+  - `core/go-free-pool.mjs`：`PROBE_SPACING_MS` 改为 `1000` 并抽取 `_waitOpenCodeSpacing()`，从目录 GET 完成与每次探针完成时刻起严格单线程串行间隔 ≥ 1s；`probe_on_change` 下优先探 `unverified` 再探曾失败项，瞬时失败（`go-model-429`/`go-account-429`/`go-model-503`/`delivery-unknown`/`timeout`/`transport-error`）满 `refresh_minutes` 允许定时重试（永久失败仍不自动重试）；若因未知工作区 429 跳过剩余 `unverified`，按冷却到期 + 1s 自动安排短补探；探针通过 / 失败输出脱敏单行日志（含 HTTP 状态、原因、`retryAfter` 与截断错误文案）；看板 `unavailable` 排序将免费候选排在 `paid` / `non-chat` 前面。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24g'`，`refreshQuotas` 多 key 查询之间串行间隔 1s。
+- **版本 / 快照**：`BUILD = '2026-12-24g'`，入口 SHA-256 前 16 位 `30E583E6C3B09ED1`，快照 `builds\relay-retry-proxy.2026-12-24g\`。
 
 ## 2026-12-24f 看板精简美化：实时监控条 + 上游详情抽屉 + 设置改为 tab + 会话单行 + 手机端适配
 

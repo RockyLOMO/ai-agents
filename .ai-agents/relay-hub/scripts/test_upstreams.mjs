@@ -139,7 +139,54 @@ try {
     else assert.match(id,/^[0-9a-f-]{36}$/);
   }
   assert.ok(requests.filter(r=>r.name==='main').every(r=>!r.headers['x-opencode-session']));
-  console.log("PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI; cooling key = remembered error + Retry-After with zero upstream hits (no forced probe)");
+
+  // 2026-12-25a：上游连通性监测（POST ?upstream_check=1、被动即时告警、实时区红色提醒、恢复清除、夜间跳过 new-api）
+  const unauthChk = await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json', authorization: '' }, body: '{}' });
+  assert.equal(unauthChk.status, 401);
+  assert.equal((await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status, 415);
+  assert.equal((await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"x":1}' })).status, 400);
+  const chkOk = await (await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+  assert.equal(chkOk.ok, true);
+  assert.ok(chkOk.upstreams.every(u => u.state === 'ok' && u.ok === true && Number.isInteger(u.rttMs)));
+  assert.ok(!(await (await fetch(base + page)).text()).includes('data-up-down='));
+  const healthOk = await (await fetch(base + '/__relay_proxy_health')).json();
+  assert.ok(Array.isArray(healthOk.upstreamHealth) && healthOk.upstreamHealth.some(u => u.name === 'new-api' && u.state === 'ok'));
+
+  // 模拟 main 上游不可达（停掉监听）→ 立即探测变 down，实时条出现红色告警胶囊；夜间开启时跳过 new-api 探测
+  const mainPort = main.address().port;
+  main.closeAllConnections();
+  await new Promise(r => main.close(r));
+  const chkDown = await (await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+  const mainDown = chkDown.upstreams.find(u => u.name === 'new-api');
+  assert.equal(mainDown.state, 'down');
+  assert.equal(mainDown.code, 'ECONNREFUSED');
+  assert.ok(mainDown.hint.length > 0);
+  const downHtml = await (await fetch(base + page)).text();
+  assert.ok(downHtml.includes('class="rt-pill rt-up-err" data-up-down="new-api"'));
+  assert.ok(downHtml.includes('New API 不可达'));
+  assert.ok(downHtml.includes('ECONNREFUSED'));
+
+  // 恢复 main 上游后再次探测 → 恢复 ok 且红色告警胶囊消失
+  const main2 = http.createServer(async (req, res) => { req.resume(); res.end('{"ok":true}'); }).listen(mainPort, '127.0.0.1');
+  await once(main2, 'listening');
+  try {
+    const chkRec = await (await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+    assert.equal(chkRec.upstreams.find(u => u.name === 'new-api').state, 'ok');
+    assert.ok(!(await (await fetch(base + page)).text()).includes('data-up-down='));
+    // 夜间全天窗口下，POST ?upstream_check=1 必须跳过 new-api（即便停掉也不会发起 TCP 连接把状态改回 down）
+    main2.closeAllConnections();
+    await new Promise(r => main2.close(r));
+    write('relay-proxy.config.json', { upstream: 'http://127.0.0.1:' + mainPort, port, max_concurrent: 2, night_opencode_enabled: true, night_opencode_from: '00:00', night_opencode_to: '00:00', retry_waits_ms: [20],
+      key_pool_file: path.join(dir, 'keys.json'),
+      model_upstreams: { opencode: { base_url: url(go) + '/inference/go/anthropic/', models: [flash], token_file: path.join(dir, 'mock.token') } }, ...adminConfig() });
+    await wait(async () => (await (await fetch(base + '/__relay_proxy_health')).json()).night.active === true);
+    const chkNight = await (await fetch(base + page + '?upstream_check=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
+    assert.equal(chkNight.upstreams.find(u => u.name === 'new-api').state, 'ok');
+    assert.equal(chkNight.upstreams.find(u => u.name === 'opencode').state, 'ok');
+  } finally {
+    try { main2.close(); main2.closeAllConnections(); } catch { /* already closed */ }
+  }
+  console.log("PASS dual upstream, auth, stream, replay, isolation, live counters, cancel, UI, upstreamHealth alert + night skip; cooling key = remembered error + Retry-After with zero upstream hits (no forced probe)");
 } finally {
   child.kill(); main.close();go.close();main.closeAllConnections();go.closeAllConnections();
 }

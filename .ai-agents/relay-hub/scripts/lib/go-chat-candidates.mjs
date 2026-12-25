@@ -96,4 +96,189 @@ export async function runGoChatCandidates(t) {
     pool.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+  await testGoProbeHardening(t);
+}
+
+async function testGoProbeHardening(t) {
+  const SPACING = 40;
+  // (a) Single-threaded >= spacing after catalog GET completion and after probe completion
+  {
+    let now = Date.UTC(2026, 11, 24, 8, 0, 0);
+    const stateDir = tempRoot('go-probe-spacing');
+    const key = { id: 'k', key: 'local-test', group: 'a', account: 'ws' };
+    const cfg = { ...GO_FREE_DEFAULTS, enabled: true, probe_on_change: true, probe_daily_limit: 20, refresh_minutes: 60 };
+    const events = [];
+    let inflight = 0, peak = 0;
+    const sleeps = [];
+    const pool = new GoFreePool({
+      getGoEndpoint: () => ({ url: new URL('https://mock.invalid') }),
+      getPool: () => ({ KEYS: [key], groupWeight: () => 1 }),
+      getConfig: () => cfg,
+      stateDir,
+      now: () => now,
+      probeSpacingMs: SPACING,
+      transport: {
+        async sleep(ms) { sleeps.push(ms); now += ms; },
+        async requestSmall() {
+          peak = Math.max(peak, ++inflight);
+          events.push({ kind: 'cat-start', at: now });
+          now += 15;
+          events.push({ kind: 'cat-end', at: now });
+          inflight--;
+          return { status: 200, text: JSON.stringify({ object: 'list', data: [publicFree('m-a-free'), publicFree('m-b-free')] }) };
+        },
+        async send(_go, opts) {
+          if (!opts.admitted()) throw Error('unexpected probe rejection');
+          opts.onCreated();
+          const body = JSON.parse(opts.body);
+          peak = Math.max(peak, ++inflight);
+          events.push({ kind: 'probe-start', model: body.model, at: now });
+          now += 30;
+          events.push({ kind: 'probe-end', model: body.model, at: now });
+          inflight--;
+          return { res: Object.assign(Readable.from([Buffer.from(probeSse())]), { statusCode: 200 }) };
+        },
+      },
+    });
+    try {
+      pool.started = true;
+      await pool.refreshCatalog();
+      t.eq(peak, 1, '24g 探针与目录严格单线程串行');
+      const catEnd = events.find(e => e.kind === 'cat-end').at;
+      const p1Start = events.find(e => e.kind === 'probe-start' && e.model === 'm-a-free').at;
+      const p1End = events.find(e => e.kind === 'probe-end' && e.model === 'm-a-free').at;
+      const p2Start = events.find(e => e.kind === 'probe-start' && e.model === 'm-b-free').at;
+      t.ok(p1Start - catEnd >= SPACING, `24g 目录结束后至少间隔 ${SPACING}ms 才发首个探针 (${p1Start - catEnd})`);
+      t.ok(p2Start - p1End >= SPACING, `24g 首个探针完成后至少间隔 ${SPACING}ms 才发下一个 (${p2Start - p1End})`);
+      t.eq(sleeps, [SPACING, SPACING], '24g 目录后与探针完成后各 sleep 一次');
+    } finally {
+      pool.stop();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // (b) OpenCode overload 429 isolation + candidate table sorting (free candidates before non-chat/paid)
+  {
+    let now = Date.UTC(2026, 11, 24, 8, 10, 0);
+    const stateDir = tempRoot('go-probe-overload');
+    const key = { id: 'k', key: 'local-test', group: 'a', account: 'ws' };
+    const cfg = { ...GO_FREE_DEFAULTS, enabled: true, probe_on_change: true, probe_daily_limit: 20, refresh_minutes: 60 };
+    const logs = [];
+    const nonChat = { ...publicFree('aa-embed'), type: 'embedding' };
+    const paid = publicFree('aa-paid');
+    paid.cost.text.input.price = 1;
+    const data = [nonChat, paid, publicFree('iceman-like-free'), publicFree('beam-like-free')];
+    const pool = new GoFreePool({
+      getGoEndpoint: () => ({ url: new URL('https://mock.invalid') }),
+      getPool: () => ({ KEYS: [key], groupWeight: () => 1 }),
+      getConfig: () => cfg,
+      stateDir,
+      now: () => now,
+      log: m => logs.push(m),
+      probeSpacingMs: 0,
+      transport: {
+        async requestSmall() { return { status: 200, text: JSON.stringify({ object: 'list', data }) }; },
+        async readAll(res) { return res._raw || Buffer.alloc(0); },
+        decodeBody(_h, b) { return { body: b, decoded: true }; },
+        async send(_go, opts) {
+          if (!opts.admitted()) throw Error('unexpected probe rejection');
+          opts.onCreated();
+          const body = JSON.parse(opts.body);
+          if (body.model === 'iceman-like-free') {
+            return {
+              res: {
+                statusCode: 429,
+                headers: { 'content-type': 'application/json', 'retry-after': '7' },
+                complete: true,
+                _raw: Buffer.from(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'The inference service is overloaded. Please try again later.' } })),
+              },
+            };
+          }
+          return { res: Object.assign(Readable.from([Buffer.from(probeSse())]), { statusCode: 200 }) };
+        },
+      },
+    });
+    try {
+      pool.started = true;
+      await pool.refreshCatalog();
+      const s = pool.summary({ detail: true });
+      t.eq([s.eligibleCount, s.pools['go-free'], s.workspaceRestrictions.count], [1, ['beam-like-free'], 0], '24g iceman 过载 429 不锁工作区，beam 正常入池');
+      t.eq(s.candidates.slice(0, 4).map(c => c.id), ['beam-like-free', 'iceman-like-free', 'aa-embed', 'aa-paid'], '24g 免费候选（可用与失败）排在 non-chat/paid 前面');
+      t.eq(s.candidates[1].reason, 'probe-failed:go-model-429', '24g iceman 标记为 go-model-429');
+      t.ok(logs.some(l => l.includes('探针失败 iceman-like-free') && l.includes('HTTP 429') && l.includes('overloaded')), '24g 探针失败输出脱敏诊断日志');
+      t.ok(logs.some(l => l.includes('探针通过 beam-like-free')), '24g 探针通过输出日志');
+    } finally {
+      pool.stop();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  // (c) Unverified-first ordering + workspace 429 short follow-up + (d) transient vs permanent hourly retry
+  {
+    let now = Date.UTC(2026, 11, 24, 8, 20, 0);
+    const stateDir = tempRoot('go-probe-followup');
+    const key = { id: 'k', key: 'local-test', group: 'a', account: 'ws' };
+    const cfg = { ...GO_FREE_DEFAULTS, enabled: true, probe_on_change: true, probe_daily_limit: 20, refresh_minutes: 60 };
+    const data = [publicFree('m-unrec-free'), publicFree('m-beam-free'), publicFree('m-perm-free')];
+    const probeSeq = [];
+    let unrecMode = 'ws429';
+    let permMode = '400';
+    const pool = new GoFreePool({
+      getGoEndpoint: () => ({ url: new URL('https://mock.invalid') }),
+      getPool: () => ({ KEYS: [key], groupWeight: () => 1 }),
+      getConfig: () => cfg,
+      stateDir,
+      now: () => now,
+      probeSpacingMs: 0,
+      transport: {
+        async requestSmall() { return { status: 200, text: JSON.stringify({ object: 'list', data }) }; },
+        async readAll(res) { return res._raw || Buffer.alloc(0); },
+        decodeBody(_h, b) { return { body: b, decoded: true }; },
+        async send(_go, opts) {
+          if (!opts.admitted()) throw Error('unexpected probe rejection');
+          opts.onCreated();
+          const body = JSON.parse(opts.body);
+          probeSeq.push(body.model);
+          if (body.model === 'm-unrec-free' && unrecMode === 'ws429') {
+            return { res: { statusCode: 429, headers: { 'retry-after': '5' }, complete: true, _raw: Buffer.from('too many requests') } };
+          }
+          if (body.model === 'm-perm-free' && permMode === '400') {
+            return { res: { statusCode: 400, headers: { 'content-type': 'application/json' }, complete: true, _raw: Buffer.from('{"error":{"message":"bad request"}}') } };
+          }
+          return { res: Object.assign(Readable.from([Buffer.from(probeSse())]), { statusCode: 200 }) };
+        },
+      },
+    });
+    try {
+      pool.started = true;
+      await pool.refreshCatalog();
+      t.eq(probeSeq, ['m-unrec-free'], '24g 未识别 429 触发工作区冷却跳过剩余候选');
+      const followDelay = pool.nextRefreshAt - now;
+      t.ok(followDelay > 0 && followDelay <= 10000, `24g 有 unverified 且处工作区 429 时缩短下次刷新间隔 (${followDelay}ms)`);
+
+      // Advance past 5s workspace cooldown -> timer refresh probes ONLY unverified (m-beam-free, m-perm-free), NOT failed m-unrec-free
+      probeSeq.length = 0;
+      now += 6500;
+      await pool.refreshCatalog({ reason: 'timer' });
+      t.eq(probeSeq, ['m-beam-free', 'm-perm-free'], '24g 短补探仅探未验证模型，不重探刚失败的 m-unrec-free');
+      t.eq(pool.summary().pools['go-free'], ['m-beam-free'], '24g m-beam-free 成功入池');
+
+      // Manual refresh with a new unverified model at the end of catalog probes unverified FIRST, then failed items
+      data.splice(0, data.length, publicFree('m-beam-free'), publicFree('m-perm-free'), publicFree('m-unrec-free'), publicFree('m-new-free'));
+      probeSeq.length = 0;
+      await pool.refreshCatalog({ reason: 'manual' });
+      t.eq(probeSeq, ['m-new-free', 'm-perm-free', 'm-unrec-free'], '24g 手动刷新优先探 unverified 的 m-new-free，随后重探已失败项');
+
+      // After 60 minutes, timer refresh retries transient go-account-429 (m-unrec-free) but NOT permanent go-client-400 (m-perm-free)
+      unrecMode = 'ok';
+      probeSeq.length = 0;
+      now += 60 * 60e3;
+      await pool.refreshCatalog({ reason: 'timer' });
+      t.eq(probeSeq, ['m-unrec-free'], '24g 满 refresh_minutes 定时重试瞬时 429，不自动重试永久 400');
+      t.eq(pool.summary().pools['go-free'].sort(), ['m-beam-free', 'm-new-free', 'm-unrec-free'], '24g m-unrec-free 恢复后入池');
+    } finally {
+      pool.stop();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
 }

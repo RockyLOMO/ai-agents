@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { writeFileAtomic, isFreeAlias, GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig } from './config-store.mjs';
 import { canon, validateSwitch, estimateContext, historyNeeds } from './model-router.mjs';
-import { sseDecoder, classifyGoFailure } from './provider-adapter.mjs';
+import { sseDecoder, classifyGoFailure, quotaMsg } from './provider-adapter.mjs';
 
 export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
 export const GO_PROVIDER = 'opencode';
@@ -22,7 +22,14 @@ export const PROBE_MAX_BYTES = 128 * 1024;
 export const PROBE_TIMEOUT_MS = 20000;
 export const PROBE_TTFT_TIMEOUT_MS = 12000;
 export const PROBE_TTL_MS = 24 * 3600e3;
-export const PROBE_SPACING_MS = 2000;
+export const PROBE_SPACING_MS = 1000;
+const TRANSIENT_PROBE_FAIL_RE = /^(?:go-model-429|go-account-429|go-model-503|delivery-unknown|timeout|transport-error)$/;
+const unavailBucket = r => {
+  const s = String(r || '');
+  if (s === 'paid' || s === 'subscription-usage' || s === 'non-chat' || s === 'non-text-output') return 2;
+  if (s === 'unverified' || s.startsWith('probe-failed:') || s === 'expired' || s === 'denied' || s === 'conflict' || s === 'region-blocked' || s.startsWith('training-') || s.startsWith('state-') || s === 'known-limit') return 0;
+  return 1;
+};
 export const MANUAL_REFRESH_COOLDOWN_MS = 60000;
 export const HEALTH_WINDOW_MS = 24 * 3600e3;
 export const HEALTH_SAMPLES_MAX = 8;
@@ -1345,7 +1352,7 @@ export class GoFreePool {
       ranked.push(modelEntry);
     }
     ranked.sort(compareRanked);
-    unavailList.sort((a, b) => String(a.reason || '').localeCompare(String(b.reason || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    unavailList.sort((a, b) => unavailBucket(a.reason) - unavailBucket(b.reason) || String(a.reason || '').localeCompare(String(b.reason || '')) || String(a.id || '').localeCompare(String(b.id || '')));
     const prevLeader = this.snapshot.leader;
     const prevState = this.snapshot.state;
     const newLeader = ranked[0]?.id || null;
@@ -1459,6 +1466,15 @@ export class GoFreePool {
     return { records, unavailable, freeIds, paidIds, staticCollisionIds, catalogAt: now, gen: genAt };
   }
 
+  async _waitOpenCodeSpacing(signal) {
+    if (!(this.probeSpacingMs > 0) || !this.lastProbeAt) return;
+    const elapsed = this.now() - this.lastProbeAt;
+    if (elapsed >= this.probeSpacingMs) return;
+    const waitMs = this.probeSpacingMs - elapsed;
+    if (this.transport?.sleep) await this.transport.sleep(waitMs, signal);
+    else await new Promise(r => setTimeout(r, waitMs));
+  }
+
   async refreshCatalog({ reason = 'timer' } = {}) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     if (!cfg.enabled || this.stopped) return { ok: false, reason: 'disabled' };
@@ -1483,6 +1499,8 @@ export class GoFreePool {
       let minRetryAfterMs = 0;
       for (const k of keys) {
         if (isStale()) return { ok: false, stale: true };
+        await this._waitOpenCodeSpacing(ac.signal);
+        if (isStale()) return { ok: false, stale: true };
         const genAt = this._keyGen(k.id);
         const wsGenAtStart = this.wsGen;
         const now = this.now();
@@ -1498,6 +1516,7 @@ export class GoFreePool {
           truncate: false,
           detailed: true,
         });
+        if (res && !res.blocked) this.lastProbeAt = this.now();
         if (isStale()) return { ok: false, stale: true };
         if (this._keyGen(k.id) !== genAt) continue; // 期间被撤权 / key 变换：旧 GET 不能恢复资格
         if (!res || res.error || res.blocked) {
@@ -1592,10 +1611,30 @@ export class GoFreePool {
           const pending = [];
           for (const [km, rec] of this.snapshot.byKeyModel) {
             const p = this.probeCache.get(km);
-            if (!p || p.metaSig !== rec.metaSig || p.eligGen !== rec.eligGen || (!p.ok && reason === 'manual')) pending.push(rec);
+            const staleProbe = !p || p.metaSig !== rec.metaSig || p.eligGen !== rec.eligGen;
+            const retryFailed = !!p && !p.ok && (reason === 'manual'
+              || (TRANSIENT_PROBE_FAIL_RE.test(p.reason || '') && (now2 - (p.probeAt || 0)) >= cfg.refresh_minutes * MIN));
+            if (staleProbe || retryFailed) pending.push({ rec, prio: staleProbe ? 0 : 1 });
           }
-          if (pending.length) await this.classifyChanges(pending, myConfigEpoch, myKeyEpoch, ac.signal);
+          if (pending.length) {
+            pending.sort((a, b) => a.prio - b.prio);
+            await this.classifyChanges(pending.map(x => x.rec), myConfigEpoch, myKeyEpoch, ac.signal);
+          }
         } else await this._runProbeRound(myConfigEpoch, myKeyEpoch, ac.signal);
+        if (!isStale() && !this.stateCorrupt && this.probeUsed < cfg.probe_daily_limit) {
+          const checkNow = this.now();
+          let wsRetryMs = Infinity;
+          for (const [km, rec] of this.snapshot.byKeyModel) {
+            if (this.probeCache.has(km) || this.keyBlocked.has(rec.keyId)) continue;
+            const keyObj = keys.find(k => k.id === rec.keyId);
+            if (!keyObj) continue;
+            const ws = this._getActiveWsLimit(keyObj, checkNow)?.entry;
+            if (ws?.kind === '429' && ws.untilMs > checkNow) {
+              wsRetryMs = Math.min(wsRetryMs, Math.max(2000, ws.untilMs - checkNow + 1000));
+            }
+          }
+          if (Number.isFinite(wsRetryMs)) nextDelayMs = Math.min(nextDelayMs, wsRetryMs);
+        }
         if (!isStale() && !saved) {
           const hasPending = [...this.knownFreeIds].some(id => !this.persistedFreeIds.has(id));
           if (hasPending) nextDelayMs = Math.min(nextDelayMs, MIN);
@@ -1770,10 +1809,7 @@ export class GoFreePool {
     this._syncUtcDay(now0);
     if (this.probeUsed >= cfg.probe_daily_limit) return false;
 
-    const sinceLast = this.lastProbeAt ? now0 - this.lastProbeAt : Infinity;
-    if (this.probeSpacingMs > 0 && sinceLast < this.probeSpacingMs) {
-      await this.transport.sleep(this.probeSpacingMs - sinceLast, signal);
-    }
+    await this._waitOpenCodeSpacing(signal);
     if (!valid()) return false;
     // 先持久化预占。并发撤权、排队或压缩期间未发出的探针必须归还预算。
     this._syncUtcDay(this.now());
@@ -1795,7 +1831,7 @@ export class GoFreePool {
     absTimer.unref?.();
     let ttftTimer = setTimeout(() => ac.abort(), PROBE_TTFT_TIMEOUT_MS);
     ttftTimer.unref?.();
-    let ok = false, reason = 'failed', ttftMs = 0, status = 0;
+    let ok = false, reason = 'failed', ttftMs = 0, status = 0, errDetail = '';
     try {
       if (!persisted || !valid()) return false;
       const { res } = await this.transport.send(go, {
@@ -1834,9 +1870,11 @@ export class GoFreePool {
         const raw = await this.transport.readAll(res, { signal: ac.signal, truncate: false }); // 默认 ERR_MAX
         const dec = this.transport.decodeBody(headers, raw);
         const truncated = res.complete === false || (!dec.decoded && !/^(identity)?$/i.test(headers['content-encoding'] || ''));
-        failure = classifyGoFailure({ status, headers, now, body: dec.body.toString('utf8'), truncated, consecFails: preHealth.consecFails });
+        const bodyText = dec.body.toString('utf8');
+        failure = classifyGoFailure({ status, headers, now, body: bodyText, truncated, consecFails: preHealth.consecFails });
         this.applyWorkspaceFailure(keyObj, status, failure, now, applied);
         reason = failure.reason;
+        errDetail = truncated ? '' : quotaMsg(bodyText).slice(0, 120);
       } else {
         const parser = createProbeStreamParser(startAt, this.now, chatOnly);
         let bytes = 0;
@@ -1862,6 +1900,7 @@ export class GoFreePool {
       clearTimeout(absTimer);
       if (ttftTimer) clearTimeout(ttftTimer);
       signal?.removeEventListener('abort', onParentAbort);
+      if (sent) this.lastProbeAt = this.now();
       if (!sent && this.probeDayUtc === reservedDay) {
         this.probeUsed = Math.max(0, this.probeUsed - 1);
         if (persisted) await this._persistState();
@@ -1881,8 +1920,9 @@ export class GoFreePool {
     const nowKs = this.keyState.get(rec.keyId);
     const nowRec = nowKs?.records.get(rec.id);
     if (!sent || nowRec !== rec || !this.persistedFreeIds.has(rec.id) || this.collisionIds.has(rec.id)) return false;
-    if (failure?.kind === 'key-invalid') { this.clearKeyEligibility(rec.keyId); return false; }
-    if (failure?.revoke) { this.revokeModel(rec.id, rec.keyId, failure.kind); return false; }
+    const failLog = () => this.log(`go-free: 探针失败 ${rec.id}（${chatOnly ? 'chat' : 'tools'}）HTTP ${status || 0} reason=${reason}${failure?.retryAfterMs ? ` retryAfter=${Math.ceil(failure.retryAfterMs / 1000)}s` : ''}${errDetail ? ` · ${errDetail}` : ''}`);
+    if (failure?.kind === 'key-invalid') { failLog(); this.clearKeyEligibility(rec.keyId); return false; }
+    if (failure?.revoke) { failLog(); this.revokeModel(rec.id, rec.keyId, failure.kind); return false; }
     const wsAfter = this._getActiveWsLimit(keyObj, this.now());
     if (ok && wsAfter && wsAfter.entry.kind === '403') {
       if (wsAfter.entry.generation <= preWsGen && nowRec.reauthWsGen === wsAfter.entry.generation) {
@@ -1897,6 +1937,8 @@ export class GoFreePool {
     const endAt = this.now();
     const exp = rec.expiresAt ? Math.min(endAt + PROBE_TTL_MS, rec.expiresAt) : endAt + PROBE_TTL_MS;
     this.probeCache.set(km, { ok, chatOnly, probeAt: endAt, expiresAt: exp, metaSig: rec.metaSig, eligGen: keyGen, reason });
+    if (ok) this.log(`go-free: 探针通过 ${rec.id}（${chatOnly ? 'chat' : 'tools'}）ttft=${ttftMs}ms`);
+    else failLog();
     return ok;
   }
 
@@ -2310,7 +2352,19 @@ export class GoFreePool {
       const compat = makeCompat(pinnedId);
       const compatible = this._compatibleEntries({ ...live, keyEntries: wsOkEntries }, pinnedId, compat);
       if (!compatible.length) {
-        result.reject = { status: 400, code: 'go-free-incompatible', message: `Model ${pinnedId} does not support this request.` };
+        const probeCap = wsOkEntries[0].caps;
+        const v = validateSwitch({
+          to: { logicalModel: pinnedId, providerId: GO_PROVIDER, caps: probeCap },
+          from: { logicalModel: compat.fromModel, providerId: GO_PROVIDER, caps: compat.fromCaps || probeCap },
+          policy: compat.policy, forced: false, midLoop: compat.midLoop, estimate: compat.estimate,
+          maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice, imageMimes: compat.imageMimes,
+        });
+        result.reject = {
+          status: 400,
+          code: 'go-free-incompatible',
+          detail: v.code || '',
+          message: v.reason ? `Model ${pinnedId} does not support this request (${v.code}: ${v.reason}).` : `Model ${pinnedId} does not support this request.`,
+        };
         return result;
       }
       const cool = coolingState(pinnedId, compatible);
@@ -2386,7 +2440,13 @@ export class GoFreePool {
         if (allRate) result.reject = { status: 429, code: 'go-free-rate-limited', retryAfterS: Math.max(1, Math.ceil((earliest - now) / 1000)), message: 'All eligible OpenCode Go free models are rate limited.' };
         else result.reject = { status: 503, code: 'go-free-exhausted', message: 'All eligible OpenCode Go free models are temporarily unavailable.' };
       } else if (incompatCount > 0) {
-        result.reject = { status: 400, code: 'go-free-incompatible', message: 'No eligible OpenCode Go free model matches this request.' };
+        const skipCodes = Object.keys(result.skipped).filter(k => !['attempted', 'denied', 'no-key', 'workspace-restricted', 'cooling'].includes(k));
+        result.reject = {
+          status: 400,
+          code: 'go-free-incompatible',
+          detail: skipCodes.join(','),
+          message: skipCodes.length ? `No eligible OpenCode Go free model matches this request (${skipCodes.join(', ')}).` : 'No eligible OpenCode Go free model matches this request.',
+        };
       } else if (wsBlockedKeys.length) {
         result.stop = true;
         result.reject = this._aggregateWsReject(wsBlockedKeys, now, { count: false });
@@ -2466,6 +2526,10 @@ export class GoFreePool {
             tier: m.score.tier,
             tierSource: m.score.tierSource,
             context: m.caps?.context_window || 0,
+            maxOutput: m.caps?.max_output_tokens || 0,
+            vision: m.caps?.vision ?? 'unknown',
+            reasoning: m.caps?.reasoning_supported === true,
+            structuredOutput: m.caps?.structured_output === true,
             probeAt: m.probeAt ? new Date(m.probeAt).toISOString() : null,
             medianTtftMs: Math.round(m.score.medianTtftMs),
             samples: m.score.sampleCount,
@@ -2486,6 +2550,10 @@ export class GoFreePool {
           tier: u.score ? u.score.tier : null,
           tierSource: u.score ? u.score.tierSource : '',
           context: u.caps?.context_window || 0,
+          maxOutput: u.caps?.max_output_tokens || 0,
+          vision: u.caps ? (u.caps.vision ?? 'unknown') : null,
+          reasoning: u.caps ? (u.caps.reasoning_supported === true) : null,
+          structuredOutput: u.caps ? (u.caps.structured_output === true) : null,
           probeAt: null,
           medianTtftMs: null,
           samples: 0,

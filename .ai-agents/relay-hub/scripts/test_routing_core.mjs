@@ -760,7 +760,11 @@ try {
   const FR = /2056|Token Plan|使用上限|公平使用/;
   const cls = (status, body, over = {}) => PA.classifyError({ status, body, pooled: true, primary: true, fbOn: true, now: 1000, cooldownMs: 300000, coolUntil: () => 424242, patterns: { KEY: KR, FB: FR }, ...over });
   eq(cls(403, '{"error":{"message":"concurrent limit reached"}}').kind, 'concurrent', 'G6 403 并发限流 → concurrent（走本地退避重试）');
-  let c = cls(403, '{"error":{"message":"用户已被封禁"}}');
+  let c = cls(403, '{"error":{"type":"<nil>","message":"Concurrency limit triggered: Potential API key leakage or unauthorized service distribution has been detected. Access is currently restricted. To appeal or resolve this issue, please contact code@***.ai. (request id: 202612241526362892642218268d9d6v7IiT0xr)"}}');
+  eq([c.kind, c.reason, c.scope, c.until, c.quotaRecord], ['concurrent', '并发限流', null, 0, null], 'G6a1 403 Concurrency limit triggered（kimi-k3.2-flash 线上原文）→ concurrent：不冷却 key、不记额度');
+  eq(cls(403, '{"error":{"message":"当前并发数已达上限，请稍后重试"}}').kind, 'concurrent', 'G6a2 403 中文并发数限流 → concurrent');
+  eq(cls(403, '{"error":{"message":"Access is currently restricted. To appeal or resolve this issue, please contact code@***.ai."}}').kind, 'pass', 'G6a3 对照：无并发关键词的 403 限制文案 → pass（不误判为并发重试）');
+  c = cls(403, '{"error":{"message":"用户已被封禁"}}');
   eq([c.kind, c.scope, c.until, c.quotaRecord], ['key', 'key', 1000 + PA.KEY_BANNED_MS, null], 'G6b 403 封禁 → key 冷却 30 分钟');
   c = cls(403, '{"error":{"message":"该令牌无权访问模型 minimax-m4"}}');
   eq([c.kind, c.keyOnly, c.scope, c.until], ['key', true, 'key-model', 1000 + PA.KEY_NOMODEL_MS], 'G6c 403 令牌没开这个模型 → 只熔断 key×模型 30 分钟（keyOnly）');
@@ -789,6 +793,8 @@ try {
   eq([c.kind, c.reason, c.scope, c.until, c.quotaRecord, c.quotaEvidence, c.rotate], ['concurrent', '并发限流（429）', null, 0, null, false, false], 'G10 429 concurrent request limit（kimi 限流原文）→ concurrent：不冷却 key、不记额度');
   eq(cls(429, 'rate limit: too many concurrent requests').kind, 'concurrent', 'G10b 429 同时带 rate limit 字样和并发限流字样 → 按并发限流处理（优先于 key-limit）');
   eq(cls(429, '当前并发数已达上限，请稍后重试').kind, 'concurrent', 'G10c 429 中文并发数限流 → concurrent');
+  c = cls(429, '{"error":{"type":"<nil>","message":"Concurrency limit triggered: Potential API key leakage or unauthorized service distribution has been detected. Access is currently restricted."}}');
+  eq([c.kind, c.reason], ['concurrent', '并发限流（429）'], 'G10c2 429 Concurrency limit triggered → concurrent（429）');
   eq(cls(429, KC, { primary: false }).kind, 'key-limit', 'G10d 非主站（专用上游）的 429 维持原样 key-limit（新分支只管主站）');
   eq(cls(429, KC, { fbOn: false }).kind, 'pass', 'G10e fbOn = false 的 429 不接管（照旧透传）');
   eq(cls(429, '[1308] Token Plan 使用上限').kind, 'model-quota', 'G10f 429 额度 1308 不因为限流分支改变 → 仍是 model-quota');
@@ -1668,7 +1674,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-24f', '2026-12-24f'], 'J2b buildOf 从入口读出当前版本号（2026-12-24f）');
+  eq([buildOf(), buildIdEntry], ['2026-12-25a', '2026-12-25a'], 'J2b buildOf 从入口读出当前版本号（2026-12-25a）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -2112,6 +2118,12 @@ try {
       [kind, false, true, false, revoke, sample, ''], '19d-C-05 可恢复 ' + kind);
     const key19d = classify19d(401, { code: 'invalid_api_key' }, { 'x-error-scope': 'key' });
     eq([key19d.kind, key19d.retryKey, key19d.retryModel, key19d.revoke], ['key-invalid', true, false, true], '19d-C-05 明确无效凭证只允许换 key');
+    const ocOverload = classify19d(429, { type: 'rate_limit_error', message: 'The inference service is overloaded. Please try again later.' }, { 'retry-after': '7' });
+    eq([ocOverload.kind, ocOverload.stopChain, ocOverload.retryModel, ocOverload.healthSample, ocOverload.wideScope, ocOverload.coolMs, ocOverload.reason],
+      ['model-rate-limit', false, true, true, '', 7000, 'go-model-429'], '24g OpenCode 429 inference service overloaded 归模型级限流');
+    const ocOverloadWs = classify19d(429, { type: 'rate_limit_error', message: 'The inference service is overloaded. Please try again later.' }, { 'x-ratelimit-scope': 'workspace', 'retry-after': '7' });
+    eq([ocOverloadWs.kind, ocOverloadWs.stopChain, ocOverloadWs.wideScope, ocOverloadWs.coolMs],
+      ['account-rate-limit', true, 'workspace', 7000], '24g workspace 头仍覆盖 inference service overloaded');
   }
 } catch (e) {
   failed = true;

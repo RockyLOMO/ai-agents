@@ -134,7 +134,8 @@ if (IS_CORE_UNIT) {
   assert.throws(() => CS.validateGoFreeConfig({ unknown_key: 1 }), /go_free\.unknown_key/);
   assert.throws(() => CS.validateGoFreeConfig({ deny: ['a', 'A'] }), /go_free\.deny/);
   assert.throws(() => CS.validateGoFreeConfig({ subscription_fallback: 'glm-5.4' }), /go_free\.subscription_fallback/);
-  assert.throws(() => CS.validateConfig({ fallbacks: { 'go-free': ['kimi-k3'] } }), /go-free/);
+  t.eq(CS.validateConfig({ fallbacks: { 'go-free': ['MiniMax-M3.1-Flash'] } }).fallbacks['go-free'][0], 'MiniMax-M3.1-Flash', '24h 允许 go-free 作为 fallbacks 起点');
+  assert.throws(() => CS.validateConfig({ fallbacks: { 'go-free-chat': ['MiniMax-M3.1-Flash'] } }), /go-free-chat/);
   assert.throws(() => CS.validateConfig({ night_model: 'go-free' }), /night_model/);
   assert.throws(() => CS.validateConfig({ fallback_force: ['go-free'] }), /fallback_force/);
   assert.throws(() => CS.validateConfig({ fallbacks: { 'glm-5.4': ['opencode_go/go-free'] } }), /go-free/);
@@ -1345,6 +1346,43 @@ try {
       t.eq([(await fx.ask(G19c, { session: s2, messages: LOOP_OPEN })).status, fx.seq()], [200, ['main/' + G19c]], '24d-force-go-free 工具循环中强制 go-free 退让等安全点（200 不报 400）');
       fx.resetHits();
       t.eq([(await fx.ask(G19c, { session: s2, messages: LOOP_DONE })).status, fx.seq()], [200, ['go/' + A19c]], '24d-force-go-free s2 到安全点后切进 A19c');
+    } finally { await fx.close(); }
+  }
+
+  {
+    const fx = await createGoFreeFixture('24h-caps-and-fallback');
+    try {
+      fx.setClock('12:00:00');
+      fx.setCatalog([pf19c(A19c), pf19c(B19c)]);
+      await fx.boot({ over: { fallbacks: { [GLM]: [KIMI] } }, waitEligible: 2 });
+      const gf = (await fx.state()).routing?.goFree;
+      const candA = gf?.candidates?.find(c => c.id === A19c);
+      t.eq([candA?.vision, candA?.reasoning, typeof candA?.structuredOutput, (candA?.maxOutput || 0) > 0],
+        [false, true, 'boolean', true], '24h candidates 透出 vision / reasoning / structuredOutput / maxOutput');
+      const dash = await (await fetch(fx.relay + '/__relay_proxy_recent', { headers: { authorization: ADMIN_AUTH } })).text();
+      t.ok(dash.includes('<span class="gfc">纯文本</span>') && dash.includes('<span class="gfc">思考</span>'), '24h 看板能力列渲染 纯文本 / 思考 标签');
+
+      const imgMsg = [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }] }];
+      fx.resetHits();
+      const rNoFb = await fx.ask(V19c, { messages: imgMsg });
+      await delay(30);
+      const recNoFb = (await fx.recent())[0];
+      t.eq([rNoFb.status, rNoFb.headers.get('x-relay-proxy-reject'), recNoFb?.reason], [400, 'go-free-incompatible', 'go-free-incompatible (vision)'], '24h 无兜底时带图请求返回 400 并透传 (vision) 子原因');
+      t.ok((rNoFb.json?.error?.message || '').includes('vision'), '24h 400 响应正文含 vision');
+
+      await fx.boot({ over: { fallbacks: { 'go-free': ['MiniMax-M3.1-Flash'], [GLM]: [KIMI] } }, waitEligible: 2 });
+      fx.resetHits();
+      const rImgFb = await fx.ask(V19c, { messages: imgMsg });
+      await delay(30);
+      const recImgFb = (await fx.recent())[0];
+      t.eq([rImgFb.status, fx.seq(), recImgFb?.billing || ''], [200, ['main/MiniMax-M3.1-Flash'], ''], '24h go-free 带图不兼容时自动兜底 MiniMax-M3.1-Flash（非免费计费）');
+      t.ok((recImgFb?.reason || '').includes('vision'), '24h 兜底记录保留 (vision) 触发原因');
+
+      fx.on(h => h.site === 'go' ? { status: 429, headers: { 'x-ratelimit-scope': 'model', 'retry-after': '10' }, body: { error: { message: 'model rate limit' } } } : undefined);
+      fx.resetHits();
+      const r429Fb = await fx.ask(V19c);
+      t.eq([r429Fb.status, fx.seq()], [200, ['go/' + A19c, 'go/' + B19c, 'main/MiniMax-M3.1-Flash']], '24h go-free 候选全 429 时继续兜底 MiniMax-M3.1-Flash');
+      fx.on(null);
     } finally { await fx.close(); }
   }
 

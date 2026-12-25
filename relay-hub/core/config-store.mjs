@@ -230,7 +230,7 @@ export function validateConfig(c) {
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
     const src = fbName(k), seen = new Set();
     if (chain.some(x => fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
-    if (isFreeAlias(src)) throw Error('invalid fallbacks.' + k + '（go-free 不能作为兜底链起点）');
+    if (src === GO_CHAT_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
     for (const x of chain) {
       const m = fbName(x);
       if (/^(opencode_go|opencode-go)\//i.test(x.trim()) && fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');

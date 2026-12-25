@@ -476,8 +476,25 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-24f'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-25a'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
+
+  // 14i/14j（2026-12-24i）：kimi-k3.2-flash 线上 403 "Concurrency limit triggered: ..." 也必须识别为并发限流并走重试 / 归一 429
+  const CONC_CY_BODY = JSON.stringify({ error: { type: '<nil>', message: 'Concurrency limit triggered: Potential API key leakage or unauthorized service distribution has been detected. Access is currently restricted. To appeal or resolve this issue, please contact code@***.ai. (request id: 202612241526362892642218268d9d6v7IiT0xr)' } });
+  await reload({ retry_waits_ms: [1000, 2000], max_attempts: 12, key_pick: 'sticky' }, async () => (await health()).retry.maxAttempts === 12 && json((await getSettings()).routing.retry_waits_ms) === '[1000,2000]' && (await health()).keyPool.pick === 'sticky');
+  await resetCool();
+  const S403cyA = randomUUID();
+  Object.assign(conc, { model: kimi, status: 403, times: 1, calls: 0, failAuths: null, stepMs: 0, body: CONC_CY_BODY });
+  const t403cy = Date.now(), cQ8 = await call(S403cyA, kimi), ms403cy = Date.now() - t403cy, callsQ8 = conc.calls;
+  offConc();
+  check('14i 403 Concurrency limit triggered：不等退避立即换另一个中转分组的 key 重试成功（200，两次都打在 kimi，没睡 1000ms 退避、没切 glm 兜底）', cQ8.status === 200 && callsQ8 === 1 && cQ8.sent.length === 2 && cQ8.sent.every(h => h.model === kimi) && cQ8.sent[0].auth !== cQ8.sent[1].auth && ms403cy < 900 && cQ8.h.get('x-relay-proxy-model') === null, `status=${cQ8.status} ms=${ms403cy} ` + json(cQ8.sent.map(h => h.auth)));
+
+  await reload({ max_attempts: 3, retry_waits_ms: [50] }, async () => (await health()).retry.maxAttempts === 3 && json((await getSettings()).routing.retry_waits_ms) === '[50]');
+  Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0, body: CONC_CY_BODY });
+  const cQ9 = await call(randomUUID(), kimi, { msgs: est });
+  offConc();
+  const okShapeCy = cQ9.status === 200 || (cQ9.status === 429 && (cQ9.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ9.h.get('x-relay-proxy') === '2026-12-25a'));
+  check('14j 持续 403 Concurrency limit triggered：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一）', okShapeCy && cQ9.status !== 403, `status=${cQ9.status} x-relay-proxy=${cQ9.h.get('x-relay-proxy')} sends=${cQ9.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
   mode.kimi = 'down';

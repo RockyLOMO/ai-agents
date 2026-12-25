@@ -78,10 +78,11 @@ export const redact = (text, redactor = redactDefault) => redactor(text);
 // 「No available channel for model … under group …」，所以中英文都要认。最后那个 no access to model = 令牌没开这个模型
 // （2026-12-11 直连一个只开了几个模型的令牌时见到的，只有英文的）；只是这个 key × 这个模型的事。
 export const RE = {
-  concurrent: /concurrent/i,
+  // 2026-12-24i：403 并发限流同时认 concurrent / concurrency（如 kimi-k3.2-flash 的 "Concurrency limit triggered: ..."）及中文并发限流文案
+  concurrent: /concurren(?:t|cy)|并发.{0,8}(?:限制|超限|上限|过多|已满)|并发数/iu,
   // 2026-12-22c：HTTP 429 里的"并发数限流"（如 kimi-k3.2-flash 的 "You've reached your concurrent request limit..."）。
   // 只认并发相关的词，不认 rate limit / 2056 / 1308（那些仍走 key-limit / model-quota）
-  concLimit: /concurrent\s+(?:[a-z]+\s+){0,2}limit|concurrency\s+limit|max[_\s-]?concurrent|too\s+many\s+concurrent|并发.{0,8}(?:限制|超限|上限|过多|已满)|并发数/iu,
+  concLimit: /concurren(?:t|cy)\s+(?:[a-z]+\s+){0,2}limit|max[_\s-]?concurren(?:t|cy)|too\s+many\s+concurrent|并发.{0,8}(?:限制|超限|上限|过多|已满)|并发数/iu,
   keyOnly: /无可用渠道|无权访问|无权使用|no access to model|no available channel/,
   banned: /封禁|banned/,
   nomodel: /model_not_found|无可用渠道|no available channel/i,
@@ -131,7 +132,7 @@ export function parseRetryAfterMs(headers = {}, body = '', now = Date.now()) {
   return ms > 0 ? Math.max(1000, ms) : 0;
 }
 const GO_ACCOUNT_RE = /\b(account|workspace|organization|org|global|tenant|team|subscription|monthly|weekly|rolling|balance|billing|spending|credit|quota)\b|账号|工作区|余额|月度|周度|套餐|配额/i;
-const GO_MODEL_429_RE = /^(?:(?:per[- ]?)?model[-_ ](?:busy|overloaded|capacity|rate[-_ ]?limit(?:ed)?|throttl(?:ed|ing)|limit)(?: exceeded)?|rate limit exceeded for (?:this )?model|模型(?:级)?(?:繁忙|过载|限流))[.!。]?$/i;
+const GO_MODEL_429_RE = /^(?:(?:per[- ]?)?model[-_ ](?:busy|overloaded|capacity|rate[-_ ]?limit(?:ed)?|throttl(?:ed|ing)|limit)(?: exceeded)?|rate limit exceeded for (?:this )?model|(?:the )?inference service is (?:temporarily )?overloaded(?:\.\s*please try again later)?|模型(?:级)?(?:繁忙|过载|限流))[.!。]?$/i;
 const GO_MODEL_403_RE = /^(?:model (?:access denied|forbidden|restricted|disabled|(?:is )?(?:unavailable|not available)(?: in .+)?|permission denied)|no access to (?:this )?model|模型(?:无权访问|不可用|受限))[.!。]?$/i;
 const GO_MODEL_404_RE = /^(?:model(?: [a-z0-9_.:/-]+)? (?:not found|(?:has been |is )?retired|does not exist)|模型(?:不存在|已退役))[.!。]?$/i;
 const GO_CREDENTIAL_RE = /^(?:(?:invalid|expired|revoked) (?:api[- ]?)?(?:key|token|credential)s?|(?:api[- ]?)?(?:key|token|credential)s? (?:is |has been )?(?:invalid|expired|revoked))[.!]?$/i;
