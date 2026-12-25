@@ -733,6 +733,7 @@ try {
   eq([rc.key, rc.err, rc.reason.length, rc.outcome, rc.extra, rc.session], ['#1(…1234)', 'sk-*** leaked', 60, '', undefined, 'abcdef123456'], 'F8 recentOf：只取认识的字段、脱敏、截断，不认识的 outcome → 空串');
   eq([telR.recentOf(null), telR.recentOf({ model: 'x' })], [null, null], 'F8b 不像一条记录的项 → null');
   { const rE = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, effort: 'low', effortForced: true }); eq([rE.effort, rE.effortForced], ['low', true], 'F8c recentOf 认合法的思考级别标签（2026-12-22e）'); }
+  { const rX = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, effort: 'xhigh', effortForced: true }); eq([rX.effort, rX.effortForced], ['xhigh', true], 'F8e recentOf 认 xhigh 思考级别标签（2026-12-25c）'); }
   { const rB = telR.recentOf({ model: GLM, upstream: 'new-api', at: 5, status: 200, ms: 3, effort: 'turbo', effortForced: true }); eq(['effort' in rB, 'effortForced' in rB], [false, false], 'F8d recentOf 丢弃非法思考级别（不带 effortForced 孤儿字段）'); }
   const s0 = tel.slot(S1), sNext = tel.slot(S1 + 600e3), sBack = tel.slot(S1 + 144 * 600e3);
   eq([sNext, sBack, tel.useByModel.get(GLM)[sBack]], [(s0 + 1) % TE.USE_N, s0, 0], 'F9 slot：换到新的 10 分钟桶时同一槽位清零（144 个桶绕一圈后回到同一格）');
@@ -786,7 +787,7 @@ try {
   eq(cls(429, '{"error":{"message":"quota exceeded"}}').kind, 'pass', 'G8d 429 没配额度的报文 → 原样交回');
   eq(cls(429, '{"error":{"message":"quota exceeded"}}', { peakGlm: true }).kind, 'model-quota', 'G8e 时段分流到 GLM 的会话：GLM 上的额度类 429 → model-quota');
   eq(cls(400, 'bad').kind, 'pass', 'G8f 400 → pass');
-  eq([PA.bodyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'x' }], thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, stream: true }))), PA.bodyEffort(Buffer.from('{"output_config":{"format":{"type":"json_schema"},"effort":"max"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"turbo"}}')), PA.bodyEffort(Buffer.from('{"model":"glm-5.4"}')), PA.bodyEffort(Buffer.from('{"other":{"effort":"high"}}')), PA.bodyEffort(null)], ['low', 'max', '', '', '', ''], 'G12 bodyEffort（2026-12-22e）：只读 output_config.effort 四档，无 output_config / 非法值 / 别的字段里的 effort 一律空串');
+  eq([PA.bodyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'x' }], thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, stream: true }))), PA.bodyEffort(Buffer.from('{"output_config":{"format":{"type":"json_schema"},"effort":"max"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"xhigh"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"turbo"}}')), PA.bodyEffort(Buffer.from('{"model":"glm-5.4"}')), PA.bodyEffort(Buffer.from('{"other":{"effort":"high"}}')), PA.bodyEffort(null)], ['low', 'max', 'xhigh', '', '', '', ''], 'G12 bodyEffort（2026-12-25c）：只读 output_config.effort 五档（含 xhigh），无 output_config / 非法值 / 别的字段里的 effort 一律空串');
   // 2026-12-22c：429 并发数限流（kimi-k3.2-flash "concurrent request limit"）→ concurrent（换 key / 退避重试），不走 key-limit / model-quota / pass
   const KC = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: 202612220924576234016968268d9d6zarYzxGN)";
   c = cls(429, JSON.stringify({ error: { message: KC, type: 'rate_limit_error' } }));
@@ -806,6 +807,27 @@ try {
     eq([o2.thinking.type, 'budget_tokens' in o2.thinking, o2.output_config.effort], ['adaptive', false, 'max'], 'G11b applyEffort：enabled + budget_tokens 改成纯 adaptive（不与 effort 抢控制）');
     const o3 = JSON.parse(PA.applyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', thinking: { type: 'adaptive', display: 'omitted' } })), 'medium').toString('utf8'));
     eq(o3.thinking, { type: 'adaptive', display: 'omitted' }, 'G11c applyEffort：已是 adaptive 的 thinking 原样保留');
+    const o4 = JSON.parse(PA.applyEffort(Buffer.from(JSON.stringify({ model: 'MiniMax-M3.1-Flash', thinking: { type: 'disabled' } })), 'xhigh').toString('utf8'));
+    eq([o4.thinking.type, o4.output_config.effort], ['adaptive', 'xhigh'], 'G11d applyEffort：支持写 xhigh');
+  }
+  {   // 2026-12-25c：FORCE_EFFORTS / normalizeEfforts / mapEffort / capOverrides.efforts / extractCatalogEfforts
+    eq(MR.FORCE_EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max'], 'G13a FORCE_EFFORTS 含五档（含 xhigh）');
+    eq([MR.normalizeEfforts(['MAX', 'low', 'none', 'minimal', 'low', 'high']), MR.normalizeEfforts(['none', 'minimal']), MR.normalizeEfforts([]) , MR.normalizeEfforts('low')], [['low', 'high', 'max'], null, null, null], 'G13b normalizeEfforts：去重、大小写归一、过滤 none/minimal、保持五档顺序');
+    eq([MR.mapEffort('xhigh', ['low', 'high', 'max']), MR.mapEffort('medium', ['low', 'high', 'max']), MR.mapEffort('xhigh', ['low', 'medium', 'high']), MR.mapEffort('low', ['high', 'max']), MR.mapEffort('high', ['low', 'high', 'max']), MR.mapEffort('turbo', ['low', 'high', 'max']), MR.mapEffort('', ['low', 'high', 'max'])], ['max', 'high', 'high', 'high', 'high', '', ''], 'G13c mapEffort：就近映射且等距向上取整');
+    const ov = MR.capOverrides({ 'kimi-k3.2-flash@new-api': { efforts: ['MAX', 'LOW', 'high'] }, 'glm-5.4': { 'new-api': { efforts: ['low', 'medium'] } } });
+    const regE = new MR.ModelRegistry({ primaryId: 'new-api', overrides: ov });
+    eq([regE.caps('kimi-k3.2-flash', 'new-api').efforts, regE.caps('glm-5.4', 'new-api').efforts, regE.caps('glm-5.3-flash', 'new-api').efforts], [['low', 'high', 'max'], ['low', 'medium'], null], 'G13d capOverrides 接受两种写法的 efforts 并归一，未覆盖为 null');
+    throws(() => MR.capOverrides({ 'glm-5.4@new-api': { efforts: [] } }), /efforts/, 'G13e capOverrides 拒绝空 efforts');
+    throws(() => MR.capOverrides({ 'glm-5.4@new-api': { efforts: ['low', 'turbo'] } }), /efforts/, 'G13f capOverrides 拒绝非法 efforts');
+    const catEff = GF.extractCatalogEfforts([
+      { id: 'opencode_go/kimi-k3.2-flash', type: 'chat', capabilities: { reasoning: { supported: true, effort: ['max', 'low', 'high'] } } },
+      { id: 'deepseek-v4.1-flash', type: 'chat', capabilities: { reasoning: { supported: true, effort: ['none', 'low', 'high', 'max'] } } },
+      { id: 'MiniMax-M3.1-Flash', type: 'chat', capabilities: { reasoning: { supported: true, effort: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] } } },
+      { id: 'iceman-contributor-free', type: 'chat', capabilities: { reasoning: { supported: true } } },
+      { id: 'jev-1.16', type: 'decision', capabilities: { reasoning: { supported: true, effort: ['low'] } } },
+      { id: 'text-embedding-3-small', type: 'embedding', capabilities: { reasoning: { supported: true, effort: ['low'] } } },
+    ]);
+    eq([...catEff.entries()], [['kimi-k3.2-flash', ['low', 'high', 'max']], ['deepseek-v4.1-flash', ['low', 'high', 'max']], ['minimax-m3.1-flash', ['low', 'medium', 'high', 'xhigh', 'max']]], 'G13g extractCatalogEfforts：提取付费/免费 chat 模型思考档位、跳过 decision/embedding 与无 effort 数组项、过滤 none/minimal');
   }
   eq(PA.quotaMsg(JSON.stringify({ error: { message: '  hello   world  ' } })), 'hello world', 'G9 quotaMsg：取 error.message、压空白');
   eq(PA.quotaMsg('sk-1234567890abcdef bad'), 'sk-*** bad', 'G9b quotaMsg 脱敏');
@@ -1710,7 +1732,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-25b', '2026-12-25b'], 'J2b buildOf 从入口读出当前版本号（2026-12-25b）');
+  eq([buildOf(), buildIdEntry], ['2026-12-25c', '2026-12-25c'], 'J2b buildOf 从入口读出当前版本号（2026-12-25c）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {

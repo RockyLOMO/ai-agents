@@ -11,7 +11,34 @@ const MIN = 60e3, DAY = 864e5, BJ = 8 * 3600e3;
 // ---- 模型名与时间 ----
 // 模型名归一：小写、去掉 [1m] 之类后缀。选路、统计、规则都用归一名字；写进请求体用原文（上游那边的写法区分大小写、后缀有意义）。
 export const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
-export const FORCE_EFFORTS = ['low', 'medium', 'high', 'max'];   // 会话强制思考级别（output_config.effort）允许的值（2026-12-22c）
+export const FORCE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];   // 会话强制思考级别（output_config.effort）允许的值（2026-12-25c 扩至 5 档，含 xhigh）
+export function normalizeEfforts(list) {
+  if (!Array.isArray(list)) return null;
+  const seen = new Set();
+  for (const x of list) {
+    if (typeof x !== 'string') continue;
+    const v = x.trim().toLowerCase();
+    if (FORCE_EFFORTS.includes(v)) seen.add(v);
+  }
+  return seen.size ? FORCE_EFFORTS.filter(v => seen.has(v)) : null;
+}
+export function mapEffort(effort, supported = FORCE_EFFORTS) {
+  const e = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+  const idx = FORCE_EFFORTS.indexOf(e);
+  if (idx < 0) return '';
+  const list = Array.isArray(supported) && supported.length ? supported : FORCE_EFFORTS;
+  if (list.includes(e)) return e;
+  let best = '', bestDist = Infinity, bestIdx = -1;
+  for (const cand of list) {
+    const ci = FORCE_EFFORTS.indexOf(cand);
+    if (ci < 0) continue;
+    const d = Math.abs(ci - idx);
+    if (d < bestDist || (d === bestDist && ci > bestIdx)) {
+      best = cand; bestDist = d; bestIdx = ci;
+    }
+  }
+  return best;
+}
 // "HH:MM" → 当天第几分钟；写得不合法是 NaN
 export const dayMinute = s => { const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(s ?? '').trim()); return m ? Number(m[1]) * 60 + Number(m[2]) : NaN; };
 export const bjMinute = now => { const d = new Date(now + BJ); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
@@ -83,7 +110,7 @@ export function evaluateSwitchPolicy(rule, { now, hasBinding, active = 0, lastCo
 // 'production' = 线上一直在用的行为、'unknown' = 没有依据。网关（中转 / OpenCode）前面的模型未必和官方文档一致，
 // 所以这些数字只用于跨模型时的硬校验（未知 = 不允许跨模型）；实测结果和改法见 .ai-agents/relay-hub/模型能力核验.md，以 config 的 model_capabilities 为准。
 const DOC = (url, extra) => ({ source: 'docs', at: '2026-12-17', url, ...extra });
-const A = over => ({ thinking: 'unknown', vision: 'unknown', tool_use: 'unknown', parallel_tool_use: 'unknown', tool_reference: 'unknown', count_tokens: 'unknown', history_compat_group: null, midloop_verified: false, mcp_tool_use_history: 'unknown', usage: 'anthropic', ...over });
+const A = over => ({ thinking: 'unknown', efforts: null, vision: 'unknown', tool_use: 'unknown', parallel_tool_use: 'unknown', tool_reference: 'unknown', count_tokens: 'unknown', history_compat_group: null, midloop_verified: false, mcp_tool_use_history: 'unknown', usage: 'anthropic', ...over });
 export const UNKNOWN = Object.freeze(A({ context_window: 'unknown', max_output_tokens: 'unknown', usage: 'unknown', source: 'unknown', at: '' }));
 // 线上实际在用的模型。初始值来自官方文档（2026-12-17 查），没有依据的留 unknown。
 export const CAPABILITIES = {
@@ -96,15 +123,22 @@ export const CAPABILITIES = {
   'kimi-k3.2-flash': { 'new-api': A(DOC('https://platform.moonshot.ai/docs/api/models-overview', { context_window: 1048576, max_output_tokens: 1048576, thinking: 'forced', vision: true, tool_use: true })) },
   'minimax-m3.1-flash': { 'new-api': A(DOC('https://platform.minimax.io/docs/guides/text-generation', { context_window: 1000000, max_output_tokens: 524288, thinking: 'forced', vision: true, tool_use: true })) },
 };
-export const CAP_FIELDS = ['wire_model', 'context_window', 'max_output_tokens', 'thinking', 'vision', 'tool_use', 'parallel_tool_use', 'tool_reference', 'count_tokens', 'history_compat_group', 'midloop_verified', 'mcp_tool_use_history', 'usage', 'source', 'at'];
+export const CAP_FIELDS = ['wire_model', 'context_window', 'max_output_tokens', 'thinking', 'efforts', 'vision', 'tool_use', 'parallel_tool_use', 'tool_reference', 'count_tokens', 'history_compat_group', 'midloop_verified', 'mcp_tool_use_history', 'usage', 'source', 'at'];
 // 配置里的 model_capabilities：{ "模型@provider": { 字段: 值 }, … }（也接受 { "模型": { "provider": { … } } }）→ 归一成前一种
 export function capOverrides(c) {
+  const normCap = (label, obj) => {
+    if (obj.efforts === undefined || obj.efforts === null) return obj;
+    if (!Array.isArray(obj.efforts) || !obj.efforts.length || obj.efforts.some(x => typeof x !== 'string' || !FORCE_EFFORTS.includes(x.trim().toLowerCase()))) {
+      throw Error('model_capabilities.' + label + '.efforts 只能是 low / medium / high / xhigh / max 组成的非空数组');
+    }
+    return { ...obj, efforts: normalizeEfforts(obj.efforts) };
+  };
   const out = new Map();
   for (const [k, v] of Object.entries(c && typeof c === 'object' && !Array.isArray(c) ? c : {})) {
     if (!v || typeof v !== 'object' || Array.isArray(v)) throw Error('model_capabilities.' + k + ' 要是一个对象');
     const at = k.indexOf('@');
-    if (at < 0) for (const [p, o] of Object.entries(v)) { if (!o || typeof o !== 'object' || Array.isArray(o)) throw Error('model_capabilities.' + k + '.' + p + ' 要是一个对象'); out.set(canon(k) + '@' + p.trim(), o); }
-    else out.set(canon(k.slice(0, at)) + '@' + k.slice(at + 1).trim(), v);
+    if (at < 0) for (const [p, o] of Object.entries(v)) { if (!o || typeof o !== 'object' || Array.isArray(o)) throw Error('model_capabilities.' + k + '.' + p + ' 要是一个对象'); const key = canon(k) + '@' + p.trim(); out.set(key, normCap(key, o)); }
+    else { const key = canon(k.slice(0, at)) + '@' + k.slice(at + 1).trim(); out.set(key, normCap(key, v)); }
   }
   return out;
 }

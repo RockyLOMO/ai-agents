@@ -477,7 +477,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0 });
   const cQ7 = await call(randomUUID(), kimi, { msgs: est });   // est = 安全点历史（可以跨模型），或者预算耗尽归一成 429
   offConc();
-  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-25b'));
+  const okShape = cQ7.status === 200 || (cQ7.status === 429 && (cQ7.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ7.h.get('x-relay-proxy') === '2026-12-25c'));
   check('14h 持续 403 并发限流：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一），且不泄漏 403 原文到 HTTP 状态', okShape && cQ7.status !== 403, `status=${cQ7.status} x-relay-proxy=${cQ7.h.get('x-relay-proxy')} sends=${cQ7.sent.length}`);
 
   // 14i/14j（2026-12-24i）：kimi-k3.2-flash 线上 403 "Concurrency limit triggered: ..." 也必须识别为并发限流并走重试 / 归一 429
@@ -494,7 +494,7 @@ try {
   Object.assign(conc, { model: kimi, status: 403, times: 999, calls: 0, failAuths: null, stepMs: 0, body: CONC_CY_BODY });
   const cQ9 = await call(randomUUID(), kimi, { msgs: est });
   offConc();
-  const okShapeCy = cQ9.status === 200 || (cQ9.status === 429 && (cQ9.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ9.h.get('x-relay-proxy') === '2026-12-25b'));
+  const okShapeCy = cQ9.status === 200 || (cQ9.status === 429 && (cQ9.h.get('x-relay-proxy') === 'concurrent-limit-exhausted' || cQ9.h.get('x-relay-proxy') === '2026-12-25c'));
   check('14j 持续 403 Concurrency limit triggered：客户端绝不收到原始 403（200 成功兜底 或 429 限流归一）', okShapeCy && cQ9.status !== 403, `status=${cQ9.status} x-relay-proxy=${cQ9.h.get('x-relay-proxy')} sends=${cQ9.sent.length}`);
 
   // 14e：对照 —— 普通 429 额度错误（[1308] quota）照旧走 model-quota 换 key / 切兜底 glm-5.4（没被新的并发分支抢走）
@@ -860,6 +860,111 @@ try {
   await post(sid(S_imm), '');
 
   await reload({ concurrent_overflow_fallback: false, concurrent_overflow_idle_minutes: 5 }, async () => (await health()).concurrentOverflowFallback === false);
+
+  console.log('=== 17 2026-12-25c：5 档思考级别（含 xhigh）、按模型限制、兜底映射与会话页下拉联动 ===');
+  await resetCool();
+  const E17 = randomUUID();
+  const c17u = await call(E17, glm, { msgs: est, extra: { output_config: { effort: 'xhigh' } } });
+  const j17u = await state();
+  check('17a 未强制客户端直发 xhigh（cloudcli ultracode）：原样透传、recent 与 sessions 均记 xhigh（无 effortForced）',
+    c17u.status === 200 && c17u.sent[0].effort === 'xhigh' && c17u.h.get('x-relay-proxy-effort') === null
+    && lastOf(j17u, E17)?.effort === 'xhigh' && !('effortForced' in (lastOf(j17u, E17) || {}))
+    && sessionOf(j17u, E17)?.effort === 'xhigh',
+    json({ sent: c17u.sent[0], rec: lastOf(j17u, E17), ses: sessionOf(j17u, E17)?.effort }));
+
+  const p17x = JSON.parse((await post(sid(E17), glm, {}, 'XHIGH')).body);
+  const c17f = await call(E17, glm, { msgs: est, extra: { thinking: { type: 'disabled' }, output_config: { effort: 'low' } } });
+  await reload({ persist_file: statePath }, async () => (await health()).persist?.file === path.resolve(statePath));
+  await save(); await restart();
+  const f17r = sessionOf(await state(), E17)?.force;
+  check('17b POST ?force=1 强制 XHIGH→xhigh：发送 xhigh + adaptive + x-relay-proxy-effort=xhigh，且落盘重启保留',
+    p17x.ok && p17x.effort === 'xhigh' && c17f.status === 200 && c17f.sent[0].effort === 'xhigh'
+    && c17f.sent[0].thinkingType === 'adaptive' && c17f.h.get('x-relay-proxy-effort') === 'xhigh'
+    && f17r?.effort === 'xhigh',
+    json({ p17x, sent: c17f.sent[0], hdr: c17f.h.get('x-relay-proxy-effort'), restored: f17r }));
+
+  // 通过 model_capabilities 模拟 deepseek-v4.1-flash / kimi-k3 为 3 档，glm-5.4 兜底 5 档
+  const capPatch = {
+    'deepseek-v4.1-flash@opencode': { efforts: ['low', 'high', 'max'] },
+    'kimi-k3@new-api': { efforts: ['low', 'high', 'max'] },
+  };
+  await reload({ model_capabilities: capPatch, persist_file: statePath }, async () => {
+    const fms = (await state()).forceModels || [];
+    const ds = fms.find(m => m.model === flash), kk = fms.find(m => m.model === kimi), gg = fms.find(m => m.model === glm);
+    return json(ds?.efforts) === '["low","high","max"]' && json(kk?.efforts) === '["low","high","max"]' && json(gg?.efforts) === '["low","medium","high","xhigh","max"]';
+  });
+  await post(sid(E17), flash, {}, 'high');
+  const b17x = await post(sid(E17), flash, {}, 'xhigh');
+  const b17m = await post(sid(E17), flash, {}, 'medium');
+  const s17Html = await html('sessions');
+  const row17 = (s17Html.match(/<tr class="sr[ "][\s\S]*?<\/tr>/g) || []).find(r => r.includes(`data-sid="${sid(E17)}"`)) || '';
+  const feOpts17 = [...row17.matchAll(/<select class="fe[\s\S]*?<\/select>/g)].map(m => [...m[0].matchAll(/<option value="([^"]*)"/g)].map(o => o[1]))[0] || [];
+  check('17c model_capabilities 按模型限制：deepseek 3 档拒 xhigh/medium（400 不改原 high），glm-5.4 兜底 5 档；会话 tab 渲染 data-efmap 且该行 .fe 仅 3 档',
+    b17x.status === 400 && b17m.status === 400 && sessionOf(await state(), E17)?.force?.effort === 'high'
+    && s17Html.includes('data-efmap=') && json(feOpts17) === '["","low","high","max"]',
+    json({ b17x: b17x.status, b17m: b17m.status, force: sessionOf(await state(), E17)?.force, feOpts17 }));
+
+  // 强制 glm-5.4 + xhigh，glm 触发 1308 额度兜底切 kimi-k3（3 档）→ 实际发送映射为 max
+  await post(sid(E17), glm, {}, 'xhigh');
+  await resetCool();
+  mode.glm = 'down';
+  const c17fb = await call(E17, glm, { msgs: est });
+  mode.glm = 'up';
+  await resetCool();
+  const kimiHit17 = c17fb.sent.find(h => h.model === kimi);
+  check('17d 强制 glm-5.4 + xhigh 兜底切 kimi-k3（3 档）：上游 kimi-k3 收到映射后的 max 且 x-relay-proxy-effort=max',
+    c17fb.status === 200 && !!kimiHit17 && kimiHit17.effort === 'max' && c17fb.h.get('x-relay-proxy-effort') === 'max'
+    && lastOf(await state(), E17)?.effort === 'max' && lastOf(await state(), E17)?.effortForced === true,
+    json({ sent: c17fb.sent.map(h => [h.model, h.effort]), hdr: c17fb.h.get('x-relay-proxy-effort'), rec: lastOf(await state(), E17) }));
+
+  // 无头 Edge 联动：glm-5.4 + xhigh → 切 deepseek-v4.1-flash 自动缩为 3 档并映射 max；glm-5.4 + medium → 切 deepseek 映射 high；切回 glm-5.4 恢复 5 档保留 high
+  {
+    const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', prof = path.join(root, 'edgeprof17'), dbg = http.createServer().listen(0, '127.0.0.1');
+    await once(dbg, 'listening'); const dport = dbg.address().port; dbg.close();
+    const browser = spawn(edge, ['--headless=new', '--remote-debugging-port=' + dport, '--user-data-dir=' + prof, '--window-size=1400,760', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+    let ws, exceptions = 0;
+    try {
+      let targets; for (let i = 0; i < 80; i++) { try { targets = await (await fetch('http://127.0.0.1:' + dport + '/json')).json(); if (targets.some(t => t.type === 'page')) break; } catch { /* 还没起来 */ } await delay(250); }
+      ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+      await new Promise(r => ws.addEventListener('open', r));
+      let id = 0; const pending = new Map();
+      ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.method === 'Runtime.exceptionThrown') exceptions++; if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+      const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+      const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); return r.result?.result?.value; };
+      await send('Page.enable'); await send('Runtime.enable');
+      await send('Network.enable'); await send('Network.setExtraHTTPHeaders', { headers: ADMIN });
+      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
+      const readSel = () => ev(`(function(){ var fm=document.querySelector('select.fm[data-sid="${sid(E17)}"]'), fe=document.querySelector('select.fe[data-sid="${sid(E17)}"]'); return { fm: fm.value, fe: fe.value, opts: Array.from(fe.options).map(function(o){ return o.value; }), err: document.getElementById('err').textContent }; })()`);
+      const st0 = await readSel();
+      await ev(`(function(){ var s=document.querySelector('select.fm[data-sid="${sid(E17)}"]'); s.focus(); s.value='${flash}'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+      await delay(1200);
+      const st1 = await readSel();
+      const force1 = sessionOf(await state(), E17)?.force;
+      await post(sid(E17), glm, {}, 'medium');
+      await ev(`location.reload()`); await delay(1500);
+      await ev(`(function(){ var s=document.querySelector('select.fm[data-sid="${sid(E17)}"]'); s.focus(); s.value='${flash}'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+      await delay(1200);
+      const st2 = await readSel();
+      await ev(`(function(){ var s=document.querySelector('select.fm[data-sid="${sid(E17)}"]'); s.focus(); s.value='${glm}'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+      await delay(1200);
+      const st3 = await readSel();
+      check('17e 浏览器联动：glm+xhigh→deepseek 缩 3 档映射 max 并持久化；glm+medium→deepseek 映射 high；切回 glm 恢复 5 档保留 high（0 JS 异常）',
+        exceptions === 0 && st0.fm === glm && st0.fe === 'xhigh' && json(st0.opts) === '["","low","medium","high","xhigh","max"]'
+        && st1.fm === flash && st1.fe === 'max' && json(st1.opts) === '["","low","high","max"]' && force1?.effort === 'max' && !st1.err
+        && st2.fm === flash && st2.fe === 'high' && json(st2.opts) === '["","low","high","max"]' && !st2.err
+        && st3.fm === glm && st3.fe === 'high' && json(st3.opts) === '["","low","medium","high","xhigh","max"]' && !st3.err,
+        json({ exceptions, st0, st1, force1, st2, st3 }));
+    } finally {
+      try { ws?.close(); browser.kill(); } catch { /* 已经走了 */ }
+      await delay(600);
+      try { fs.rmSync(prof, { recursive: true, force: true }); } catch { /* 无妨 */ }
+    }
+  }
+  await post(sid(E17), '');
+  await reload({ model_capabilities: {}, persist_file: statePath }, async () => {
+    const ds = ((await state()).forceModels || []).find(m => m.model === flash);
+    return json(ds?.efforts) === '["low","medium","high","xhigh","max"]';
+  });
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }
 finally { await stop(); mock.close(); mock.closeAllConnections(); }
 console.log(`PASS ${pass} checks（强制模型）${fail ? `，FAIL ${fail}` : ''}`);

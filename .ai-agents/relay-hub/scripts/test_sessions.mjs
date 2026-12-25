@@ -326,6 +326,17 @@ try {
     assert.equal(rNo.status, 200); await rNo.text(); await delay(30);
     const j3 = await state();
     assert.ok(!('effort' in j3.recent[0]) && !('effort' in j3.sessions.find(s => s.id === sha12(eNo))), '请求里没有 effort 时不生成空标签 / 空字段');
+    // 2026-12-25c：未强制客户端发 xhigh（cloudcli ultracode）：原样透传、recent 与 sessions 均记录并渲染非高亮 xhigh 标签
+    const eXh = randomUUID(), eXh12 = sha12(eXh);
+    const rXh = await fetch(relay + '/v1/messages?beta=true', { method: 'POST', headers: { 'user-agent': 'claude-cli/2.1.347 (external, sdk-cli)', 'content-type': 'application/json', authorization: 'Bearer client', 'x-claude-code-session-id': eXh }, body: JSON.stringify({ model: glm, messages: fresh, max_tokens: 16, output_config: { effort: 'xhigh' } }) });
+    assert.equal(rXh.status, 200); await rXh.text(); await delay(30);
+    assert.equal(hits.at(-1).body.output_config.effort, 'xhigh');
+    const jXh = await state(), recXh = jXh.recent.find(r => r.session === eXh12), sesXh = jXh.sessions.find(s => s.id === eXh12);
+    const rPaneXh = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, sPaneXh = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
+    const myRXh = trRow(rPaneXh, /<tr class="r"[\s\S]*?<\/tr>/g, eXh12), mySXh = trRow(sPaneXh, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + eXh12 + '"');
+    assert.equal(recXh.effort, 'xhigh'); assert.ok(!('effortForced' in recXh)); assert.equal(sesXh.effort, 'xhigh');
+    assert.ok(myRXh.includes('<span class="ef" title="本次请求的思考级别（output_config.effort）">xhigh</span>'), '调用 tab 渲染 xhigh 标签：' + myRXh.slice(0, 400));
+    assert.ok(mySXh.includes('<span class="ef" title="最近一次请求的思考级别（客户端 output_config.effort）">xhigh</span>'), '会话 tab 渲染 xhigh 标签：' + mySXh.slice(0, 400));
     await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: '' }) });
   }
   console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota in peak: GLM → Kimi by the ordinary chain (no Flash retreat, 2026-12-17b; Kimi takeover recorded on the same session) + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');

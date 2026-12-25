@@ -1,0 +1,110 @@
+name: Deploy relay-hub to AnZhi-PC
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - relay-hub/relay-retry-proxy.mjs
+      - relay-hub/core/**
+      - relay-hub/Install-RelayProxyTask.ps1
+      - relay-hub/README.md
+      - .ai-agents/relay-hub/scripts/deploy/**
+      - .ai-agents/relay-hub/scripts/deploy-*.tpl.ps1
+      - .ai-agents/relay-hub/scripts/classify_go_free.mjs
+      - .ai-agents/relay-hub/scripts/known_hosts_anzhi
+      - .ai-agents/relay-hub/scripts/lib/relay-build.mjs
+      - .github/workflows/deploy-relay-hub.yml
+  workflow_dispatch:
+    inputs:
+      skip_rehearsal:
+        description: Skip port-6026 rehearsal
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: Force deploy even if build and hash match
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-relay-hub-anzhi
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Syntax check relay-hub
+        run: |
+          node --check relay-hub/relay-retry-proxy.mjs
+          for f in relay-hub/core/*.mjs; do
+            node --check "$f"
+          done
+
+      - name: Prepare SSH key
+        env:
+          ANZHI_SSH_KEY: ${{ secrets.ANZHI_SSH_KEY }}
+        run: |
+          if [ -z "$ANZHI_SSH_KEY" ]; then
+            echo "::error::Missing repository secret ANZHI_SSH_KEY"
+            exit 1
+          fi
+          printf '%s\n' "$ANZHI_SSH_KEY" > "$RUNNER_TEMP/anzhi_ed25519"
+          chmod 600 "$RUNNER_TEMP/anzhi_ed25519"
+
+      - name: Deploy to AnZhi-PC
+        shell: pwsh
+        env:
+          SSH_TARGET: ${{ secrets.ANZHI_SSH_TARGET || 'AnZhi@f-li.cn' }}
+          SSH_PORT: ${{ secrets.ANZHI_SSH_PORT || '5913' }}
+          SKIP_REHEARSAL: ${{ inputs.skip_rehearsal || false }}
+          FORCE_DEPLOY: ${{ inputs.force || false }}
+        run: |
+          $argsList = @(
+            '-Action', 'Deploy',
+            '-SshTarget', $env:SSH_TARGET,
+            '-SshPort', $env:SSH_PORT,
+            '-SshKey', (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519'),
+            '-SkipVerify'
+          )
+          if ($env:SKIP_REHEARSAL -eq 'true') { $argsList += '-SkipRehearsal' }
+          if ($env:FORCE_DEPLOY -eq 'true') { $argsList += '-Force' }
+          & './.ai-agents/relay-hub/scripts/deploy/deploy_anzhi.ps1' @argsList
+
+      - name: Verify live status
+        shell: pwsh
+        env:
+          SSH_TARGET: ${{ secrets.ANZHI_SSH_TARGET || 'AnZhi@f-li.cn' }}
+          SSH_PORT: ${{ secrets.ANZHI_SSH_PORT || '5913' }}
+        run: |
+          $out = & './.ai-agents/relay-hub/scripts/deploy/deploy_anzhi.ps1' `
+            -Action Status `
+            -SshTarget $env:SSH_TARGET `
+            -SshPort $env:SSH_PORT `
+            -SshKey (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519')
+          Write-Host ($out -join "`n")
+          $line = ($out | Where-Object { $_ -match '^Remote live:\s*(\{.*\})$' } | Select-Object -Last 1)
+          if (-not $line) { throw "Missing Remote live JSON line" }
+          $json = ($line -replace '^Remote live:\s*', '') | ConvertFrom-Json
+          if (-not $json.reachable) { throw "Remote proxy is not reachable" }
+          if ($json.persistErr) { throw "Remote persistErr is non-empty: $($json.persistErr)" }
+          Write-Host "Verified build=$($json.build) hash=$($json.entryHash16) reachable=$($json.reachable)"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/anzhi_ed25519"

@@ -15,6 +15,7 @@ param(
     [string]$BackupTag = '',
     [string]$SshTarget = 'AnZhi@127.0.0.1',
     [string]$SshPort = '2203',
+    [string]$SshKey = 'D:/home/.envKeys/ssh/AnZhi-PC/id_ed25519',
     [switch]$OpenGroupDZero,
     [switch]$SkipRehearsal,
     [switch]$SkipVerify,
@@ -26,9 +27,9 @@ $ErrorActionPreference = 'Stop'
 
 $deployDir = Split-Path -Parent $PSCommandPath
 $scriptsDir = (Resolve-Path (Join-Path $deployDir '..')).Path
-$relayHubDir = (Resolve-Path (Join-Path $scriptsDir '..\..\..\relay-hub')).Path
+$relayHubDir = (Resolve-Path (Join-Path $scriptsDir '../../../relay-hub')).Path
 $knownHosts = Join-Path $scriptsDir 'known_hosts_anzhi'
-$sshKey = 'D:/home/.envKeys/ssh/AnZhi-PC/id_ed25519'
+$sshKey = $SshKey
 $keysJson = 'D:/home/.envKeys/relay-retry/keys.json'
 $remoteHost = $SshTarget
 $remotePort = $SshPort
@@ -44,11 +45,12 @@ if (-not (Test-Path $sshKey)) { throw "SSH key missing: $sshKey" }
 if (-not (Test-Path $knownHosts)) { throw "known_hosts missing: $knownHosts" }
 
 $dayStamp = Get-Date -Format 'yyyyMMdd'
-$localWork = Join-Path $env:TEMP ("ai\$dayStamp\anzhi-deploy-$PID")
+$tempBase = if ($env:TEMP) { $env:TEMP } elseif ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$localWork = Join-Path $tempBase (Join-Path 'ai' (Join-Path $dayStamp "anzhi-deploy-$PID"))
 New-Item -ItemType Directory -Force $localWork | Out-Null
 
 function Get-ManifestInfo {
-    $json = & node (Join-Path $scriptsDir 'lib\relay-build.mjs') manifestdoc $relayHubDir
+    $json = & node (Join-Path $scriptsDir 'lib/relay-build.mjs') manifestdoc $relayHubDir
     if ($LASTEXITCODE -ne 0) { throw 'failed to generate manifestdoc' }
     $doc = $json | ConvertFrom-Json
     $entry = @($doc.files | Where-Object { $_.file -eq 'relay-retry-proxy.mjs' })[0]
@@ -62,7 +64,7 @@ function Get-ManifestInfo {
     }
 }
 
-$sshCommon = @('-i', $sshKey, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=$knownHosts")
+$sshCommon = @('-i', $sshKey, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=25', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=$knownHosts")
 
 function Invoke-AnzhiPs([string]$ScriptText) {
     $bytes = [Text.Encoding]::Unicode.GetBytes($ScriptText)
@@ -196,7 +198,7 @@ if (Test-Path "`$d\core.old") { Remove-Item "`$d\core.old" -Recurse -Force }
 
     # 生成与本次旧版本匹配的手动回滚脚本并传到备份目录
     $rbLocal = Join-Path $localWork "rollback-to-$oldBuild.ps1"
-    $tplRb = Join-Path $scriptsDir "..\builds\deploy-2026-12-17g\rollback-to-17f.ps1"
+    $tplRb = Join-Path $scriptsDir '../builds/deploy-2026-12-17g/rollback-to-17f.ps1'
     if (Test-Path $tplRb) {
         $rbText = [IO.File]::ReadAllText($tplRb, [Text.Encoding]::UTF8)
         $rbText = $rbText.Replace("`$oldBuild = '2026-12-17f'; `$oldHash = 'ABD2A09637A133AC'", "`$oldBuild = '$oldBuild'; `$oldHash = '$oldHash'")
@@ -276,7 +278,7 @@ function Step-PostSync {
 
 function Step-EnableGroupDZero {
     Write-Host "=== [GroupD] Moving group d from disabled_groups to group_weights.d = 0 in $keysJson ==="
-    $bak = "$env:TEMP\ai\$dayStamp\keys.json.bak-pre17g-$PID"
+    $bak = Join-Path $tempBase (Join-Path 'ai' (Join-Path $dayStamp "keys.json.bak-pre17g-$PID"))
     Copy-Item $keysJson $bak -Force
     $nodeJs = @'
 const fs = require('fs');
@@ -337,9 +339,9 @@ function Step-Verify {
     Write-Host "=== [Verify] Running verify_page.mjs $wantBuild and test_live.mjs via public entry ==="
     Push-Location $scriptsDir
     try {
-        & node .\verify_page.mjs $wantBuild
+        & node './verify_page.mjs' $wantBuild
         $rc1 = $LASTEXITCODE
-        & node .\test_live.mjs
+        & node './test_live.mjs'
         $rc2 = $LASTEXITCODE
         if ($rc1 -ne 0 -or $rc2 -ne 0) { throw "Live verification failed: verify_page=$rc1 test_live=$rc2" }
     } finally {

@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-25c 统一 5 档思考级别 + OpenCode 目录驱动按模型限制与就近映射
+
+- **起因**：`cloudcli` 选 `ultracode` 会展开为 Claude CLI `--effort xhigh`（请求体 `output_config.effort: "xhigh"`），而 `relay-hub` 原先仅识别 `low / medium / high / max` 四档，导致看板思考标签空白且无法强制选择 `xhigh`。
+- **改了什么（保持 9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - `core/model-router.mjs`：`FORCE_EFFORTS` 扩至 5 档 `['low', 'medium', 'high', 'xhigh', 'max']`；新增纯函数 `normalizeEfforts()` 与 `mapEffort()`（就近映射、等距向上取整：`xhigh → max`、`medium → high`）；能力字段与 `capOverrides()` 支持校验并归一 `model_capabilities.*.efforts`。
+  - `core/provider-adapter.mjs` / `core/telemetry.mjs`：`bodyEffort()` 与 `recentOf()` 扩至 5 档（含 `xhigh`）。
+  - `core/go-free-pool.mjs`：新增并导出 `extractCatalogEfforts()`，从 OpenCode `/inference/go/v1/models` 提取全部 chat/text 模型（含付费、受限、免费）的 `capabilities.reasoning.effort`（不影响 `metaSig` / 免费证据 / 探针缓存）；新增 `effortsFor(model)`（`go-free` 跟随当前首选 leader）。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-25c'`；`effortsForModel()` 按优先级 `model_capabilities.efforts` > OpenCode 目录（`go_free` 开启复用 `GoFreePool`，关闭时由看板懒加载 `refreshGoEfforts()` 缓存 1h）> 5 档兜底；`forceModels[]` 带 `efforts`；`POST ?force=1` 按模型限制合法思考级别；未强制请求保持客户端原样透传（含 `xhigh` 识别与双 tab 展示），强制请求发送前按实际目标模型调用 `mapEffort()` 就近映射（`x-relay-proxy-effort` 与 `recent[].effort` 记实际发送值）；「会话」tab `<table class="ts" data-efmap="...">` 支持切换 `.fm` 强制模型时前端立即同步 `.fe` 选项并就近映射（带 toast 提示）。
+- **版本 / 快照**：`BUILD = '2026-12-25c'`，入口 SHA-256 前 16 位 `500D2BEC68A778DF`，快照 `builds\relay-retry-proxy.2026-12-25c\`（本地已验证，待确认后发布至 AnZhi-PC）。
 
 ## 2026-12-25b 强制模型立即切换 + 强制/高优会话并发保护与排队提权
 

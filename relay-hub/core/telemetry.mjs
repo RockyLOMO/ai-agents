@@ -293,7 +293,7 @@ export class Telemetry {
     if (typeof r.viaNode === 'string' && r.viaNode) rec.viaNode = txt(r.viaNode, 40);
     if (r.cost === null || (isNum(r.cost) && r.cost >= 0)) rec.cost = r.cost;
     if (['free', 'subscription', 'unknown'].includes(r.billing)) rec.billing = r.billing;
-    if (['low', 'medium', 'high', 'max'].includes(r.effort)) { rec.effort = r.effort; if (r.effortForced === true) rec.effortForced = true; }   // 2026-12-22e：思考级别标签跟着落盘读回（非法值不要）
+    if (['low', 'medium', 'high', 'xhigh', 'max'].includes(r.effort)) { rec.effort = r.effort; if (r.effortForced === true) rec.effortForced = true; }   // 2026-12-25c：五档思考级别标签跟着落盘读回（非法值不要）
     Object.defineProperties(rec, { served: { value: isNum(r.served) ? r.served : (r.status >= 200 && r.status < 300 ? r.status : 0), enumerable: false }, t0: { value: isNum(r.t0) ? r.t0 : r.at, enumerable: false } });   // 和内存里的记录一样：这两个只有统计内部用，不进页面 / 文件
     return rec;
   };

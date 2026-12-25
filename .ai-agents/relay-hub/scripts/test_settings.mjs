@@ -25,7 +25,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'settings-'));
 const write = (f, v) => { const p = path.join(root, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof v === 'string' ? v : JSON.stringify(v)); return p; };
 const fwd = p => p.replace(/\\/g, '/');
-const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-25b', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
+const flash = 'deepseek-v4.1-flash', glm = 'glm-5.4', kimi = 'kimi-k3', m4 = 'minimax-m4', BUILD = '2026-12-25c', AGENT = 'claude-cli/2.1.347 (external, sdk-cli)';
 const sha = s => createHash('sha256').update(s).digest('hex'), sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 const hits = [], probes = [], mode = { go: 'up', glm: 'up', usage: 'ok' };
 const advertised = ['glm-5.4', 'kimi-k3'];
@@ -45,6 +45,9 @@ const mock = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ usage: { rolling: meter, weekly: meter, monthly: meter } }));
     } else { res.writeHead(500); res.end('boom'); }
     return;
+  }
+  if (req.method === 'GET' && /\/inference\/go\/v1\/models$/.test(req.url)) {
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"object":"list","data":[]}'); return;
   }
   let body = {}; try { body = JSON.parse(req.headers['content-encoding'] ? gunzipSync(Buffer.concat(chunks)) : Buffer.concat(chunks)); } catch { body = {}; }   // 不是 JSON 的请求体（OpenAI 格式的、GET）按空的算
   hits.push({ site, uri: req.url, method: req.method, model: body.model, auth: req.headers.authorization });
@@ -756,6 +759,13 @@ try {
       check('13d 设置页重新开启：热生效、自动刷新并恢复候选，V 200 只发一次 go/A',
         pOn.status === 200 && pOn.json?.ok === true && onOk && rV2.status === 200 && fx.hits.length === 1 && fx.hits[0].site === 'go' && fx.hits[0].model === GF_A,
         json([pOn.status, pOn.json?.changed, onOk, rV2.status, fx.hits.map(h => h.site + '/' + h.model)]));
+      const pCapOk = await fx.manage('settings=1', { post: true, body: { routing: { model_capabilities: { 'kimi-k3.2-flash@new-api': { efforts: ['low', 'high', 'max'] } } } } });
+      const pCapBad = await fx.manage('settings=1', { post: true, body: { routing: { model_capabilities: { 'kimi-k3.2-flash@new-api': { efforts: ['low', 'turbo'] } } } } });
+      check('13e 设置页 model_capabilities.efforts 校验：合法 200 且归一透出，非法 400 且保留原值',
+        pCapOk.status === 200 && json(pCapOk.json?.settings?.routing?.model_capabilities?.['kimi-k3.2-flash@new-api']?.efforts) === '["low","high","max"]'
+        && pCapBad.status === 400 && /efforts/.test(String(pCapBad.json?.error || ''))
+        && json((await fx.manage('settings=1')).json?.routing?.model_capabilities?.['kimi-k3.2-flash@new-api']?.efforts) === '["low","high","max"]',
+        json([pCapOk.status, pCapBad.status, pCapBad.json?.error]));
     } finally { await fx.close(); }
   }
 } catch (e) { fail++; console.log('FAIL  exception: ' + (e && e.stack || e)); }

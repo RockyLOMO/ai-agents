@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { writeFileAtomic, isFreeAlias, GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig } from './config-store.mjs';
-import { canon, validateSwitch, estimateContext, historyNeeds } from './model-router.mjs';
+import { canon, normalizeEfforts, validateSwitch, estimateContext, historyNeeds } from './model-router.mjs';
 import { sseDecoder, classifyGoFailure, quotaMsg } from './provider-adapter.mjs';
 
 export { GO_FREE_ALIAS, GO_FREE_DEFAULTS, GO_SUBSCRIPTION_FALLBACKS, validateGoFreeConfig };
@@ -370,6 +370,25 @@ export function parseCatalog(text) {
   return { ok: true, error: '', data: obj.data };
 }
 
+// 从 OpenCode 目录提取全部 chat/text 模型（含付费、受限、免费）支持的思考档位，不影响免费证据与探针缓存签名。
+export function extractCatalogEfforts(data) {
+  const out = new Map();
+  if (!Array.isArray(data)) return out;
+  for (const item of data) {
+    if (!isObj(item) || typeof item.id !== 'string') continue;
+    const rawId = item.id.trim();
+    const wireId = PREFIX_RE.exec(rawId)?.[2].trim() ?? rawId;
+    if (!ID_RE.test(wireId)) continue;
+    const id = canon(wireId);
+    if (!id || isFreeAlias(id)) continue;
+    const type = typeof item.type === 'string' ? item.type.trim().toLowerCase() : '';
+    if (type && type !== 'chat' && type !== 'text') continue;
+    const effs = normalizeEfforts(item.capabilities?.reasoning?.effort);
+    if (effs && !out.has(id)) out.set(id, effs);
+  }
+  return out;
+}
+
 export function pickBenchmarkTier(id, benchmarks, now = Date.now()) {
   if (!benchmarks || !Array.isArray(benchmarks)) return null;
   for (const benchName of BENCH_PRIORITY) {
@@ -615,7 +634,8 @@ export class GoFreePool {
     this.manualProbeQueue = []; // [{ keyId, id }]
     this.keyBlocked = new Map(); // keyId -> reason
     this.keyGenMap = new Map(); // keyId -> eligibility generation
-    this.keyState = new Map(); // keyId -> { records: Map<id, rec>, unavailable: [], freeIds: Set, paidIds: Set, staticCollisionIds: Set, catalogAt, gen }
+    this.keyState = new Map(); // keyId -> { records: Map<id, rec>, unavailable: [], freeIds: Set, paidIds: Set, staticCollisionIds: Set, efforts: Map, catalogAt, gen }
+    this.catalogEfforts = new Map(); // canon model id -> normalized effort array (from OpenCode catalog)
     this.collisionIds = new Set(); // static collisions + cross-key free/paid conflicts
     this.protectedEvidenceIds = new Set(); // current generation ids with independent free evidence
     this.lastCatalogOkAt = 0;
@@ -1056,6 +1076,7 @@ export class GoFreePool {
       this.nextRefreshAt = 0;
       this.manualProbeQueue = [];
       this.keyState.clear();
+      this.catalogEfforts.clear();
       this.probeCache.clear();
       this.collisionIds = new Set();
       this.protectedEvidenceIds = new Set();
@@ -1233,15 +1254,25 @@ export class GoFreePool {
     return out;
   }
 
+  effortsFor(model) {
+    const m = canon(model);
+    if (m === GO_FREE_ALIAS) {
+      const leader = this.snapshot?.ranked?.[0]?.id;
+      return (leader && this.catalogEfforts.get(leader)) || null;
+    }
+    return this.catalogEfforts.get(m) || null;
+  }
+
   _recomputeEvidence() {
     const activeIds = new Set(this._activeKeys().map(k => k.id));
-    const free = new Set(), paid = new Set(), collisions = new Set();
+    const free = new Set(), paid = new Set(), collisions = new Set(), efforts = new Map();
     for (const [keyId, ks] of this.keyState) {
       if (!activeIds.has(keyId) || this.keyBlocked.has(keyId)) continue;
       if (ks.gen !== this._keyGen(keyId)) continue;
       for (const id of ks.freeIds || []) free.add(id);
       for (const id of ks.paidIds || []) paid.add(id);
       for (const id of ks.staticCollisionIds || []) collisions.add(id);
+      if (ks.efforts) for (const [id, list] of ks.efforts) if (!efforts.has(id)) efforts.set(id, list);
     }
     for (const id of free) if (paid.has(id)) collisions.add(id);
     // 另一个 key 提供了否定证据，旧的正向探针结果也不能在冲突解除后复用。
@@ -1251,6 +1282,7 @@ export class GoFreePool {
     }
     this.protectedEvidenceIds = free;
     this.collisionIds = collisions;
+    this.catalogEfforts = efforts;
   }
 
   _collectCurrent(cfg, now) {
@@ -1463,7 +1495,8 @@ export class GoFreePool {
         unavailable.push({ id: nm.id, wireId: nm.wireId, keyId: k.id, reason: nm.reason, training: nm.training, zdr: nm.zdr, limitedRegions: nm.limitedRegions, caps: nm.caps });
       }
     }
-    return { records, unavailable, freeIds, paidIds, staticCollisionIds, catalogAt: now, gen: genAt };
+    const efforts = extractCatalogEfforts(data);
+    return { records, unavailable, freeIds, paidIds, staticCollisionIds, efforts, catalogAt: now, gen: genAt };
   }
 
   async _waitOpenCodeSpacing(signal) {

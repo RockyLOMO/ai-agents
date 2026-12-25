@@ -37,12 +37,12 @@ export function applyEffort(body, effort) {
   return Buffer.from(JSON.stringify(o));
 }
 // 只读完整请求体里的 output_config.effort（2026-12-22e，给「调用」tab / 会话统计展示用，不改请求体）：
-// Buffer.lastIndexOf 原生定位 "output_config"（不 JSON.parse 几 MB 的请求体、不生成大字符串），只看键名后 512 字节；找不到或不是四档之一返回空串。
+// Buffer.lastIndexOf 原生定位 "output_config"（不 JSON.parse 几 MB 的请求体、不生成大字符串），只看键名后 512 字节；找不到或不是五档之一（low / medium / high / xhigh / max）返回空串。
 export function bodyEffort(body) {
   if (!Buffer.isBuffer(body) || !body.length) return '';
   const at = body.lastIndexOf('"output_config"');
   if (at < 0) return '';
-  const m = /"effort"\s*:\s*"(low|medium|high|max)"/.exec(body.subarray(at, Math.min(body.length, at + 512)).toString('utf8'));
+  const m = /"effort"\s*:\s*"(low|medium|high|xhigh|max)"/.exec(body.subarray(at, Math.min(body.length, at + 512)).toString('utf8'));
   return m ? m[1] : '';
 }
 // 整份解析（只在要跨模型 / 判断安全点 / model 不在开头时才调用；普通同模型请求不解析）

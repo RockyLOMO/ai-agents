@@ -220,6 +220,11 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-25c（统一 5 档思考级别 + OpenCode 目录驱动按模型限制与就近映射）：
+//   ① FORCE_EFFORTS / bodyEffort / recentOf 扩至 5 档（low / medium / high / xhigh / max），修复 cloudcli ultracode（--effort xhigh）无法识别与强制选择的问题；
+//   ② 按规范模型名统一匹配 OpenCode /inference/go/v1/models 的 capabilities.reasoning.effort（go_free 开启复用 GoFreePool，关闭时看板懒加载刷新；支持 model_capabilities.efforts 覆盖，查不到兜底 5 档）；
+//   ③ POST ?force=1 按模型限制合法思考级别；强制请求发送前按实际目标模型就近映射（xhigh→max、medium→high），未强制请求保持客户端原样透传；
+//   ④ 「会话」tab table.ts 附带 data-efmap，切换强制模型时前端立即同步思考下拉并就近映射（附 toast 提示）。
 // 2026-12-25b（强制模型立即切换 + 强制/高优会话并发额度保护与排队提权）：
 //   ① entry.force 新增 immediate（默认 false = 安全点切，true = 立即切，持久化省略默认）；POST ?force=1 校验并保存 immediate，会话 tab .fwrap 新增第 4 个下拉 .fi（保持 14 列），
 //      开启「立即切」后跨模型在工具循环中也立即切换（仍受上下文/输出/能力硬上限与夜间硬规则约束）；
@@ -307,7 +312,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseCli, validateConfig, validateGoFreeConfig, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
-import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS } from './core/model-router.mjs';
+import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
@@ -315,11 +320,11 @@ import { Transport, AdaptiveConcurrency, StreamBody, TransportError, CLIENT_ABOR
 import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
-import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl } from './core/go-free-pool.mjs';
+import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl, extractCatalogEfforts, parseCatalog, CATALOG_MAX_BYTES } from './core/go-free-pool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-25b';
+const BUILD = '2026-12-25c';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -537,6 +542,8 @@ const RECENT = tele.RECENT;
 const modelRouter = new ModelRouter({ registry: null });
 const providerRouter = new ProviderRouter({ registry: null, getSnapshot: () => SNAP });
 let goFreePool = null;
+const GO_EFFORT_TTL_MS = 60 * 60e3, GO_EFFORT_RETRY_MS = 5 * 60e3;
+const goEffortCache = { map: new Map(), at: 0, nextTry: 0, busy: false };
 const nestedFreeStatusFn = b => goFreePool?.nestedFreeStatus(b);
 let SNAP = null;                                          // 此刻生效的配置快照（不可变；热加载整份替换，进行中的请求继续用它开始时那一份）
 let HOT = null;                                           // key 池每一步都要用的几个参数（指向当前快照里的值）
@@ -598,7 +605,7 @@ function refreshPool(dest) {
     dest.pool = pool; pools.set(dest.name, pool); dest.version = version; dest.failed = false; dest.nextCheck = 0;
     log(dest.name + ' key 池已加载：' + pool.KEYS.length + ' 个 key，组权重 ' + JSON.stringify(pool.GROUP_WEIGHTS) + '；组备注 ' + JSON.stringify(pool.GROUP_NOTES) + '；备用凭证 ' + pool.allow.length + ' 个');
     if (dest === primary) scheduleKeyInfo();
-    if (dest.name === GO_PROVIDER && goFreePool) goFreePool.onKeysChange();
+    if (dest.name === GO_PROVIDER) { goEffortCache.nextTry = 0; if (goFreePool) goFreePool.onKeysChange(); }
     rebuildRedactor();
   } catch (e) {
     if (!dest.pool && dest !== primary) throw Error('cannot open pool for ' + dest.name);
@@ -670,7 +677,7 @@ function syncUpstreams(next, { first = false } = {}) {
   }
   upstreams.splice(0, upstreams.length, ...nextList);
   rebuildRedactor();
-  if (goChanged && goFreePool) goFreePool.onKeysChange();
+  if (goChanged) { goEffortCache.nextTry = 0; if (goFreePool) goFreePool.onKeysChange(); }
 }
 // 换上新的快照（整份替换），再按"实际改了什么"只失效受影响的那部分状态
 function applyConfig(next, reg, { first = false } = {}) {
@@ -926,7 +933,17 @@ function chainOrder() {                                   // 模型的固定顺�
   for (const [src, ch] of [...Object.entries(SNAP.fallbacks)].sort((a, b) => b[1].length - a[1].length)) for (const n of [src, ...ch]) { const c = canon(n); if (!order.includes(c)) order.push(c); }
   return order;
 }
-function forceModelList() {                               // 能强制成哪些模型和各自的走法，常用的排在前面 → [{ model, as, via, chain }]（没截断；页面和 POST 认前 FORCE_LIST_MAX 项）
+function effortsForModel(model, viaProvider = '') {
+  const m = canon(model);
+  if (!m) return FORCE_EFFORTS.slice();
+  const p = viaProvider || (m === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(m)[0] || PRIMARY));
+  const cap = registry.caps(m, p);
+  if (Array.isArray(cap.efforts) && cap.efforts.length) return cap.efforts.slice();
+  const oc = SNAP.goFree?.enabled ? goFreePool?.effortsFor(m) : (goEffortCache.map.get(m) || null);
+  if (Array.isArray(oc) && oc.length) return oc.slice();
+  return FORCE_EFFORTS.slice();
+}
+function forceModelList() {                               // 能强制成哪些模型和各自的走法，常用的排在前面 → [{ model, as, via, chain, efforts }]（没截断；页面和 POST 认前 FORCE_LIST_MAX 项）
   // 同一个归一名字有几种写法的各算一项（glm-5.4、glm-5.4[1m]），归一名字相同的挨着、不带后缀的在前。via = 这个模型走哪个 provider（配了几个的取第一个）
   const via = new Map(), names = new Map();               // names：原文 → 归一后的名字
   for (const [m, ids] of registry.byModel) via.set(m, ids[0]);
@@ -943,7 +960,10 @@ function forceModelList() {                               // 能强制成哪些�
     names.set(GO_FREE_ALIAS, GO_FREE_ALIAS);
   }
   const pref = ['deepseek-v4.1-flash', GO_FREE_ALIAS, 'kimi-k3.2-flash', 'glm-5.4', 'minimax-m3.1-flash', 'glm-5.3-flash', 'kimi-k3'], rank = m => { const i = pref.indexOf(m); return i < 0 ? 99 : i; };
-  return [...names].map(([as, model]) => ({ model, as, via: via.get(model), chain: (Object.hasOwn(SNAP.chains, model) ? SNAP.chains[model] : []).slice() }))
+  return [...names].map(([as, model]) => {
+    const v = via.get(model);
+    return { model, as, via: v, chain: (Object.hasOwn(SNAP.chains, model) ? SNAP.chains[model] : []).slice(), efforts: effortsForModel(model, v) };
+  })
     .sort((x, y) => rank(x.model) - rank(y.model) || x.model.localeCompare(y.model) || x.as.localeCompare(y.as));
 }
 function forceAs(f, list) {                               // 这个强制的请求体里该写的原文：记下的原文还在清单里就用它；不在了、而清单里有同一个归一名字的别的写法，就用清单里排最前的那种
@@ -1262,7 +1282,7 @@ async function handle(clientReq, clientRes, rawBody) {
   const forceEffort = isMsg && force ? forceEffortOf(force) : '';                                // 2026-12-22c：会话强制思考级别（只改 /v1/messages 的请求体，count_tokens 不动）
   const needsFor = h => { const n = h ? { ...historyNeeds(h) } : {}; if (forceEffort) n.thinkingOff = false; return n; };   // 强制了思考级别后发送前会把 thinking 改成 adaptive，原来的 thinking: disabled 不再当"关了 thinking"校验
   tr.getEffort = () => {                                  // 2026-12-22e：只在请求结束记 recent 时调一次 —— 强制的写强制值（forced=true），没强制的读原请求体的 output_config.effort
-    if (forceEffort) return { effort: forceEffort, forced: true };
+    if (forceEffort) return { effort: tr.appliedEffort || forceEffort, forced: true };
     const src = wholeBuf || (Buffer.isBuffer(rawBody) ? rawBody : null) || (live && live.buf ? live.buf : null) || (live && live.over && live.cs && live.cs.length ? Buffer.concat(live.cs, live.len) : null);
     const e = bodyEffort(src);
     return e ? { effort: e, forced: false } : null;
@@ -2014,14 +2034,16 @@ async function handle(clientReq, clientRes, rawBody) {
       tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.keyRaw = key?.key || ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : ''; tr.caps = u.t.caps;   // 这次发往上游用的是哪个 key 和它在中转的分组（页面要显示；key 池随时可能热加载，所以记字符串；keyRaw 只在内存里用来结束时补查 keyInfo，绝不进 RECENT / 日志）
       if (!tr.sentAt) tr.sentAt = sentAt;
       if (count && isGoUnit) u.t.wireModel = u.t.countKeys.get(key.id).wireId;
-      const bodyKey = forceEffort ? u.t.wireModel + '|effort=' + forceEffort : u.t.wireModel;
+      const sendEffort = forceEffort ? (mapEffort(forceEffort, effortsForModel(model, providerId)) || forceEffort) : '';
+      if (sendEffort) tr.appliedEffort = sendEffort;
+      const bodyKey = sendEffort ? u.t.wireModel + '|effort=' + sendEffort : u.t.wireModel;
       if (body !== null && bodyFor !== bodyKey) body = null;   // 换到另一种写法（或换了思考级别）了：请求体重新准备（whole() 给的始终是没改过的原文）
       if (!body) {                                        // 请求体留到发送前才准备（可能是还没收完的 StreamBody）
         bodyFor = bodyKey;
-        if (forceEffort) {                                // 2026-12-22c：会话强制思考级别 → 收完再发，写 output_config.effort（thinking 非 adaptive 改 adaptive），按 (wireModel, effort) 缓存
+        if (sendEffort) {                                 // 2026-12-22c / 25c：会话强制思考级别 → 按实际目标模型就近映射后收完再发，写 output_config.effort（thinking 非 adaptive 改 adaptive），按 (wireModel, sendEffort) 缓存
           if (!swapped.has(bodyKey)) {
             const raw0 = u.t.wireModel !== clientModelRaw ? swapModel(await whole(), u.t.wireModel) : await whole();
-            const out = applyEffort(raw0, forceEffort);
+            const out = applyEffort(raw0, sendEffort);
             if (tr.budget && !tr.budget.add(out.length)) throw new TransportError('budget', 'buffer budget exceeded', { status: 503 });
             swapped.set(bodyKey, out);
           }
@@ -2041,12 +2063,12 @@ async function handle(clientReq, clientRes, rawBody) {
       prevSentOnce = sentOnce; prevAttempted = attempted; prevSentAt = tr.sentAt;
       sentOnce = true;                                    // 这次发送就算失败也不回头流式了：之后一律发完整的请求体
       const headers = transport.filterRequestHeaders(clientReq.headers);
-      if (forceEffort && !String(headers['anthropic-beta'] || '').includes('effort-')) headers['anthropic-beta'] = (headers['anthropic-beta'] ? headers['anthropic-beta'] + ',' : '') + 'effort-2025-11-24';
+      if (sendEffort && !String(headers['anthropic-beta'] || '').includes('effort-')) headers['anthropic-beta'] = (headers['anthropic-beta'] ? headers['anthropic-beta'] + ',' : '') + 'effort-2025-11-24';
       getAdapter(u.t.adapterId).authHeaders(u.t.adapterId, dest === primary, headers, key ? key.key : null);
       if (isGoUnit) headers['anthropic-version'] ||= '2023-06-01';
       if (providerId === GO_PROVIDER) ensureGoSession(headers, tr);
       if (u.t.wireModel !== clientModelRaw) clientRes.setHeader('x-relay-proxy-model', model);
-      if (forceEffort) clientRes.setHeader('x-relay-proxy-effort', forceEffort);
+      if (sendEffort) clientRes.setHeader('x-relay-proxy-effort', sendEffort);
       clientRes.setHeader('x-relay-proxy-upstream', providerId);
       // 免费分支的 sends / 实际 ID 在 onCreated 里登记（最终准入通过、创建真实请求、写正文之前）；普通分支保持原语义
       if (!isGoUnit) { attempted = true; sends++; sendCounted = true; }
@@ -3010,7 +3032,7 @@ function sessionList(fl) {                                // "会话"tab / JSON 
 }
 function recentData() {
   const go = goEndpoint();
-  if (go) void refreshQuotas(go);
+  if (go) { void refreshQuotas(go); void refreshGoEfforts(go); }
   const goQuota = go ? poolOf(go.name).KEYS[0]?.quota || null : null;
   const now = Date.now(), kc = keyColorMap(upstreams.flatMap(d => poolOf(d.name).KEYS));
   const out = upstreams.flatMap(dest => poolGroups(dest, now, kc));
@@ -3043,12 +3065,39 @@ function routingInfo(detail = false) {
     capabilities: [...registry.providers.keys()].flatMap(p => [...new Set([...Object.keys(CAPABILITIES), ...registry.byModel.keys()])].map(m => ({ model: m, provider: p, ...pickCaps(registry.caps(m, p)) }))).filter(c => registry.dedicated(c.model) ? registry.providersOf(c.model).includes(c.provider) : c.provider === PRIMARY),
     goFree };
 }
-const pickCaps = c => ({ context_window: c.context_window, max_output_tokens: c.max_output_tokens, thinking: c.thinking, vision: c.vision, tool_use: c.tool_use, count_tokens: c.count_tokens, history_compat_group: c.history_compat_group, midloop_verified: c.midloop_verified, source: c.source, at: c.at });
+const pickCaps = c => ({ context_window: c.context_window, max_output_tokens: c.max_output_tokens, thinking: c.thinking, ...(Array.isArray(c.efforts) && c.efforts.length ? { efforts: c.efforts } : {}), vision: c.vision, tool_use: c.tool_use, count_tokens: c.count_tokens, history_compat_group: c.history_compat_group, midloop_verified: c.midloop_verified, source: c.source, at: c.at });
 
 
 // ---- OpenCode 的官方额度（只展示）：只有查看监控页时才刷新，所有访问者共享一份缓存。接口异常保留上次快照。本期不参与选 key / 选模型 ----
 const goEndpoint = () => upstreams.find(d => d.name === 'opencode' && d.url.origin === 'https://opencode.ai') || null;
 const windows = { rolling: '5 小时', weekly: '本周', monthly: '本月' };
+async function refreshGoEfforts(dest) {
+  if (SNAP.goFree?.enabled || goEffortCache.busy || Date.now() < goEffortCache.nextTry) return;
+  const pool = poolOf(dest.name), k = pool?.KEYS?.[0];
+  if (!k) return;
+  goEffortCache.busy = true;
+  try {
+    const res = await transport.requestSmall(dest, {
+      method: 'GET',
+      path: dest.url.origin + '/inference/go/v1/models',
+      headers: { authorization: 'Bearer ' + k.key, 'accept-encoding': 'identity', 'user-agent': 'relay-hub/' + BUILD },
+      timeoutMs: 5000,
+      maxBytes: CATALOG_MAX_BYTES,
+      truncate: false,
+      admitted: () => providerRouter.checkAdmission({ providerId: dest.name, logicalModel: '' }, null).ok,
+    });
+    if (!res || res.blocked || res.status !== 200) throw Error('models unavailable');
+    const parsed = parseCatalog(res.text);
+    if (!parsed.ok) throw Error(parsed.error || 'bad catalog');
+    goEffortCache.map = extractCatalogEfforts(parsed.data);
+    goEffortCache.at = Date.now();
+    goEffortCache.nextTry = goEffortCache.at + GO_EFFORT_TTL_MS;
+  } catch {
+    goEffortCache.nextTry = Date.now() + GO_EFFORT_RETRY_MS;
+  } finally {
+    goEffortCache.busy = false;
+  }
+}
 async function refreshQuotas(dest) {
   if (dest.checkingQuota || Date.now() < (dest.nextCheck || 0)) return;
   dest.checkingQuota = true;
@@ -3350,12 +3399,17 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   };
   // 强制模型（2026-12-16f）：每一行最后一个下拉框，默认"跟随规则"；选了模型页面脚本就 POST ?force=1（见 PAGE_JS）。表格下面有一段"强制后各走哪里"
   const fModels = cur === 'sessions' ? d.forceModels || [] : [], fSeen = new Set();
+  const efMap = {};
+  if (cur === 'sessions') for (const m of fModels) efMap[m.as] = Array.isArray(m.efforts) && m.efforts.length ? m.efforts : FORCE_EFFORTS;
   const fLines = fModels.filter(m => !fSeen.has(m.model) && fSeen.add(m.model));   // 「强制后各走哪里」按归一名字一种写一行（glm-5.4 和 glm-5.4[1m] 走法一样，写排在前面那种）
   const forceCell = s => {
     const missing = s.force && !fModels.some(m => m.as === s.force.as);   // 强制的写法已经不在清单里（JSON 里的 as 按清单换算过，见 forceAs）
     const eff = s.force && FORCE_EFFORTS.includes(s.force.effort) ? s.force.effort : '';   // 2026-12-22c：思考级别下拉框和模型下拉框放在同一格（仍是第 13 列），改哪个都把这两个值一起 POST 上去
-    const effTip = '强制思考级别（output_config.effort）：「思考跟随」= 不改客户端发来的思考级别；选 low / medium / high / max 后这个会话的 /v1/messages 请求都带上该思考级别（请求里关了 thinking 的会改成 adaptive）。要先选一个强制模型';
-    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(s.force.model === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(s.force.model)[0] || PRIMARY))} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${FORCE_EFFORTS.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select><select class="ff${s.force && s.force.fallback === false ? ' off' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型兜底"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型触发兜底（额度耗尽、503）时的策略：允许兜底 = 按模型兜底链切换；不兜底 = 直接报错返回。强制模型的会话不会因并发触顶被溢出分流，且自动提高排队优先级"><option value="1"${!s.force || s.force.fallback !== false ? ' selected' : ''}>允许兜底</option><option value="0"${s.force && s.force.fallback === false ? ' selected' : ''}>不兜底</option></select><select class="fi${s.force && s.force.immediate === true ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型切换时机"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型切换时机：安全点切 = 工具循环结束后再切（默认，更稳）；立即切 = 下一条请求立刻强制切过去（工具循环中也直接切，仍校验上下文和能力硬上限）"><option value="0"${!s.force || s.force.immediate !== true ? ' selected' : ''}>安全点切</option><option value="1"${s.force && s.force.immediate === true ? ' selected' : ''}>立即切</option></select></div></td>`;
+    const curFm = s.force ? (fModels.find(m => m.as === s.force.as) || fModels.find(m => m.model === s.force.model)) : null;
+    const rowEffs = s.force ? (Array.isArray(curFm?.efforts) && curFm.efforts.length ? curFm.efforts : effortsForModel(s.force.model)) : FORCE_EFFORTS;
+    const effUnsupported = !!(eff && !rowEffs.includes(eff));
+    const effTip = '强制思考级别（output_config.effort）：「思考跟随」= 不改客户端发来的思考级别；按 OpenCode 目录匹配当前模型支持的档位（查不到兜底 5 档：low / medium / high / xhigh / max）；切模型时若原档位不支持会自动就近映射。要先选一个强制模型';
+    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(s.force.model === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(s.force.model)[0] || PRIMARY))} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${effUnsupported ? `<option value="${esc(eff)}" selected>思考 ${esc(eff)}（已不支持）</option>` : ''}${rowEffs.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select><select class="ff${s.force && s.force.fallback === false ? ' off' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型兜底"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型触发兜底（额度耗尽、503）时的策略：允许兜底 = 按模型兜底链切换；不兜底 = 直接报错返回。强制模型的会话不会因并发触顶被溢出分流，且自动提高排队优先级"><option value="1"${!s.force || s.force.fallback !== false ? ' selected' : ''}>允许兜底</option><option value="0"${s.force && s.force.fallback === false ? ' selected' : ''}>不兜底</option></select><select class="fi${s.force && s.force.immediate === true ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型切换时机"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型切换时机：安全点切 = 工具循环结束后再切（默认，更稳）；立即切 = 下一条请求立刻强制切过去（工具循环中也直接切，仍校验上下文和能力硬上限）"><option value="0"${!s.force || s.force.immediate !== true ? ' selected' : ''}>安全点切</option><option value="1"${s.force && s.force.immediate === true ? ' selected' : ''}>立即切</option></select></div></td>`;
   };
   const prioCell = s => {
     const p = s.priority === 1 ? 1 : s.priority === -1 ? -1 : 0;
@@ -3376,7 +3430,7 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const fltRecent = rRows ? '<div class="flt" data-for="recent"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="err">仅错误</button><button type="button" class="fc" data-f="fb">仅兜底</button></div><input class="fs" type="search" placeholder="过滤模型 / 会话 / key / 组 / 说明…" aria-label="过滤最近调用"></div>' : '';
   const fltSessions = sessionRows ? '<div class="flt" data-for="sessions"><div class="flts"><button type="button" class="fc on" data-f="all">全部</button><button type="button" class="fc" data-f="forced">已强制</button><button type="button" class="fc" data-f="prio">已调优先级</button><button type="button" class="fc" data-f="noted">有备注</button></div><input class="fs" type="search" placeholder="过滤会话 ID / 备注 / 模型 / 上游…" aria-label="过滤会话"></div>' : '';
   const panes = {
-    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table class="ts"><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话 ID 一栏也跟着显示">会话 ID</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="疑似压缩次数：输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">压缩</th><th class="n" title="平均压缩间隔：相邻两次疑似压缩之间的平均间隔（含空闲时间）">均值间隔</th><th class="n" title="压缩间隔数：用来计算平均压缩间隔的间隔数（= 疑似压缩次数 - 1）">间隔</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="压缩前 → 后：最近一次疑似压缩前后这一轮的输入 token">前 → 后</th><th title="并发限流排队优先级（2026-12-24d）：在 kimi 等模型触发动态并发排队时，「优先」会话先拿并发槽（含超发槽），「低优」让位给普通/优先会话；同优先级内仍按会话公平排队，修改后对排队中请求立即生效">优先级</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-22c 起旁边还能强制思考级别 low/medium/high/max（思考跟随 = 不改）">强制模型</th></tr>${sessionRows || '<tr><td colspan="14">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
+    sessions: `<h2>会话统计<span title="同上游同模型，输入减少至少 40% 且至少 16,000 token，请求体缩小至少 25%，下一轮未明显反弹。回退或切换分支也可能触发。">共 ${d.sessions ? d.sessions.length : sessions.size} 个（上限 ${SNAP.SESSION_MAX}，session_max）· 左侧色条 = 上游 · 输入含缓存 · 疑似压缩需下一轮验证 · 平均压缩间隔含空闲时间 · ${d.persist ? '重启不丢' : '重启清空'} · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>${fltSessions}<div class="wrap"><table class="ts" data-efmap="${esc(JSON.stringify(efMap))}"><tr><th title="最后一次成功调用的时刻；鼠标停上去看日期">时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要。后面的 ✎ 是给这个会话写一句备注（回车保存、Esc 取消），“调用”tab 的会话 ID 一栏也跟着显示">会话 ID</th><th>上游</th><th>模型</th><th class="n">成功</th><th class="n" title="最近一次成功调用的输入 token（非缓存读 + 缓存读），和调用 tab 一样带 K / M，悬停看精确数">最近输入</th><th class="n" title="输入 token 的峰值，悬停看精确数">峰值</th><th class="n" title="疑似压缩次数：输入明显回落且下一轮没有反弹的疑似压缩次数（回退或切换分支也可能触发）">压缩</th><th class="n" title="平均压缩间隔：相邻两次疑似压缩之间的平均间隔（含空闲时间）">均值间隔</th><th class="n" title="压缩间隔数：用来计算平均压缩间隔的间隔数（= 疑似压缩次数 - 1）">间隔</th><th title="最近一次疑似压缩发生的时间">最近压缩</th><th class="n" title="压缩前 → 后：最近一次疑似压缩前后这一轮的输入 token">前 → 后</th><th title="并发限流排队优先级（2026-12-24d）：在 kimi 等模型触发动态并发排队时，「优先」会话先拿并发槽（含超发槽），「低优」让位给普通/优先会话；同优先级内仍按会话公平排队，修改后对排队中请求立即生效">优先级</th><th title="给这个会话指定模型（2026-12-16f）：之后它的请求都改用这个模型发，再走这个模型原本的路由（上游、key 池、兜底链都复用）；优先级：夜间 1000 > 高峰分流 900（只在会话满足分流条件时）> 手动 800 > 已有绑定 700 → 匹配的高峰规则、夜间规则会盖过手动指定，其余时候强制生效。选「跟随规则」= 取消。2026-12-25c 起旁边可按模型支持强制思考级别 low/medium/high/xhigh/max（思考跟随 = 不改，切模型时自动就近映射）">强制模型</th></tr>${sessionRows || '<tr><td colspan="14">无</td></tr>'}</table></div>${fModels.length ? `<details class="fr"><summary>强制后各走哪里（都是现有的路由，共 ${fLines.length} 个模型${fModels.length > fLines.length ? `、${fModels.length} 种写法` : ''}可选）</summary><p>${fLines.map(m => `<b>${esc(m.as)}</b> → ${esc(upstreamName(m.via))}${m.chain.length ? `，兜底 ${m.chain.map(esc).join(' → ')}` : ''}`).join('；')}</p></details>` : ''}`,
     usage: `<h2>用量<span>每 10 分钟一个点 · New API $0.01/次 · OpenCode 按订阅标价 · 免费 $0${u.unpriced ? ' · * ' + fmtInt(u.unpriced) + ' 次未报价，未计入金额' : ''} · ${d.persist ? '落盘保存，重启不丢' : '只放内存，重启清零'}${u.failed ? ` · 另有 ${fmtInt(u.failed)} 次没成功，不计` : ''} · <a href="?json=1">数据（JSON）</a></span></h2>
 <div class="uu">
 <section class="u"><h3>按组<span>每个组一条线，颜色 = 组的固定颜色</span></h3>${usageChart(u, { series: u.series.map(s => ({ name: s.group, calls: s.calls })), of: (b, name) => b.g[name], colorOf: colorOfSeries, nameOf: g => (g === OWN ? '自带' : g), what: '每 10 分钟的成功调用次数，每个组一条线' })}${legend('组', uRows, liveTh('这个组里正在用的 key 和各自的在途请求数（× 后面的数）；排队、退避和后台探测不计', false), liveSum)}</section>
@@ -3656,7 +3710,45 @@ const PAGE_JS = String.raw`<script>
     var box = fs.closest('.flt');
     if (box && fltState[box.getAttribute('data-for')]) { fltState[box.getAttribute('data-for')].q = fs.value; applyFilter(); }
   });
-  pane.addEventListener('change', function (e) {       // "会话"tab 的并发优先级（2026-12-24d）、强制模型 / 强制思考级别（2026-12-16f / 22c）
+  var ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+  function effortsForAs(tbl, asVal) {
+    if (!tbl || !asVal) return ALL_EFFORTS.slice();
+    try {
+      var map = JSON.parse(tbl.getAttribute('data-efmap') || '{}');
+      var list = map && map[asVal];
+      if (Array.isArray(list) && list.length) return list.slice();
+    } catch (ex) { /* ignore */ }
+    return ALL_EFFORTS.slice();
+  }
+  function mapEffortJs(eff, list) {
+    if (!eff) return '';
+    var idx = ALL_EFFORTS.indexOf(eff);
+    if (idx < 0) return '';
+    if (!Array.isArray(list) || !list.length) return eff;
+    if (list.indexOf(eff) >= 0) return eff;
+    var best = '', bestDist = 99, bestIdx = -1;
+    for (var i = 0; i < list.length; i++) {
+      var ci = ALL_EFFORTS.indexOf(list[i]);
+      if (ci < 0) continue;
+      var d = Math.abs(ci - idx);
+      if (d < bestDist || (d === bestDist && ci > bestIdx)) { best = list[i]; bestDist = d; bestIdx = ci; }
+    }
+    return best;
+  }
+  function syncEffortSelect(fe, list, selected) {
+    if (!fe) return;
+    var arr = Array.isArray(list) && list.length ? list : ALL_EFFORTS;
+    fe.textContent = '';
+    var opt0 = document.createElement('option'); opt0.value = ''; opt0.textContent = '思考跟随';
+    fe.appendChild(opt0);
+    for (var i = 0; i < arr.length; i++) {
+      var o = document.createElement('option'); o.value = arr[i]; o.textContent = '思考 ' + arr[i];
+      fe.appendChild(o);
+    }
+    fe.value = selected || '';
+    fe.classList.toggle('on', !!fe.value);
+  }
+  pane.addEventListener('change', function (e) {       // "会话"tab 的并发优先级（2026-12-24d）、强制模型 / 强制思考级别（2026-12-16f / 22c / 25c）
     var sp = e.target.closest('select.sp');
     if (sp) {
       sp.disabled = true;
@@ -3667,7 +3759,7 @@ const PAGE_JS = String.raw`<script>
     }
     var s = e.target.closest('select.fm,select.fe,select.ff,select.fi');
     if (!s) return;
-    var box = s.closest('.fwrap') || s.parentNode, fm = box ? box.querySelector('select.fm') : null, fe = box ? box.querySelector('select.fe') : null, ff = box ? box.querySelector('select.ff') : null, fi = box ? box.querySelector('select.fi') : null;
+    var box = s.closest('.fwrap') || s.parentNode, tbl = s.closest('table.ts'), fm = box ? box.querySelector('select.fm') : null, fe = box ? box.querySelector('select.fe') : null, ff = box ? box.querySelector('select.ff') : null, fi = box ? box.querySelector('select.fi') : null;
     var model = fm ? fm.value : '', effort = fe ? fe.value : '', fallback = ff ? ff.value !== '0' : true, immediate = fi ? fi.value === '1' : false;
     if (s.classList.contains('fe') && !model && effort) {   // 没选强制模型时不能单选思考级别：本地退回「思考跟随」并提示，不发请求
       s.value = ''; err.textContent = ''; err.appendChild(document.createTextNode('先选一个强制模型，再选思考级别')); return;
@@ -3678,11 +3770,26 @@ const PAGE_JS = String.raw`<script>
     if (s.classList.contains('fi') && !model) {             // 没选强制模型时不能单设切换时机
       s.value = '0'; err.textContent = ''; err.appendChild(document.createTextNode('先选一个强制模型，再设置切换时机')); return;
     }
-    if (!model) { effort = ''; fallback = true; immediate = false; }   // 选回「跟随规则」取消模型时，思考级别、兜底与切换时机一起复位
-    else if (s.classList.contains('fm') && !s.classList.contains('on')) { fallback = true; immediate = false; }
+    var prevEffort = effort;
+    if (!model) {                                           // 选回「跟随规则」取消模型时，思考级别、兜底与切换时机一起复位
+      effort = ''; fallback = true; immediate = false;
+      syncEffortSelect(fe, ALL_EFFORTS, '');
+    } else {
+      var allowedEff = effortsForAs(tbl, model);
+      if (s.classList.contains('fm') || (effort && allowedEff.indexOf(effort) < 0)) {
+        effort = mapEffortJs(effort, allowedEff);
+        syncEffortSelect(fe, allowedEff, effort);
+      }
+      if (s.classList.contains('fm') && !s.classList.contains('on')) { fallback = true; immediate = false; }
+    }
     s.disabled = true;
     post('?force=1', { session: s.getAttribute('data-sid'), model: model, effort: effort, fallback: fallback, immediate: immediate })
-      .then(function () { err.textContent = ''; if (s.blur) s.blur(); load(); })
+      .then(function () {
+        err.textContent = '';
+        if (prevEffort && effort && prevEffort !== effort) toast('已按模型支持调整思考：' + prevEffort + ' → ' + effort);
+        if (s.blur) s.blur();
+        load();
+      })
       .catch(function (e2) { s.disabled = false; err.textContent = ''; err.appendChild(document.createTextNode('强制模型没设置上（' + e2.message + '），下一轮刷新会改回去')); });
   });
   pane.addEventListener('keydown', function (e) {
@@ -4549,22 +4656,26 @@ function serveWrite(req, res) {
       saveSettings(o).then(r => answer(200, { ok: true, ...r, settings: settingsInfo() }), e => answer(e.code ? 500 : 400, { ok: false, error: e.message }));
       return;
     }
-    // 强制模型 + 强制思考级别：{"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>","effort":"low|medium|high|max 或 空字符串 = 跟随"}（effort 不写按空处理；模型取消时思考一起取消）
+    // 强制模型 + 强制思考级别：{"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>","effort":"low|medium|high|xhigh|max 或 空字符串 = 跟随"}（effort 不写按空处理；模型取消时思考一起取消）
     if (!/^[\da-f]{12}$/.test(id)) return answer(400, { ok: false, error: '请求格式不对：要 {"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>"}' });
     if (!SNAP.forceOn) return answer(409, { ok: false, error: '强制模型在配置里关着（claude_session_force = false）' });
     const [, entry] = store.byShort(id);
     if (!entry || !entry.stats) return answer(404, { ok: false, error: '没有这个会话' });
     if (typeof raw !== 'string') return answer(400, { ok: false, error: '要带 model（空字符串 = 取消）' });
     const effRaw = o.effort === undefined || o.effort === null ? '' : o.effort;
-    if (typeof effRaw !== 'string') return answer(400, { ok: false, error: 'effort 要是字符串：low / medium / high / max，或空字符串（跟随）' });
+    if (typeof effRaw !== 'string') return answer(400, { ok: false, error: 'effort 要是字符串：low / medium / high / xhigh / max，或空字符串（跟随）' });
     const eff = effRaw.trim().toLowerCase();
-    if (eff && !FORCE_EFFORTS.includes(eff)) return answer(400, { ok: false, error: '思考级别只支持 low / medium / high / max（空字符串 = 跟随客户端）' });
+    if (eff && !FORCE_EFFORTS.includes(eff)) return answer(400, { ok: false, error: '思考级别只支持 low / medium / high / xhigh / max（空字符串 = 跟随客户端）' });
     if (o.fallback !== undefined && o.fallback !== null && typeof o.fallback !== 'boolean') return answer(400, { ok: false, error: 'fallback 要是布尔值（true = 允许兜底，false = 不兜底）' });
     const fb = o.fallback !== false;
     if (o.immediate !== undefined && o.immediate !== null && typeof o.immediate !== 'boolean') return answer(400, { ok: false, error: 'immediate 要是布尔值（false = 安全点切，true = 立即切）' });
     const imm = o.immediate === true;
     const list = forceModelList().slice(0, FORCE_LIST_MAX), pick = raw ? list.find(m => m.as === raw) || list.find(m => m.model === canon(raw)) : null;   // 空字符串 = 取消（思考级别、兜底开关与切换时机一起取消）
     if (raw && !pick) return answer(400, { ok: false, error: '这个模型不在可选范围里' });
+    if (pick && eff) {
+      const allowedEffs = Array.isArray(pick.efforts) && pick.efforts.length ? pick.efforts : effortsForModel(pick.model, pick.via);
+      if (!allowedEffs.includes(eff)) return answer(400, { ok: false, error: `模型 ${pick.as} 仅支持思考级别：${allowedEffs.join(' / ')}（不支持 ${eff}）` });
+    }
     // 校验全部通过才动状态（400 时 entry.force 原封不动）
     if (pick) entry.force = { model: pick.model, as: pick.as, ...(eff ? { effort: eff } : {}), ...(fb ? {} : { fallback: false }), ...(imm ? { immediate: true } : {}), at: Date.now() }; else delete entry.force;
     tele.dirty = true;

@@ -1312,7 +1312,7 @@ try {
       await fx.boot({ waitEligible: 1 });
       const st0 = await fx.state();
       const gfFm = (st0.forceModels || []).find(m => m.model === 'go-free');
-      t.eq(gfFm, { model: 'go-free', as: 'go-free', via: 'opencode', chain: [] }, '24d-force-go-free forceModels 含 OpenCode go-free');
+      t.eq(gfFm, { model: 'go-free', as: 'go-free', via: 'opencode', chain: [], efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }, '24d-force-go-free forceModels 含 OpenCode go-free');
 
       // 会话 1：先走 glm-5.4，强制 go-free → 安全点切进免费池（billing=free、forced=true、via=A19c），工具循环续接 A19c，取消强制后回 glm-5.4
       const s1 = sid();
@@ -1383,6 +1383,76 @@ try {
       const r429Fb = await fx.ask(V19c);
       t.eq([r429Fb.status, fx.seq()], [200, ['go/' + A19c, 'go/' + B19c, 'main/MiniMax-M3.1-Flash']], '24h go-free 候选全 429 时继续兜底 MiniMax-M3.1-Flash');
       fx.on(null);
+    } finally { await fx.close(); }
+  }
+
+  {
+    const fx = await createGoFreeFixture('25c-opencode-efforts');
+    try {
+      fx.setClock('12:00:00');
+      const paidItem = (id, effort) => ({
+        id, type: 'chat',
+        cost: { text: { input: { price: 0.3 }, output: { price: 1.2 } } },
+        limit: { context: 1048576, output: 131072 },
+        capabilities: { tools: { supported: true }, reasoning: { supported: true, ...(effort ? { effort } : {}) } },
+        go: { monthly_usage: { go: 15 }, training: false, zdr: true },
+      });
+      const freeLeader = { ...pf19c(A19c), capabilities: { ...pf19c(A19c).capabilities, reasoning: { supported: true, effort: ['low', 'high', 'max'] } } };
+      fx.setCatalog([
+        freeLeader,
+        paidItem('deepseek-v4.1-flash', ['low', 'high', 'max']),
+        paidItem('kimi-k3.2-flash', ['low', 'high', 'max']),
+        paidItem('glm-5.4', ['low', 'high', 'max']),
+        paidItem('minimax-m3.1-flash', ['low', 'medium', 'high', 'xhigh', 'max']),
+      ]);
+      await fx.boot({ over: { primary_models: ['kimi-k3.2-flash', 'glm-5.4', 'MiniMax-M3.1-Flash', 'glm-5.3-flash'], fallbacks: { [GLM]: [K19c] } }, waitEligible: 1 });
+      const fmMap = Object.fromEntries(((await fx.state()).forceModels || []).map(m => [m.as, m.efforts]));
+      t.eq(fmMap['deepseek-v4.1-flash'], ['low', 'high', 'max'], '25c deepseek-v4.1-flash 按 OpenCode 目录 3 档');
+      t.eq(fmMap['kimi-k3.2-flash'], ['low', 'high', 'max'], '25c new-api kimi-k3.2-flash 按 OpenCode 同名模型 3 档');
+      t.eq(fmMap['glm-5.4'], ['low', 'high', 'max'], '25c new-api glm-5.4 按 OpenCode 同名模型 3 档');
+      t.eq(fmMap['MiniMax-M3.1-Flash'], ['low', 'medium', 'high', 'xhigh', 'max'], '25c new-api MiniMax-M3.1-Flash 按 OpenCode 目录 5 档');
+      t.eq(fmMap['glm-5.3-flash'], ['low', 'medium', 'high', 'xhigh', 'max'], '25c OpenCode 未返回的模型兜底 5 档');
+      t.eq(fmMap['go-free'], ['low', 'high', 'max'], '25c go-free 跟随当前首选 leader 的思考档位');
+
+      const s1 = sid();
+      await fx.ask(G19c, { session: s1 });
+      await delay(30);
+      const id1 = (await fx.state()).sessions.find(s => s.cliId === s1.toLowerCase())?.id;
+      const rKBadX = await fx.manage('force=1', { post: true, body: { session: id1, model: 'kimi-k3.2-flash', effort: 'xhigh' } });
+      const rKBadM = await fx.manage('force=1', { post: true, body: { session: id1, model: 'kimi-k3.2-flash', effort: 'medium' } });
+      const rKOk = await fx.manage('force=1', { post: true, body: { session: id1, model: 'kimi-k3.2-flash', effort: 'high' } });
+      const rMOk = await fx.manage('force=1', { post: true, body: { session: id1, model: 'MiniMax-M3.1-Flash', effort: 'xhigh' } });
+      t.eq([rKBadX.status, rKBadM.status, rKOk.status, rMOk.status], [400, 400, 200, 200], '25c POST ?force=1 按 OpenCode 档位校验 kimi 3 档 / minimax 5 档');
+
+      // model_capabilities.efforts 覆盖 OpenCode 目录
+      await fx.boot({ over: { primary_models: ['kimi-k3.2-flash', 'glm-5.4'], model_capabilities: { 'kimi-k3.2-flash@new-api': { efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } } }, waitEligible: 1 });
+      await fx.ask(G19c, { session: s1 });
+      await delay(30);
+      const id2 = (await fx.state()).sessions.find(s => s.cliId === s1.toLowerCase())?.id;
+      const rOverride = await fx.manage('force=1', { post: true, body: { session: id2, model: 'kimi-k3.2-flash', effort: 'xhigh' } });
+      t.eq([rOverride.status, rOverride.json?.effort], [200, 'xhigh'], '25c model_capabilities.efforts 覆盖 OpenCode 3 档允许 xhigh');
+
+      // go-free 首选未声明 reasoning.effort 时兜底 5 档
+      fx.setCatalog([pf19c(A19c), paidItem('kimi-k3.2-flash', ['low', 'high', 'max'])]);
+      await fx.boot({ over: { primary_models: ['kimi-k3.2-flash'] }, waitEligible: 1 });
+      const fmNoEff = Object.fromEntries(((await fx.state()).forceModels || []).map(m => [m.as, m.efforts]));
+      t.eq(fmNoEff['go-free'], ['low', 'medium', 'high', 'xhigh', 'max'], '25c go-free 首选省略 reasoning.effort 时兜底 5 档');
+
+      // go_free.enabled=false 时看板懒加载 refreshGoEfforts
+      fx.setCatalog([
+        paidItem('deepseek-v4.1-flash', ['low', 'high', 'max']),
+        paidItem('kimi-k3.2-flash', ['low', 'high', 'max']),
+        paidItem('minimax-m3.1-flash', ['low', 'medium', 'high', 'xhigh', 'max']),
+      ]);
+      await fx.boot({ over: { go_free: { enabled: false }, primary_models: ['kimi-k3.2-flash', 'MiniMax-M3.1-Flash', 'glm-5.3-flash'] } });
+      fx.resetHits();
+      await fx.state();
+      t.ok(await waitUntil(async () => {
+        const map = Object.fromEntries(((await fx.state()).forceModels || []).map(m => [m.as, m.efforts]));
+        return JSON.stringify(map['kimi-k3.2-flash']) === '["low","high","max"]' && JSON.stringify(map['deepseek-v4.1-flash']) === '["low","high","max"]';
+      }, { timeoutMs: 6000 }), '25c go_free 关闭时 ?json=1 懒加载 OpenCode 目录并填充 3 档');
+      const lazyMap = Object.fromEntries(((await fx.state()).forceModels || []).map(m => [m.as, m.efforts]));
+      t.eq([lazyMap['MiniMax-M3.1-Flash'], lazyMap['glm-5.3-flash'], fx.catalogHits.length], [['low', 'medium', 'high', 'xhigh', 'max'], ['low', 'medium', 'high', 'xhigh', 'max'], 1], '25c 懒加载只请求 1 次目录且未返回模型兜底 5 档');
     } finally { await fx.close(); }
   }
 
