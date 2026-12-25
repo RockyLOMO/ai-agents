@@ -75,16 +75,16 @@ jobs:
           SKIP_REHEARSAL: ${{ inputs.skip_rehearsal || false }}
           FORCE_DEPLOY: ${{ inputs.force || false }}
         run: |
-          $argsList = @(
-            '-Action', 'Deploy',
-            '-SshTarget', $env:SSH_TARGET,
-            '-SshPort', $env:SSH_PORT,
-            '-SshKey', (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519'),
-            '-SkipVerify'
-          )
-          if ($env:SKIP_REHEARSAL -eq 'true') { $argsList += '-SkipRehearsal' }
-          if ($env:FORCE_DEPLOY -eq 'true') { $argsList += '-Force' }
-          & './.ai-agents/relay-hub/scripts/deploy/deploy_anzhi.ps1' @argsList
+          $params = @{
+            Action     = 'Deploy'
+            SshTarget  = $env:SSH_TARGET
+            SshPort    = $env:SSH_PORT
+            SshKey     = (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519')
+            SkipVerify = $true
+          }
+          if ($env:SKIP_REHEARSAL -eq 'true') { $params.SkipRehearsal = $true }
+          if ($env:FORCE_DEPLOY -eq 'true') { $params.Force = $true }
+          & './.ai-agents/relay-hub/scripts/deploy/deploy_anzhi.ps1' @params
 
       - name: Verify live status
         shell: pwsh
