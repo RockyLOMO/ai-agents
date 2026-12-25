@@ -96,7 +96,7 @@ jobs:
             -Action Status `
             -SshTarget $env:SSH_TARGET `
             -SshPort $env:SSH_PORT `
-            -SshKey (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519')
+            -SshKey (Join-Path $env:RUNNER_TEMP 'anzhi_ed25519') *>&1 | ForEach-Object { "$_" }
           Write-Host ($out -join "`n")
           $line = ($out | Where-Object { $_ -match '^Remote live:\s*(\{.*\})$' } | Select-Object -Last 1)
           if (-not $line) { throw "Missing Remote live JSON line" }
