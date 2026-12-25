@@ -531,13 +531,13 @@ export class AdaptiveConcurrency {
     const raw = typeof w.getBytes === 'function' ? Number(w.getBytes()) : Number(w.bodyBytes);
     return Number.isFinite(raw) && raw > 0 ? raw : 0;
   }
-  _waiterPriority(w) {
+  _waiterPriority(w, key = '') {
     if (typeof this.priorityOf === 'function' && w.session) {
-      const p = this.priorityOf(w.session);
-      if (Number.isFinite(p)) return p > 0 ? 1 : p < 0 ? -1 : 0;
+      const p = this.priorityOf(w.session, key);
+      if (Number.isFinite(p)) return Math.max(-2, Math.min(2, Math.trunc(p)));
     }
     const p = Number(w.priority);
-    return Number.isFinite(p) ? (p > 0 ? 1 : p < 0 ? -1 : 0) : 0;
+    return Number.isFinite(p) ? Math.max(-2, Math.min(2, Math.trunc(p))) : 0;
   }
   isEngaged(key) { const s = this.gates.get(key); return !!(s && s.limit < Infinity); }
   inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
@@ -559,9 +559,9 @@ export class AdaptiveConcurrency {
     if (s.queue.length > 0) return true;
     if (this.boost > 0) {
       const reqBytes = Number(bodyBytes) > 0 ? Number(bodyBytes) : 0;
-      const myPrio = this._waiterPriority({ session, priority });
+      const myPrio = this._waiterPriority({ session, priority }, key);
       const sat = this._isSaturated(s);
-      const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+      const higherQueued = s.queue.some(w => this._waiterPriority(w, key) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
       if (allowBoost && s.inFlight < s.limit + 1 && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) return false;
       return true;
     }
@@ -577,9 +577,9 @@ export class AdaptiveConcurrency {
     if (s.queue.length === 0 && s.lastLimitAt > 0 && now - s.lastLimitAt >= this.idleResetMs) return false;
     if (s.inFlight < s.limit && now >= s.pauseUntil) return false;
     const reqBytes = Number(bodyBytes) > 0 ? Number(bodyBytes) : 0;
-    const myPrio = this._waiterPriority({ session, priority });
+    const myPrio = this._waiterPriority({ session, priority }, key);
     const sat = this._isSaturated(s);
-    const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+    const higherQueued = s.queue.some(w => this._waiterPriority(w, key) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
     if (allowBoost && this.boost > 0 && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) return false;
     if (this.boost === 0 && s.inFlight >= s.limit && now >= s.pauseUntil && this._canProbeUp(s, now)) return false;
     return true;
@@ -592,7 +592,7 @@ export class AdaptiveConcurrency {
   }
   _scheduleBoostResume(key, s, now) {
     this._clearBoostTimer(s);
-    if (!(this.boost > 0) || s.limit === Infinity || s.boostPauseUntil <= now || s.queue.length === 0 || this._boostWaiterIndex(s, now) < 0) return;
+    if (!(this.boost > 0) || s.limit === Infinity || s.boostPauseUntil <= now || s.queue.length === 0 || this._boostWaiterIndex(key, s, now) < 0) return;
     const waitMs = Math.max(10, s.boostPauseUntil - now);
     s.boostResumeTimer = setTimeout(() => {
       s.boostResumeTimer = null;
@@ -643,12 +643,12 @@ export class AdaptiveConcurrency {
       for (const [k, rec] of s.sessionRetryT0) if (rec.expiresAt <= now) s.sessionRetryT0.delete(k);
     }
   }
-  _fairHeadIndex(s, now) {
+  _fairHeadIndex(key, s, now) {
     if (!s.queue.length) return -1;
     let bestIdx = -1, bestPrio = -Infinity, bestActive = Infinity, bestEffT0 = Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       const w = s.queue[i];
-      const prio = this._waiterPriority(w);
+      const prio = this._waiterPriority(w, key);
       const active = this.fair && w.session ? (s.sessionActive.get(w.session) || 0) : 0;
       const busy = this.fair && w.session ? this._decayedBusy(s, w.session, now) : 0;
       const effT0 = this.fair ? w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5) : w.t0;
@@ -658,17 +658,17 @@ export class AdaptiveConcurrency {
     }
     return bestIdx;
   }
-  _popFairWaiter(s, now, requireBoost = false) {
+  _popFairWaiter(key, s, now, requireBoost = false) {
     if (!s.queue.length) return null;
     if (!requireBoost) {
-      const idx = this._fairHeadIndex(s, now);
+      const idx = this._fairHeadIndex(key, s, now);
       return idx >= 0 ? s.queue.splice(idx, 1)[0] : null;
     }
     let bestIdx = -1, bestPrio = -Infinity, bestActive = Infinity, bestEffT0 = Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       const w = s.queue[i];
       if (!w.allowBoost) continue;
-      const prio = this._waiterPriority(w);
+      const prio = this._waiterPriority(w, key);
       const active = this.fair && w.session ? (s.sessionActive.get(w.session) || 0) : 0;
       const busy = this.fair && w.session ? this._decayedBusy(s, w.session, now) : 0;
       const effT0 = this.fair ? w.t0 + Math.min(this.fairPenaltyCapMs, busy * 0.5) : w.t0;
@@ -678,19 +678,19 @@ export class AdaptiveConcurrency {
     }
     return bestIdx >= 0 ? s.queue.splice(bestIdx, 1)[0] : null;
   }
-  _boostWaiterIndex(s, now) {
+  _boostWaiterIndex(key, s, now) {
     if (!s.queue.length) return -1;
-    const headIdx = this._fairHeadIndex(s, now);
+    const headIdx = this._fairHeadIndex(key, s, now);
     const sat = this._isSaturated(s);
     const head = headIdx >= 0 ? s.queue[headIdx] : null;
-    const headPrio = head ? this._waiterPriority(head) : -Infinity;
+    const headPrio = head ? this._waiterPriority(head, key) : -Infinity;
     const headCanBoost = !!(head && head.allowBoost && !(sat && this._waiterBytes(head) > this.boostLargeBytes));
     let bestIdx = -1, bestPrio = -Infinity, bestBytes = Infinity, bestT0 = -Infinity;
     for (let i = 0; i < s.queue.length; i++) {
       if (i === headIdx) continue;
       const w = s.queue[i];
       if (!w.allowBoost) continue;
-      const prio = this._waiterPriority(w);
+      const prio = this._waiterPriority(w, key);
       if (headCanBoost && prio < headPrio) continue;
       const bytes = this._waiterBytes(w);
       if (prio > bestPrio || (prio === bestPrio && (bytes < bestBytes || (bytes === bestBytes && w.t0 > bestT0)))) {
@@ -700,8 +700,8 @@ export class AdaptiveConcurrency {
     if (bestIdx >= 0) return bestIdx;
     return headCanBoost ? headIdx : -1;
   }
-  _popBoostWaiter(s, now) {
-    const idx = this._boostWaiterIndex(s, now);
+  _popBoostWaiter(key, s, now) {
+    const idx = this._boostWaiterIndex(key, s, now);
     return idx >= 0 ? s.queue.splice(idx, 1)[0] : null;
   }
   _maybeDisengage(key, s, now) {
@@ -751,7 +751,7 @@ export class AdaptiveConcurrency {
     if (now < s.pauseUntil) return;
     if (this.boost === 0 && s.queue.length > 0 && s.inFlight >= s.limit && this._canProbeUp(s, now)) this._startProbeUp(key, s, now);
     while (s.inFlight < s.limit && s.queue.length > 0) {
-      const waiter = this._popFairWaiter(s, now, false);
+      const waiter = this._popFairWaiter(key, s, now, false);
       if (!waiter) break;
       s.inFlight++;
       this._incSession(s, waiter.session);
@@ -762,7 +762,7 @@ export class AdaptiveConcurrency {
     const boostMax = this._boostMaxInFlight(s);
     if (this.boost > 0 && s.limit < Infinity && now >= s.boostPauseUntil) {
       while (s.inFlight < boostMax && s.queue.length > 0) {
-        const waiter = this._popBoostWaiter(s, now);
+        const waiter = this._popBoostWaiter(key, s, now);
         if (!waiter) break;
         s.inFlight++; s.totalBoosted++;
         this._incSession(s, waiter.session);
@@ -773,7 +773,7 @@ export class AdaptiveConcurrency {
     if (s.queue.length > 0) {
       if (this.boost > 0 && s.limit < Infinity) {
         this._clearProbeTimer(s);
-        if (s.boostPauseUntil > now && this._boostWaiterIndex(s, now) >= 0) this._scheduleBoostResume(key, s, now);
+        if (s.boostPauseUntil > now && this._boostWaiterIndex(key, s, now) >= 0) this._scheduleBoostResume(key, s, now);
       } else {
         this._scheduleProbe(key, s, now);
       }
@@ -796,9 +796,9 @@ export class AdaptiveConcurrency {
     }
     const reqBytesRaw = typeof getBytes === 'function' ? Number(getBytes()) : Number(bodyBytes);
     const reqBytes = Number.isFinite(reqBytesRaw) && reqBytesRaw > 0 ? reqBytesRaw : 0;
-    const myPrio = this._waiterPriority({ session, priority });
+    const myPrio = this._waiterPriority({ session, priority }, key);
     const sat = this._isSaturated(s);
-    const higherQueued = s.queue.some(w => this._waiterPriority(w) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
+    const higherQueued = s.queue.some(w => this._waiterPriority(w, key) > myPrio && w.allowBoost && !(sat && this._waiterBytes(w) > this.boostLargeBytes));
     if (allowBoost && this.boost > 0 && s.limit < Infinity && s.inFlight < this._boostMaxInFlight(s) && now >= s.pauseUntil && now >= s.boostPauseUntil && !(sat && reqBytes > this.boostLargeBytes) && !higherQueued) {
       s.inFlight++; s.totalBoosted++;
       this._incSession(s, session);
@@ -848,7 +848,7 @@ export class AdaptiveConcurrency {
       let at = s.queue.length;
       while (at > 0 && s.queue[at - 1].t0 > t0) at--;
       s.queue.splice(at, 0, waiter);
-      if (this.boost > 0 && s.limit < Infinity && s.boostPauseUntil > now && this._boostWaiterIndex(s, now) >= 0) this._scheduleBoostResume(key, s, now);
+      if (this.boost > 0 && s.limit < Infinity && s.boostPauseUntil > now && this._boostWaiterIndex(key, s, now) >= 0) this._scheduleBoostResume(key, s, now);
       else if (this.boost === 0) this._scheduleProbe(key, s, now);
       if (signal) signal.addEventListener('abort', waiter.cancel, { once: true });
       timer = setTimeout(() => {

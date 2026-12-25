@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25a`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25b`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,16 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-25b 强制模型立即切换 + 强制/高优会话并发保护与排队提权
+
+- **改了什么（保持 9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
+  - `core/session-store.mjs`：`force` 持久化仅在 `immediate === true` 时写入（默认省略）。
+  - `core/transport.mjs`：`AdaptiveConcurrency` 传递 `priorityOf(sid, scopeKey)`，优先级范围扩展至 `[-2, 2]`（`优先+强制=2 > 优先=1 == 普通+强制=1 > 普通=0 > 低优=-1`）。
+  - `core/model-router.mjs`：移除 `useForcedModel` 中旧 `concurrent-overflow` 绑定对强制模型的压制；高优会话（`priority > 0`）溢出绑定满 5 分钟后不再受 `modelAtCeiling` 阻塞回切；支持 `force.immediate` 在工具循环中也立即跨模型切换（仍受上下文/输出/能力硬上限与夜间硬规则约束）。
+  - `core/go-free-pool.mjs`：`buildFreeSegment` 接收并透传 `forced` 至 `validateSwitch`。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-25b'`；`effectivePriorityOf` 为命中强制模型的会话自动 `+1` 排队优先级；`isOverflowEligible` 排除强制模型会话与高优会话（哪怕空闲 ≥ 5 分钟也不溢出分流到兜底模型如 `glm-5.4`，改为留在目标模型队列优先等待；额度耗尽/503 仍遵循 `允许兜底 / 不兜底`）；`POST ?force=1` 支持布尔 `immediate`；看板「会话」tab `.fwrap` 新增第 4 个下拉 `.fi`（`安全点切 / 立即切`，保持 14 列）。
+- **版本 / 快照**：`BUILD = '2026-12-25b'`，入口 SHA-256 前 16 位 `D04B7AD284345A35`，快照 `builds\relay-retry-proxy.2026-12-25b\`（2026-12-25 12:33:47 已发布上线）。
 
 ## 2026-12-25a 上游不可达监测与实时区红色告警
 

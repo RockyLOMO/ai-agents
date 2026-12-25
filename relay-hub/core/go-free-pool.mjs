@@ -2184,6 +2184,7 @@ export class GoFreePool {
     attemptedFreeIds = null,
     now = this.now(),
     count = false,
+    forced = false,
   } = {}) {
     const cfg = this.getConfig() || GO_FREE_DEFAULTS;
     const snap = this.snapshot;
@@ -2356,7 +2357,7 @@ export class GoFreePool {
         const v = validateSwitch({
           to: { logicalModel: pinnedId, providerId: GO_PROVIDER, caps: probeCap },
           from: { logicalModel: compat.fromModel, providerId: GO_PROVIDER, caps: compat.fromCaps || probeCap },
-          policy: compat.policy, forced: false, midLoop: compat.midLoop, estimate: compat.estimate,
+          policy: compat.policy, forced: !!forced, midLoop: compat.midLoop, estimate: compat.estimate,
           maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice, imageMimes: compat.imageMimes,
         });
         result.reject = {
@@ -2415,7 +2416,7 @@ export class GoFreePool {
         const v = validateSwitch({
           to: { logicalModel: m.id, providerId: GO_PROVIDER, caps: probeCap },
           from: { logicalModel: compat.fromModel, providerId: GO_PROVIDER, caps: compat.fromCaps || probeCap },
-          policy: compat.policy, forced: false, midLoop: compat.midLoop, estimate: compat.estimate,
+          policy: compat.policy, forced: !!forced, midLoop: compat.midLoop, estimate: compat.estimate,
           maxTokens: compat.maxTokens, needs: compat.needs, toolChoice: compat.toolChoice, imageMimes: compat.imageMimes,
         });
         bumpSkip(v.code || 'incompatible');

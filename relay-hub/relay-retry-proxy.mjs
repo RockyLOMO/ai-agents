@@ -220,6 +220,12 @@
 //   · 这个请求不再选的 key（shunned）：正常选 key、额度错误后的 key 轮换、half-open 回探统一带着这份名单（KeyPool 的 candidates / earliestKey / tryProbe 多一个
 //     skip）。17e 只在正常选 key 那一处过滤，同一个请求刚说过"不再用它发送"，转头又拿它回探 / 重发。池里的 key 都被这个请求放弃过 → 它不回探，也不占
 //     回探的名额（probing、回探节奏都不动）—— 别的请求照常回探、恢复。
+// 2026-12-25b（强制模型立即切换 + 强制/高优会话并发额度保护与排队提权）：
+//   ① entry.force 新增 immediate（默认 false = 安全点切，true = 立即切，持久化省略默认）；POST ?force=1 校验并保存 immediate，会话 tab .fwrap 新增第 4 个下拉 .fi（保持 14 列），
+//      开启「立即切」后跨模型在工具循环中也立即切换（仍受上下文/输出/能力硬上限与夜间硬规则约束）；
+//   ② 并发触顶溢出保护（isOverflowEligible）：强制了当前模型（哪怕空闲满 5 分钟）或并发优先级设为「优先」的会话，一律不溢出分流到兜底模型（如 glm-5.4），留在目标模型队列里优先等待；
+//      高优会话（priority > 0）在并发溢出绑定满 5 分钟后也不再被目标触顶阻塞回切；
+//   ③ AdaptiveConcurrency 支持 priorityOf(sid, scopeKey) 与 [-2, 2] 优先级；入口 effectivePriorityOf 为命中强制模型的会话自动 +1 排队优先级（优先+强制=2 > 优先=1 == 普通+强制=1 > 普通=0 > 低优=-1）。
 // 2026-12-25a（上游不可达实时区红色提醒 + 60s 轻量 DNS/TCP 探针 + 点击重测）：
 //   ① 新增 upstreamHealth 状态跟踪（被动：请求遇 ENOTFOUND/ECONNREFUSED/ETIMEDOUT 等立刻标 down，收到响应头立刻恢复；主动：每 60s 轻量 DNS+TCP 握手探测，夜间跳过 new-api）；
 //   ② 看板实时条 .rt-strip 在上游不可达时显示红色告警胶囊（原因 + 排查提示 + 持续分钟，点击 POST ?upstream_check=1 立即重测）；上游详情抽屉同步展示不可达标记与探测 RTT；
@@ -313,7 +319,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-25a';
+const BUILD = '2026-12-25b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -553,7 +559,17 @@ function plainChat(h, body) {
 }
 let primary = transport.addEndpoint(PRIMARY, cfg.upstream, cfg.max_concurrent);   // 主站 New API
 primary.spec = cfg;
-const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log, priorityOf: sid => store.priorityOf(sid) });
+const effectivePriorityOf = (sid, scopeKey = '') => {
+  const base = store.priorityOf(sid);
+  if (!SNAP.forceOn || !sid) return base;
+  const f = store.forceOf(sid);
+  if (!f) return base;
+  if (!scopeKey) return base + 1;
+  const sep = scopeKey.indexOf('|');
+  const scopeModel = sep >= 0 ? scopeKey.slice(sep + 1) : scopeKey;
+  return scopeModel === f.model ? base + 1 : base;
+};
+const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log, priorityOf: effectivePriorityOf });
 const rgBusyUntil = new Map();                            // 2026-12-23a：共享 3 秒软繁忙提示（provider|model|relayGroup → 到期毫秒），只用来优先挑没刚撞限流的中转分组，不熔断
 let UP = primary.url;
 const upstreams = [primary];                              // 页面和健康检查按这个顺序列各上游（主站永远排第一）
@@ -1298,7 +1314,7 @@ async function handle(clientReq, clientRes, rawBody) {
     const fromCaps = binding?.via === GO_FREE_ALIAS && binding.model === fm
       ? (goFreePool?.snapshot.byModel.get(fm)?.caps || goFreePool?.snapshot.unavailable.find(u => u.id === fm)?.caps || registry.caps(fm, fromProv))
       : registry.caps(fm, fromProv);
-    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: fromCaps }, policy: snap.policy, forced: decision.forcedByDeadline,
+    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: fromCaps }, policy: snap.policy, forced: !!(decision.forcedByDeadline || decision.forceImmediate),
       midLoop: isMsg && !!h && !h.safe, estimate: h ? estimateContext(h, st) || 0 : 0, maxTokens: count ? 0 : (h?.maxTokens || 0), needs: count ? {} : needsFor(h), toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     if (!v.ok) { lastCheck = (v.code + '：' + v.reason).slice(0, 160); log(`跨模型校验没有通过：${fm} → ${to.logicalModel}@${to.providerId}（${v.code}）${v.reason} ${clientReq.url}`); }
     return v;
@@ -1341,6 +1357,8 @@ async function handle(clientReq, clientRes, rawBody) {
   let wsProbeTokens = null;                               // 本请求持有的工作区 429 恢复试请求令牌（惰性分配，finish 幂等释放）
   let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '', concOverflowed = false;   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403；是否触发触顶溢出兜底
   const isOverflowEligible = async model => {
+    if (force && decision.intentRuleId === 'manual-force' && force.model === model) return false;
+    if (hasSession && sKey && store.priorityOf(sKey) > 0) return false;
     if (hasSession && preBinding && preBinding.model === model) {
       if (preActive > 0 || !preLastCompleted) return false;
       if (Math.max(0, t0 - preLastCompleted) < snap.concOverflowIdleMs) return false;
@@ -1475,7 +1493,7 @@ async function handle(clientReq, clientRes, rawBody) {
         history: count ? null : decision.history, calib: entryNow?.stats,
         policy: snap.policy, binding: nestedCount?.binding || ((isGoDirect || (isForcedGoFree && binding?.via === GO_FREE_ALIAS)) ? binding : null),
         fromCaps: binding?.model ? (binding.via === GO_FREE_ALIAS ? (goFreePool.snapshot.byModel.get(binding.model)?.caps || goFreePool.snapshot.unavailable.find(u => u.id === binding.model)?.caps) : registry.caps(binding.model, binding.providerId)) || null : null,
-        attemptedFreeIds, now, count,
+        attemptedFreeIds, now, count, forced: !!(isForcedGoFree && decision.forceImmediate),
       });
       if (chat && !seg.stop && SNAP.goFree?.enabled) {
         if (count && (binding?.providerId === FLASH_PROVIDER || (flash && !binding && seg.reject?.code === 'go-free-empty'))) {
@@ -1942,13 +1960,6 @@ async function handle(clientReq, clientRes, rawBody) {
         const getBytes = () => (body instanceof Buffer ? body.length : wholeBuf ? wholeBuf.length : live ? (live.buf ? live.buf.length : live.len) : Buffer.isBuffer(rawBody) ? rawBody.length : 0) || knownBytes;
         if (u.lv === levels[0] && snap.CONC_OVERFLOW && adaptive.shouldOverflow(scopeNow, { allowBoost, bodyBytes: knownBytes, session: modelSession })) {
           if (await isOverflowEligible(model)) {
-            if (decision.forceFallbackDisabled && decision.forceHasConfiguredChain) {
-              const ra = Math.max(1, Math.min(5, snap.retry.finalRetryAfterS));
-              tr.reason = '并发触顶，强制模型已关兜底';
-              tr.errMsg = quotaMsg(`模型 ${model} 并发已达动态上限，当前会话强制该模型且关闭兜底，直接返回错误`, redact);
-              log(`动态并发 [${scopeNow}] 已达压榨上限，会话强制 ${model} 且关闭兜底，直接返回 429 ${clientReq.url}${tag()}`);
-              return replyJson(clientRes, 429, errorBody('rate_limit_error', `Upstream concurrent limit saturated on forced model ${model}; fallback is disabled for this session (relay-retry-proxy).`), { 'retry-after': String(ra), 'x-relay-proxy-reject': 'force-fallback-disabled' });
-            }
             if (await nextCandidate()) {
               const nextU = units.slice(ui + 1).find(x => !x.done);
               adaptive.noteOverflow(scopeNow);
@@ -2894,7 +2905,7 @@ function savePersist(reason, quiet, onlyDirty) {         // 同步写（文件�
     return { ok: false, why: msg };
   }
 }
-function restoreSessions(o) { return store.restore(o.sessions, { statsOf: sessionStatsOf, providerOf: m => registry.providersOf(m)[0] || PRIMARY, forceOk: f => f && forceNameOk(f.model) && forceNameOk(canon(f.model)) ? { model: canon(f.model), as: forceNameOk(f.as) && canon(f.as) === canon(f.model) ? f.as : canon(f.model), ...(FORCE_EFFORTS.includes(f.effort) ? { effort: f.effort } : {}), ...(f.fallback === false ? { fallback: false } : {}), at: isNum(f.at) ? f.at : 0 } : null }); }
+function restoreSessions(o) { return store.restore(o.sessions, { statsOf: sessionStatsOf, providerOf: m => registry.providersOf(m)[0] || PRIMARY, forceOk: f => f && forceNameOk(f.model) && forceNameOk(canon(f.model)) ? { model: canon(f.model), as: forceNameOk(f.as) && canon(f.as) === canon(f.model) ? f.as : canon(f.model), ...(FORCE_EFFORTS.includes(f.effort) ? { effort: f.effort } : {}), ...(f.fallback === false ? { fallback: false } : {}), ...(f.immediate === true ? { immediate: true } : {}), at: isNum(f.at) ? f.at : 0 } : null }); }
 function importSessions(o, info) {                       // 16h 以前留下的页面 JSON：会话只有统计（ID 只给前 12 位），没有绑定 → 从最近记录里补（请求的是 Flash、记在 glm-5.4 上的 = 那时绑在 GLM 上）
   const ss = (Array.isArray(o.sessions) ? o.sessions : []).map(sessionStatsOf).filter(st => st && /^[\da-f]{12}$/.test(st.id)).slice(0, SNAP.SESSION_MAX);   // 页面 JSON 里新的在前：放不下的（超出上限的）是最久没活动的，不收
   const lastOf = new Map();
@@ -2994,7 +3005,7 @@ function sessionList(fl) {                                // "会话"tab / JSON 
     if (e.deferred) extra.deferred = { rule: e.deferred.rule, reason: e.deferred.reason, at: e.deferred.at };   // 想切到别的模型、但这段历史过不了跨模型校验：在等安全点
     if (e.priority === 1 || e.priority === -1) extra.priority = e.priority;
     if (!e.force && !note && !Object.keys(extra).length) return e.stats;
-    return { ...e.stats, ...extra, ...(e.force ? { force: { model: e.force.model, as: forceAs(e.force, fl), ...(forceEffortOf(e.force) ? { effort: forceEffortOf(e.force) } : {}), ...(e.force.fallback === false ? { fallback: false } : {}), at: e.force.at } } : {}), ...(note ? { note } : {}) };
+    return { ...e.stats, ...extra, ...(e.force ? { force: { model: e.force.model, as: forceAs(e.force, fl), ...(forceEffortOf(e.force) ? { effort: forceEffortOf(e.force) } : {}), ...(e.force.fallback === false ? { fallback: false } : {}), ...(e.force.immediate === true ? { immediate: true } : {}), at: e.force.at } } : {}), ...(note ? { note } : {}) };
   }).filter(Boolean).reverse();
 }
 function recentData() {
@@ -3344,12 +3355,12 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const missing = s.force && !fModels.some(m => m.as === s.force.as);   // 强制的写法已经不在清单里（JSON 里的 as 按清单换算过，见 forceAs）
     const eff = s.force && FORCE_EFFORTS.includes(s.force.effort) ? s.force.effort : '';   // 2026-12-22c：思考级别下拉框和模型下拉框放在同一格（仍是第 13 列），改哪个都把这两个值一起 POST 上去
     const effTip = '强制思考级别（output_config.effort）：「思考跟随」= 不改客户端发来的思考级别；选 low / medium / high / max 后这个会话的 /v1/messages 请求都带上该思考级别（请求里关了 thinking 的会改成 adaptive）。要先选一个强制模型';
-    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(s.force.model === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(s.force.model)[0] || PRIMARY))} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${FORCE_EFFORTS.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select><select class="ff${s.force && s.force.fallback === false ? ' off' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型兜底"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型触发兜底（额度耗尽、503 或并发触顶溢出）时的策略：允许兜底 = 按模型兜底链切换；不兜底 = 直接报错返回"><option value="1"${!s.force || s.force.fallback !== false ? ' selected' : ''}>允许兜底</option><option value="0"${s.force && s.force.fallback === false ? ' selected' : ''}>不兜底</option></select></div></td>`;
+    return `<td class="fc"><div class="fwrap"><select class="fm${s.force ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型"${SNAP.forceOn ? '' : ' disabled'} title="${s.force ? `自 ${fmtDay(s.force.at)} ${fmtClock(s.force.at)} 起强制；选「跟随规则」取消` : '给这个会话指定模型；选了之后走该模型原本的路由'}"><option value="">跟随规则</option>${s.force && missing ? `<option value="${esc(s.force.as)}" selected>${upstreamName(s.force.model === GO_FREE_ALIAS ? GO_PROVIDER : (registry.providersOf(s.force.model)[0] || PRIMARY))} · ${esc(s.force.as)}（已不在可选范围）</option>` : ''}${fModels.map(m => `<option value="${esc(m.as)}"${s.force && s.force.as === m.as ? ' selected' : ''}>${upstreamName(m.via)} · ${esc(m.as)}</option>`).join('')}</select><select class="fe${eff ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制思考级别"${SNAP.forceOn ? '' : ' disabled'} title="${esc(effTip)}"><option value="">思考跟随</option>${FORCE_EFFORTS.map(v => `<option value="${v}"${eff === v ? ' selected' : ''}>思考 ${v}</option>`).join('')}</select><select class="ff${s.force && s.force.fallback === false ? ' off' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型兜底"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型触发兜底（额度耗尽、503）时的策略：允许兜底 = 按模型兜底链切换；不兜底 = 直接报错返回。强制模型的会话不会因并发触顶被溢出分流，且自动提高排队优先级"><option value="1"${!s.force || s.force.fallback !== false ? ' selected' : ''}>允许兜底</option><option value="0"${s.force && s.force.fallback === false ? ' selected' : ''}>不兜底</option></select><select class="fi${s.force && s.force.immediate === true ? ' on' : ''}" data-sid="${esc(s.id)}" aria-label="强制模型切换时机"${SNAP.forceOn && s.force ? '' : ' disabled'} title="强制模型切换时机：安全点切 = 工具循环结束后再切（默认，更稳）；立即切 = 下一条请求立刻强制切过去（工具循环中也直接切，仍校验上下文和能力硬上限）"><option value="0"${!s.force || s.force.immediate !== true ? ' selected' : ''}>安全点切</option><option value="1"${s.force && s.force.immediate === true ? ' selected' : ''}>立即切</option></select></div></td>`;
   };
   const prioCell = s => {
     const p = s.priority === 1 ? 1 : s.priority === -1 ? -1 : 0;
     const cls = p > 0 ? ' hi' : p < 0 ? ' lo' : '';
-    return `<td class="pc"><select class="sp${cls}" data-sid="${esc(s.id)}" aria-label="并发优先级" title="并发限流排队优先级：优先 > 普通 > 低优"><option value="1"${p === 1 ? ' selected' : ''}>优先</option><option value="0"${p === 0 ? ' selected' : ''}>普通</option><option value="-1"${p === -1 ? ' selected' : ''}>低优</option></select></td>`;
+    return `<td class="pc"><select class="sp${cls}" data-sid="${esc(s.id)}" aria-label="并发优先级" title="并发限流排队优先级：优先 > 普通 > 低优；设为「优先」或已强制模型的会话不会因并发触顶被溢出到兜底模型"><option value="1"${p === 1 ? ' selected' : ''}>优先</option><option value="0"${p === 0 ? ' selected' : ''}>普通</option><option value="-1"${p === -1 ? ' selected' : ''}>低优</option></select></td>`;
   };
   const sessionRows = cur === 'sessions' && d.sessions.map(s => {
     // 数值和"调用"tab 一样带 K / M（2026-12-16e），鼠标停上去是精确数；"时间"只写时刻，日期在鼠标提示里（最近压缩那一格隔着几天，日期照写）
@@ -3654,20 +3665,23 @@ const PAGE_JS = String.raw`<script>
         .catch(function (e2) { sp.disabled = false; err.textContent = ''; err.appendChild(document.createTextNode('优先级没设置上（' + e2.message + '），下一轮刷新会改回去')); });
       return;
     }
-    var s = e.target.closest('select.fm,select.fe,select.ff');
+    var s = e.target.closest('select.fm,select.fe,select.ff,select.fi');
     if (!s) return;
-    var box = s.closest('.fwrap') || s.parentNode, fm = box ? box.querySelector('select.fm') : null, fe = box ? box.querySelector('select.fe') : null, ff = box ? box.querySelector('select.ff') : null;
-    var model = fm ? fm.value : '', effort = fe ? fe.value : '', fallback = ff ? ff.value !== '0' : true;
+    var box = s.closest('.fwrap') || s.parentNode, fm = box ? box.querySelector('select.fm') : null, fe = box ? box.querySelector('select.fe') : null, ff = box ? box.querySelector('select.ff') : null, fi = box ? box.querySelector('select.fi') : null;
+    var model = fm ? fm.value : '', effort = fe ? fe.value : '', fallback = ff ? ff.value !== '0' : true, immediate = fi ? fi.value === '1' : false;
     if (s.classList.contains('fe') && !model && effort) {   // 没选强制模型时不能单选思考级别：本地退回「思考跟随」并提示，不发请求
       s.value = ''; err.textContent = ''; err.appendChild(document.createTextNode('先选一个强制模型，再选思考级别')); return;
     }
     if (s.classList.contains('ff') && !model) {             // 没选强制模型时不能单设是否兜底
       s.value = '1'; err.textContent = ''; err.appendChild(document.createTextNode('先选一个强制模型，再设置是否兜底')); return;
     }
-    if (!model) { effort = ''; fallback = true; }           // 选回「跟随规则」取消模型时，思考级别与兜底一起复位
-    else if (s.classList.contains('fm') && !s.classList.contains('on')) { fallback = true; }
+    if (s.classList.contains('fi') && !model) {             // 没选强制模型时不能单设切换时机
+      s.value = '0'; err.textContent = ''; err.appendChild(document.createTextNode('先选一个强制模型，再设置切换时机')); return;
+    }
+    if (!model) { effort = ''; fallback = true; immediate = false; }   // 选回「跟随规则」取消模型时，思考级别、兜底与切换时机一起复位
+    else if (s.classList.contains('fm') && !s.classList.contains('on')) { fallback = true; immediate = false; }
     s.disabled = true;
-    post('?force=1', { session: s.getAttribute('data-sid'), model: model, effort: effort, fallback: fallback })
+    post('?force=1', { session: s.getAttribute('data-sid'), model: model, effort: effort, fallback: fallback, immediate: immediate })
       .then(function () { err.textContent = ''; if (s.blur) s.blur(); load(); })
       .catch(function (e2) { s.disabled = false; err.textContent = ''; err.appendChild(document.createTextNode('强制模型没设置上（' + e2.message + '），下一轮刷新会改回去')); });
   });
@@ -4081,15 +4095,18 @@ tr.gr.offg td{opacity:.72}.gp{color:var(--fb);font-weight:600}
 tr.r td:first-child,tr.sr td:first-child{box-shadow:inset 3px 0 0 var(--gc);border-radius:6px 0 0 6px;padding-left:9px}tr.r td:last-child,tr.sr td:last-child{border-radius:0 6px 6px 0}
 tr.sr.p1 td:first-child{--gc:var(--up)}tr.sr.p2 td:first-child{--gc:var(--up2)}
 code.sid{font:12px ui-monospace,Consolas,"Courier New",monospace;color:var(--fg);cursor:pointer;border-bottom:1px dashed rgba(143,163,190,.3)}.sid:hover{color:var(--accent)}
-.fwrap{display:inline-flex;align-items:center;gap:4px;flex-wrap:nowrap}
-.fm{width:170px;min-width:136px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
+.fwrap{display:inline-flex;align-items:center;gap:3px;flex-wrap:nowrap}
+.fm{width:156px;min-width:130px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
 .fm:hover,.fe:hover{border-color:var(--dim)}
 .fm.on,.fe.on{color:var(--accent);border-color:var(--accent);font-weight:600}
-.fe{width:82px;min-width:74px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
-.ff{width:72px;min-width:66px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
+.fe{width:76px;min-width:70px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer;text-overflow:ellipsis}
+.ff{width:68px;min-width:64px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
 .ff:hover:not(:disabled){border-color:var(--dim)}
 .ff.off{color:var(--er);border-color:var(--er);font-weight:600}
-.fm:disabled,.fe:disabled,.ff:disabled{opacity:.55;cursor:default}
+.fi{width:68px;min-width:64px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
+.fi:hover:not(:disabled){border-color:var(--dim)}
+.fi.on{color:var(--fb);border-color:var(--fb);font-weight:600}
+.fm:disabled,.fe:disabled,.ff:disabled,.fi:disabled{opacity:.55;cursor:default}
 .sp{width:56px;height:22px;background:var(--card2);color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:1px 4px;font-size:11px;font-family:inherit;cursor:pointer}
 .sp:hover{border-color:var(--dim)}
 .sp.hi{color:var(--ok);border-color:var(--ok);font-weight:600}
@@ -4215,7 +4232,8 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
   table.ts select.fm{flex:1 1 160px;min-width:0;width:auto}
   table.ts select.fe{flex:1 1 92px;min-width:0;width:auto}
   table.ts select.ff{flex:0 1 82px;min-width:0;width:auto}
-  table.ts select.fm,table.ts select.fe,table.ts select.ff,table.ts select.sp{min-height:32px;font-size:12px}
+  table.ts select.fi{flex:0 1 82px;min-width:0;width:auto}
+  table.ts select.fm,table.ts select.fe,table.ts select.ff,table.ts select.fi,table.ts select.sp{min-height:32px;font-size:12px}
 }
 @media(max-width:720px){
   body{padding:4px 7px 12px}
@@ -4543,13 +4561,15 @@ function serveWrite(req, res) {
     if (eff && !FORCE_EFFORTS.includes(eff)) return answer(400, { ok: false, error: '思考级别只支持 low / medium / high / max（空字符串 = 跟随客户端）' });
     if (o.fallback !== undefined && o.fallback !== null && typeof o.fallback !== 'boolean') return answer(400, { ok: false, error: 'fallback 要是布尔值（true = 允许兜底，false = 不兜底）' });
     const fb = o.fallback !== false;
-    const list = forceModelList().slice(0, FORCE_LIST_MAX), pick = raw ? list.find(m => m.as === raw) || list.find(m => m.model === canon(raw)) : null;   // 空字符串 = 取消（思考级别与兜底开关一起取消）
+    if (o.immediate !== undefined && o.immediate !== null && typeof o.immediate !== 'boolean') return answer(400, { ok: false, error: 'immediate 要是布尔值（false = 安全点切，true = 立即切）' });
+    const imm = o.immediate === true;
+    const list = forceModelList().slice(0, FORCE_LIST_MAX), pick = raw ? list.find(m => m.as === raw) || list.find(m => m.model === canon(raw)) : null;   // 空字符串 = 取消（思考级别、兜底开关与切换时机一起取消）
     if (raw && !pick) return answer(400, { ok: false, error: '这个模型不在可选范围里' });
     // 校验全部通过才动状态（400 时 entry.force 原封不动）
-    if (pick) entry.force = { model: pick.model, as: pick.as, ...(eff ? { effort: eff } : {}), ...(fb ? {} : { fallback: false }), at: Date.now() }; else delete entry.force;
+    if (pick) entry.force = { model: pick.model, as: pick.as, ...(eff ? { effort: eff } : {}), ...(fb ? {} : { fallback: false }), ...(imm ? { immediate: true } : {}), at: Date.now() }; else delete entry.force;
     tele.dirty = true;
-    log(pick ? `会话 ${id} 强制模型 ${pick.as}${pick.as !== pick.model ? `（归一后 ${pick.model}）` : ''}${eff ? `（思考 ${eff}）` : ''}${fb ? '' : '（不兜底）'}` : `会话 ${id} 取消强制模型`);
-    answer(200, { ok: true, session: id, model: pick ? pick.model : '', as: pick ? pick.as : '', ...(pick && eff ? { effort: eff } : {}), ...(pick && !fb ? { fallback: false } : {}), at: entry.force ? entry.force.at : 0 });
+    log(pick ? `会话 ${id} 强制模型 ${pick.as}${pick.as !== pick.model ? `（归一后 ${pick.model}）` : ''}${eff ? `（思考 ${eff}）` : ''}${fb ? '' : '（不兜底）'}${imm ? '（立即切）' : ''}` : `会话 ${id} 取消强制模型`);
+    answer(200, { ok: true, session: id, model: pick ? pick.model : '', as: pick ? pick.as : '', ...(pick && eff ? { effort: eff } : {}), ...(pick && !fb ? { fallback: false } : {}), ...(pick && imm ? { immediate: true } : {}), at: entry.force ? entry.force.at : 0 });
   });
 }
 function serveRecent(req, res) {                          // 查询页面：?json=1 数据、?ajax=1 页面脚本用的三段 HTML、?settings=1 设置数据，其它 = 整页。返回 true

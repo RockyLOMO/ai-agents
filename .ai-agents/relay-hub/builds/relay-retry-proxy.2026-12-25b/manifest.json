@@ -1,0 +1,55 @@
+{
+ "build": "2026-12-25b",
+ "files": [
+  {
+   "file": "relay-retry-proxy.mjs",
+   "bytes": 474619,
+   "sha256": "D04B7AD284345A35DE26338AC790A5B5050382A0814E62E3A3D0729C9C5855CF"
+  },
+  {
+   "file": "core/config-store.mjs",
+   "bytes": 29667,
+   "sha256": "DA85F349194F3C370E122D3505E9C87CEF1FC15F8E63B9898B6497E6DCEA162B"
+  },
+  {
+   "file": "core/go-free-pool.mjs",
+   "bytes": 132741,
+   "sha256": "30E9D7D83A929B4C86195972C188F1C3EE1418D45D9E2F88516A24651CE9B233"
+  },
+  {
+   "file": "core/key-pool.mjs",
+   "bytes": 27806,
+   "sha256": "5474FAD9DB581808DA4F5476359D16F24C7314BA6DE419C0DDB0A7A9D514BF33"
+  },
+  {
+   "file": "core/model-router.mjs",
+   "bytes": 66246,
+   "sha256": "0B0F2CC6F5594C018BBE2DD54E39DFB3C3C1E7769EF592C49C8480A783584487"
+  },
+  {
+   "file": "core/provider-adapter.mjs",
+   "bytes": 28745,
+   "sha256": "3FFF82CB852A38A9AAC77CB80825CCAF58014D166E1FACD8247B87E149D05CBF"
+  },
+  {
+   "file": "core/provider-router.mjs",
+   "bytes": 4671,
+   "sha256": "2A08BDB821D3BA660228A69E2DBF21E68335E02318C1CA4492B690E8D0E660E5"
+  },
+  {
+   "file": "core/session-store.mjs",
+   "bytes": 13365,
+   "sha256": "0DF856693C8564B93D44CB15A76457E0EA2A253B2B7699DD3B608C8B64944A07"
+  },
+  {
+   "file": "core/telemetry.mjs",
+   "bytes": 36261,
+   "sha256": "1100C9CB9F8A3152785CC255198F1753B2A8908163E27768D2C3DC72935F43F4"
+  },
+  {
+   "file": "core/transport.mjs",
+   "bytes": 68182,
+   "sha256": "AB09438A7F292FBC1FB9D54DCEBDF8DA3EEF740FC41C840EF38494AE1501493A"
+  }
+ ]
+}

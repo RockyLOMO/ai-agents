@@ -408,7 +408,7 @@ export class ModelRouter {
     // 不是夜间硬规则的跨模型意图（时段分流、手动强制、别的 preferModel 规则）是"尽量切"：这段历史过不了跨模型的硬校验（工具循环中且没验证过、
     // 上下文 / 输出超限…）就退回原来的绑定 / 请求的模型，等下一个安全点再切，不报错。夜间规则不在这里让步（该拒的由 handle 按策略回 400）
     const waits = why => why === 'history' || why === 'strict';   // 值得等安全点的原因只有这两种；别的（目标能力没有依据、超上下文 / 输出、缺视觉 / 工具…）等也没用，不在这里让步 —— 由 handle 按策略回明确的 400
-    if (d.crossModel && d.history && !d.nightApplied && !this.switchOk(ctx, d) && waits(this.switchWhy)) {
+    if (d.crossModel && d.history && !d.nightApplied && !d.forceImmediate && !this.switchOk(ctx, d) && waits(this.switchWhy)) {
       const ruleId = d.intentRuleId, reason = this.switchWhy;
       d = this.evaluate({ ...ctx, skip: ruleId }, d.history);
       d.deferred = { ruleId, reason };
@@ -472,7 +472,7 @@ export class ModelRouter {
   switchOk(ctx, d) {
     const reg = this.registry, h = d.history, s = ctx.hasSession ? ctx.session : null, bound = s?.bindings.get(canon(ctx.requested)) || null;
     if (d.intentModel === 'go-free') {
-      if (!ctx.count && h && !h.safe) {
+      if (!ctx.count && h && !h.safe && !d.forceImmediate) {
         this.switchWhy = this.snapshot.policy === 'strict' ? 'strict' : 'history';
         return false;
       }
@@ -483,7 +483,7 @@ export class ModelRouter {
     const needs = count ? {} : { ...historyNeeds(h) };   // 会话强制了思考级别时发送前会把 thinking 改成 adaptive（disabled 不再成立），别再用"请求里关了 thinking"拦跨模型
     if (ctx.force && FORCE_EFFORTS.includes(ctx.force.effort)) needs.thinkingOff = false;
     const v = validateSwitch({ to: { logicalModel: d.intentModel, providerId: toProv, caps: reg.caps(d.intentModel, toProv) },
-      from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy, forced: !!d.forcedByDeadline,
+      from: { logicalModel: d.fromModel, providerId: fromProv, caps: reg.caps(d.fromModel, fromProv) }, policy: this.snapshot.policy, forced: !!(d.forcedByDeadline || d.forceImmediate),
       midLoop: !count && !!h && !h.safe, estimate: count ? 0 : estimateContext(h, s?.stats) || 0, maxTokens: count ? 0 : h.maxTokens, needs, toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     this.switchWhy = v.ok ? '' : v.code;
     return v.ok;
@@ -494,7 +494,7 @@ export class ModelRouter {
       intentModel: ctx.requested, currentModel: ctx.requested, orderedModels: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
       restorePending: false, restoreTarget: null, nightRestore: null,
-      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null, forceFallbackDisabled: false, forceHasConfiguredChain: false };
+      needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null, forceFallbackDisabled: false, forceHasConfiguredChain: false, forceImmediate: false };
     const s = ctx.hasSession ? ctx.session : null;
     const bindingOf = m => (s && m ? s.bindings.get(canon(m)) : null) || null;
     const actualBinding = bindingOf(ctx.requested);        // 这个 requested 最后一次已确认的实际应答绑定（模型 / provider）；fromModel 与历史来源只认它
@@ -574,11 +574,11 @@ export class ModelRouter {
     const isOverflowBound = actualBinding?.by === 'concurrent-overflow' && !!actualBinding.want;
     const overflowIdleMs = snap.concOverflowIdleMs ?? 5 * MIN;
     const overflowIdleOk = isOverflowBound && !ctx.count && idleMs !== null && idleMs >= overflowIdleMs;
-    const overflowOriginBusy = overflowIdleOk && typeof ctx.modelAtCeiling === 'function' && !!ctx.modelAtCeiling(actualBinding.want, now);
+    const overflowOriginBusy = overflowIdleOk && !(s?.priority > 0) && typeof ctx.modelAtCeiling === 'function' && !!ctx.modelAtCeiling(actualBinding.want, now);
     const overflowNeedHistory = overflowIdleOk && !overflowOriginBusy;
     const overflowReturn = overflowNeedHistory && !!h && h.safe;
     const back = isOverflowBound ? overflowReturn : (!!binding?.want && binding.want === ctx.requested);   // 这个会话现在是兜底模型在答（限额 / 故障 / 并发溢出），到了策略允许的时机让出意图、回到原模型
-    if (isNestedFreeActual && h && !h.safe && !ctx.count) {
+    if (isNestedFreeActual && h && !h.safe && !ctx.count && !force?.immediate) {
       const stillInOuter = outerHasGoFree();
       const nf = stillInOuter && typeof ctx.nestedFreeStatus === 'function' ? ctx.nestedFreeStatus(actualBinding, { history: h, policy: snap.policy, estimate: h ? estimateContext(h, s?.stats) || 0 : 0, maxTokens: h?.maxTokens || 0, needs: h ? historyNeeds(h) : {}, toolChoice: h?.toolChoice || '', imageMimes: h?.imageMimes || [], midLoop: false }) : null;
       if (stillInOuter && nf?.ok) {
@@ -618,12 +618,7 @@ export class ModelRouter {
         }
         if (a.type === 'useForcedModel') {
           if (force) {
-            const fm = canon(force.model);
-            if (isOverflowBound && !ctx.count && force.fallback !== false && fm === actualBinding.want && !overflowReturn) {
-              if (overflowNeedHistory && !h) d.needHistory = true;
-              else continue;
-            }
-            return { ruleId: r.id, model: fm, rule: r };
+            return { ruleId: r.id, model: canon(force.model), rule: r };
           }
           continue;
         }
@@ -653,6 +648,10 @@ export class ModelRouter {
     }
     it ||= day;
     d.intentRuleId = it.ruleId; d.intentModel = it.model; d.intentSwitchMode = it.rule?.switch?.mode || 'prefer-safe';
+    if (it.ruleId === 'manual-force' && force?.immediate === true) {
+      d.forceImmediate = true;
+      d.intentSwitchMode = 'force';
+    }
     if (d.intentModel === 'go-free') d.providerAllowed = !allowed || allowed.includes('opencode');
     if (it.kept) d.nightKept = true;
     if (it.pendingRule) { d.pendingSwitch = { target: canon(it.pendingRule.action.model), reason: it.pendingRule.id, deadline: it.deadline }; d.reason = '夜间宽限'; }
@@ -670,6 +669,7 @@ export class ModelRouter {
       }
     } else if (d.restore && d.restoreTarget && d.intentModel === d.restoreTarget.model) d.reason = '夜间结束，恢复原来的模型';
     else if (!d.nightApplied && overflowReturn && d.intentModel === actualBinding.want && !d.reason) d.reason = '并发恢复，切回原模型';
+    else if (!d.nightApplied && d.forceImmediate && d.intentModel !== d.currentModel && h && !h.safe && !d.reason) d.reason = '强制立即切换';
     else if (!restoreEligible && it.ruleId === 'weekday-peak' && !force && actualBinding?.by !== 'weekday-peak') d.reason = '时段分流';
     d.fromModel = d.currentModel;                            // 这段历史是哪个模型生成的：始终是当前 requested 最后一次已确认的实际应答模型
     d.crossModel = d.intentModel !== d.fromModel;

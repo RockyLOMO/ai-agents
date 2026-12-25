@@ -1660,8 +1660,44 @@ try {
         const dForceNoFbNow = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 60e3), force: { model: KIMI, as: KIMI, fallback: false, at: nowO }, modelAtCeiling: () => false, loadHistory: async () => safeBody });
         const dCountStay = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkOvSess(nowO - 6 * 60e3), count: true, modelAtCeiling: () => false, loadHistory: async () => safeBody });
         eq([dStayHot.intentModel, dStayBusy.intentModel, dStayMid.intentModel, dBack.intentModel, dBack.reason, dForceStay.intentModel, dForceBack.intentModel, dForceNoFbNow.intentModel, dCountStay.intentModel],
-          [GLM, GLM, GLM, KIMI, '并发恢复，切回原模型', GLM, KIMI, KIMI, GLM],
-          'MR_OV1 策略 A：未满 5m / 原模型触顶 / 工具循环中均稳在兜底；满 5m 且未触顶且安全点切回原模型；强制同模型且 fallback=false 立即回原模型；count_tokens 保持绑定');
+          [GLM, GLM, GLM, KIMI, '并发恢复，切回原模型', KIMI, KIMI, KIMI, GLM],
+          'MR_OV1 策略 A：未满 5m / 原模型触顶 / 工具循环中均稳在兜底；满 5m 且未触顶且安全点切回原模型；强制同模型立即回原模型（不再被旧溢出绑定压制）；count_tokens 保持绑定');
+        const hiOvSess = mkOvSess(nowO - 6 * 60e3); hiOvSess.priority = 1;
+        const dHiBusyBack = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: hiOvSess, modelAtCeiling: () => true, loadHistory: async () => safeBody });
+        eq([dHiBusyBack.intentModel, dHiBusyBack.reason], [KIMI, '并发恢复，切回原模型'],
+          'MR_OV2 高优会话（priority=1）溢出绑定满 5m 后，即使原模型触顶也在安全点切回原模型');
+        const glmSess = mkSession(nowO, {}, { lastCompleted: nowO });
+        glmSess.bindings.set(GLM, { forModel: GLM, model: GLM, providerId: 'new-api', keyTail: '', group: '', since: nowO, by: 'requested-model', want: '', trusted: true, lastOk: nowO, gen: 1 });
+        const dDefMid = await mrO.resolveIntent({ now: nowO, requested: GLM, requestedRaw: GLM, hasSession: true, session: glmSess, force: { model: KIMI, as: KIMI, at: nowO }, loadHistory: async () => midBody });
+        const dImmMid = await mrO.resolveIntent({ now: nowO, requested: GLM, requestedRaw: GLM, hasSession: true, session: glmSess, force: { model: KIMI, as: KIMI, immediate: true, at: nowO }, loadHistory: async () => midBody });
+        eq([dDefMid.intentModel, dDefMid.deferred?.ruleId, dDefMid.forceImmediate, dImmMid.intentModel, dImmMid.deferred, dImmMid.forceImmediate, dImmMid.intentSwitchMode, dImmMid.reason],
+          [GLM, 'manual-force', false, KIMI, undefined, true, 'force', '强制立即切换'],
+          'MR_IMM1 工具循环中：安全点强制让步留在 GLM；immediate=true 立即切换至 KIMI');
+        const dImmHard = await mrO.resolveIntent({ now: nowO, requested: KIMI, requestedRaw: KIMI, hasSession: true, session: mkSession(nowO), force: { model: GLM, as: GLM, immediate: true, at: nowO }, loadHistory: async () => ({ messages: [{ role: 'user', content: 'hi' }], max_tokens: 999999 }) });
+        eq([dImmHard.intentModel, dImmHard.forceImmediate, mrO.switchOk({ hasSession: true, session: mkSession(nowO), requested: KIMI, force: { model: GLM, as: GLM, immediate: true, at: nowO } }, dImmHard), mrO.switchWhy],
+          [GLM, true, false, 'context'],
+          'MR_IMM2 immediate=true 仍受上下文/输出上限硬校验拦截');
+        const seenKeys = [];
+        const pMap2 = new Map([['p-1', -1], ['p0', 0], ['p1', 1], ['p2', 2]]);
+        const adP4 = new TR.AdaptiveConcurrency({ now: () => ft, boost: 0, fair: true, timerProbe: false, priorityOf: (s, k) => { seenKeys.push(k); return pMap2.get(s) || 0; } });
+        const KP4 = 'new-api|' + KIMI;
+        await adP4.acquire(KP4, null, { session: 'seed' }); adP4.releaseOnLimit(KP4);
+        const hP4 = await adP4.acquire(KP4, null, { session: 'holder' });
+        const ordP4 = [];
+        const qp = ['p-1', 'p0', 'p1', 'p2'].map(id => adP4.acquire(KP4, null, { session: id }).then(r => { ordP4.push(id); return r; }));
+        let relP4 = hP4;
+        for (let i = 0; i < 4; i++) {
+          adP4.release(KP4, { session: 'holder', enteredAt: relP4.enteredAt });
+          await new Promise(r => setImmediate(r));
+          relP4 = { enteredAt: ft };
+        }
+        await Promise.all(qp);
+        eq([ordP4, seenKeys.every(k => k === KP4)], [['p2', 'p1', 'p0', 'p-1'], true], 'AC_PRIO2 AdaptiveConcurrency 传递 scopeKey 并严格按 2 > 1 > 0 > -1 放行');
+        const ssImm = new SS.SessionStore({ now: () => nowO });
+        ssImm.setForce('a'.repeat(64), { model: KIMI, as: KIMI, immediate: true, at: nowO });
+        ssImm.setForce('b'.repeat(64), { model: KIMI, as: KIMI, at: nowO });
+        const snapImm = ssImm.snapshot(nowO);
+        eq([snapImm.find(x => x[0] === 'a'.repeat(64))[3].immediate, 'immediate' in snapImm.find(x => x[0] === 'b'.repeat(64))[3]], [true, false], 'SS_IMM SessionStore.snapshot 仅在 immediate=true 时落盘该字段');
       }
     }
     // 防止上一测试未释放确认计数
@@ -1674,7 +1710,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-25a', '2026-12-25a'], 'J2b buildOf 从入口读出当前版本号（2026-12-25a）');
+  eq([buildOf(), buildIdEntry], ['2026-12-25b', '2026-12-25b'], 'J2b buildOf 从入口读出当前版本号（2026-12-25b）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
