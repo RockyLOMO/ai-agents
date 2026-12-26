@@ -8,7 +8,6 @@ if not "%~1"=="" if "%RULES_ONLY%"=="0" exit /b 1
 if not "%~2"=="" exit /b 1
 if not defined USERPROFILE exit /b 1
 if not exist "%ROOT%AGENTS.md" exit /b 1
-if not exist "%ROOT%AGENTS-zh.md" exit /b 1
 if not exist "%ROOT%codex.md" exit /b 1
 if not exist "%ROOT%claude.md" exit /b 1
 if not exist "%ROOT%gemini.md" exit /b 1
@@ -18,11 +17,23 @@ if "%RULES_ONLY%"=="0" (
     if not exist "%ROOT%sync-skills.ps1" exit /b 1
 )
 
+rem Chinese reference copies stay in the repository. Both modes publish English guides only.
+set "GUIDES=java-perf.md tools.md skills.md"
+for %%G in (%GUIDES%) do (
+    set "GUIDE=%%G"
+    if not exist "%ROOT%guides\%%G" goto guideError
+    if exist "%ROOT%guides\%%G\" goto guideError
+    for %%F in ("%ROOT%guides\%%G") do if "%%~zF"=="0" goto guideError
+    if exist "%USERPROFILE%\.agents\guides\%%G\" goto guideError
+)
+for %%G in (%GUIDES%) do (
+    set "GUIDE=%%G"
+    call :rule "guides\%%G" ".agents\guides\%%G"
+    if errorlevel 1 goto guideError
+)
+
 set "FAILED=0"
-rem The user .agents directory receives rules and skills only.
 call :sync ".agents\AGENTS.md" ".agents\skills"
-call :rule "AGENTS-zh.md" ".agents\AGENTS-zh.md"
-if errorlevel 1 set "FAILED=1"
 call :sync ".claude\CLAUDE.md" ".claude\skills" "claude.md"
 call :sync ".gemini\GEMINI.md" ".gemini\config\skills" "gemini.md"
 call :sync ".grok\AGENTS.md" ".grok\skills"
@@ -58,6 +69,10 @@ if not errorlevel 1 exit /b 0
 :copyRule
 copy /b /y "%ROOT%%~1" "%RULE%" >nul
 exit /b %errorlevel%
+
+:guideError
+echo Failed to validate or copy guides\%GUIDE%. Client rules were not updated. >&2
+exit /b 1
 
 :failed
 echo Failed to sync %~1 or %~2 >&2
