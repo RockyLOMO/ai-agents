@@ -11,6 +11,7 @@ if not exist "%ROOT%AGENTS.md" exit /b 1
 if not exist "%ROOT%AGENTS-zh.md" exit /b 1
 if not exist "%ROOT%codex.md" exit /b 1
 if not exist "%ROOT%claude.md" exit /b 1
+if not exist "%ROOT%gemini.md" exit /b 1
 if not exist "%ROOT%sync-rules.ps1" exit /b 1
 if "%RULES_ONLY%"=="0" (
     if not exist "%ROOT%skills\" exit /b 1
@@ -23,7 +24,7 @@ call :sync ".agents\AGENTS.md" ".agents\skills"
 call :rule "AGENTS-zh.md" ".agents\AGENTS-zh.md"
 if errorlevel 1 set "FAILED=1"
 call :sync ".claude\CLAUDE.md" ".claude\skills" "claude.md"
-call :sync ".gemini\GEMINI.md" ".gemini\config\skills"
+call :sync ".gemini\GEMINI.md" ".gemini\config\skills" "gemini.md"
 call :sync ".grok\AGENTS.md" ".grok\skills"
 call :sync ".codex\AGENTS.md" ".codex\skills" "codex.md"
 call :sync ".trae-cn\user_rules\AGENTS.md" ".trae-cn\skills"

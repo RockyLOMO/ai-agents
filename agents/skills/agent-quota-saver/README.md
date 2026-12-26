@@ -1,47 +1,24 @@
-# Agent Quota Saver
+# agent-quota-saver
 
-适用 Antigravity Desktop、Codex Desktop 和 Claude Code CLI。当前主模型负责计划、代码和验收；辅助 Claude 处理获授权的侦察、分析、交接和事实文档。
+精简版辅助模型省额度工具：统一通过本地 `claude` CLI 的 `--model sonnet --effort high`（具体底层模型由本机 Claude CLI 映射决定）执行可核验的杂活，减少幻觉对主模型效率的反噬。
 
-## 安装与快速开始
+## 核心特性
 
-需要 Python 3.9+，辅助调用需本机 Claude Code CLI，自动恢复需可验证的 Git 工作区。Python 脚本使用标准库。将目录作为 `agent-quota-saver` 安装到宿主的 Skill 目录后重新加载，启用当前安装。Codex 常见路径为 `~/.agents/skills/`，Claude 为 `~/.claude/skills/`，AGY 使用宿主配置的目录。
+- **单一模型档位**：全部辅助调用固定 `sonnet` + `--effort high`，去除 `haiku` 路由、自动升级和复杂 profile。
+- **4 个高频角色**：
+  - `scout`：跨仓文件/符号/调用链与测试映射定位（只读 `Read,Grep,Glob`）。
+  - `test-analyst`：失败日志去重、首个异常提取与行号定位（无工具，只读输入日志）。
+  - `review`：基于真实 diff 的证据型风险初审（只读 `Read,Grep,Glob`）。
+  - `docs`：基于显式输入生成事实文档/交接（无工具；`--apply` 仅允许写入 `README.md`、`CHANGELOG.md` 和非指令类 `docs/*.md`，写入前校验目标哈希防并发覆盖）。
+- **防幻觉硬校验**：
+  - `run` 由 Python 确定性执行命令并锁定退出码 / `PASS` / `FAIL`，模型只负责压缩失败日志。
+  - `delegate` 本地核验输出中的所有 `path:line` / `path:start-end` 引用，文件不存在或行号越界会自动标注 `[UNVERIFIED_REF]` 并在简报顶部告警。
+- **安全与隔离**：
+  - 输入与输出自动脱敏（密钥、Token、私钥块、ANSI 控制符），拒绝符号链接和受保护目录（`.git`/`.claude`/`.gemini`）。
+  - 产物落在 `%TEMP%\ai\YYYYMMDD\agent-quota-saver-<hash>\runs\<runId>\`，不污染项目工作区。
 
-令 `$SKILL` 指向安装目录，从项目根执行。Windows PowerShell 用 `py -3`。
+## 运行自测
 
-```bash
-python "$SKILL/scripts/workflow.py" run --cmd "your-test-command"
-python "$SKILL/scripts/workflow.py" status RUN_ID --full
+```powershell
+python -m unittest discover -s D:\projs\ai-agents\agents\skills\agent-quota-saver\tests -v
 ```
-
-对长流水线，把 `PIPELINE_SPEC` 指向已准备的 JSON，再执行：
-
-```bash
-python "$SKILL/scripts/workflow.py" pipeline-plan --spec "$PIPELINE_SPEC"
-python "$SKILL/scripts/workflow.py" pipeline --spec "$PIPELINE_SPEC" --run-id release-r1
-```
-
-发布、生产和迁移时，按用户授权为预检和运行添加对应标志。阶段依赖、远端作业、版本就绪、重测和模板见 [流水线](references/pipeline.md)。
-
-## 按任务阅读
-
-| 任务 | 入口 |
-|---|---|
-| 确定性快测与性能门禁 | [测试](references/testing.md)、[流水线](references/pipeline.md) |
-| 侦察、文档、委托失败和 Git 提交 | [委托指南](references/delegation.md) |
-| Profile 默认值、完成通知、Compact | [上下文与桌面交接](references/handoff.md) |
-| 所有权、Codex queue、跨宿主恢复 | [跨宿主接力](references/portable-handoff.md) |
-| 宿主用法 | [AGY](hosts/agy.md)、[Codex](hosts/codex.md)、[Claude CLI](hosts/claude.md)、[通用](hosts/generic.md) |
-
-Claude CLI 全自动从普通终端启动，`task.md` 保存用户原始需求。开始前停止其它主模型写入。
-
-```bash
-python "$SKILL/scripts/workflow.py" claude-drive --task-id order-service --prompt-file task.md --confirm-idle
-```
-
-`host-capabilities` 对 Claude 或 Codex 执行本机帮助探测。Desktop 连通性、实际 resume、账号和额度以本机验证为准。
-
-## 状态与配置
-
-项目根是命令与会话的工作目录。`status ID` 返回 `runDir`，新产物写入系统临时目录 `ai/YYYYMMDD/agent-quota-saver-<项目标识>/runs/<ID>`。任务状态和所有权锁放在系统临时目录的 `agent-quota-saver/<项目标识>`，已有项目锁沿用原位置和 generation。旧运行记录仍可查询，系统清理后对应临时产物过期。默认值来自 [workflow.json](workflow.json)，兼容已有项目的 `.agent-workflow/workflow.json` 覆盖。
-
-命令接受 `--help`。当前验证和历史证据见 [TEST_RESULTS.txt](TEST_RESULTS.txt)。实际额度收益、桌面通知与接力、Git hooks/签名和生产发布按对应环境验证。

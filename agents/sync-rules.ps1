@@ -1,9 +1,9 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('.codex\AGENTS.md', '.claude\CLAUDE.md')]
+    [ValidateSet('.codex\AGENTS.md', '.claude\CLAUDE.md', '.gemini\GEMINI.md')]
     [string]$ClientPath,
     [Parameter(Mandatory)]
-    [ValidateSet('codex.md', 'claude.md')]
+    [ValidateSet('codex.md', 'claude.md', 'gemini.md')]
     [string]$Supplement
 )
 $ErrorActionPreference = 'Stop'
