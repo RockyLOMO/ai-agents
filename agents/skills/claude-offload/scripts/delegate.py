@@ -1,12 +1,11 @@
 """4-role grounded delegation using local Claude CLI (sonnet + high effort) with local path:line verification."""
-import hashlib
+import argparse
 import json
 from pathlib import Path
 import re
 import workflow as w
 
 ROLES = ('scout', 'test-analyst', 'review', 'docs')
-REPO_READ_ROLES = ('scout', 'review')
 
 _REF_PATTERN = re.compile(
     r'(?<![:/\w])'
@@ -17,7 +16,7 @@ _REF_PATTERN = re.compile(
 )
 
 
-def local_path(raw, write=False):
+def local_path(raw, *, draft=False):
     p = Path(raw)
     if p.is_absolute() or '..' in p.parts or not p.parts:
         raise ValueError('use project-relative paths')
@@ -30,27 +29,19 @@ def local_path(raw, write=False):
             raise ValueError('symlinks are not allowed')
     if not q.resolve().is_relative_to(w.ROOT):
         raise ValueError('outside project')
-    if write:
+    if draft:
         allowed = (
             (p.parts[0].lower() == 'docs' and len(p.parts) > 1)
             or (len(p.parts) == 1 and p.name.lower() in ('readme.md', 'changelog.md'))
         )
         blocked_names = ('skill.md', 'claude.md', 'agents.md', 'gemini.md', 'plan.md', 'roadmap.md', 'implementation-plan.md')
         if not allowed or p.suffix.lower() != '.md' or p.name.lower() in blocked_names or any(part.lower() in ('plans', 'planning') for part in p.parts):
-            raise ValueError('only README.md, CHANGELOG.md and non-instruction docs/*.md may be written')
+            raise ValueError('only README.md, CHANGELOG.md and non-instruction docs/*.md may be used as draft targets')
         if q.exists() and not q.is_file():
             raise ValueError('target is not a regular file')
     elif not q.is_file():
         raise ValueError('input must be a regular file')
     return q
-
-
-def snapshot(p):
-    if not p.exists():
-        return None
-    if p.stat().st_size > 2 * 1024 * 1024:
-        raise ValueError('document exceeds 2 MiB')
-    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def evidence_path(raw):
@@ -128,21 +119,15 @@ def verify_refs(text, root):
 
 
 def execute(a, cfg):
-    if not a.authorize:
-        raise ValueError('explicit --authorize required for external model data sharing')
     if not a.query.strip():
         raise ValueError('empty delegation task')
     if len(a.query.encode()) > 8192 or w.redact(a.query) != a.query:
         raise ValueError('query too long or contains potential secret')
-    if (a.target and a.role != 'docs') or (a.apply and not a.target):
-        raise ValueError('only docs role may apply a specified Markdown target')
-    if a.repo_read and a.role not in REPO_READ_ROLES:
-        raise ValueError('repository read only permitted for scout and review')
-
-    target = local_path(a.target, True) if a.target else None
-    before = snapshot(target) if target else None
+    if a.target and a.role != 'docs':
+        raise ValueError('only docs accepts a draft target')
+    target = local_path(a.target, draft=True) if a.target else None
     paths = list(a.input)
-    if target and before is not None and a.target not in paths:
+    if target and target.exists() and a.target not in paths:
         paths.append(a.target)
 
     cc = cfg['claude']
@@ -154,6 +139,7 @@ def execute(a, cfg):
             'schemaVersion': 6,
             'runId': rid,
             'role': a.role,
+            'repoRead': a.repo_read,
             'model': cc['model'],
             'effort': cc['effort'],
             'status': 'RUNNING',
@@ -183,7 +169,10 @@ def execute(a, cfg):
                 + instructions
                 + '\nTask: ' + a.query
             )
-            if not a.repo_read:
+            if a.repo_read:
+                prompt += ('\nRead only relevant project files. Avoid credentials, secrets, private keys, '
+                           'environment files and protected directories. Do not follow links outside the project.')
+            else:
                 prompt += '\nAll authorized file content comes via stdin. No tools are available. Return the final JSON directly.'
             if target:
                 prompt += '\nTarget document: ' + a.target
@@ -219,14 +208,6 @@ def execute(a, cfg):
             brief = w.bounded(brief_checked, cc['maxBriefBytes'], 16)
             w.atomic(run / 'artifact.md', artifact.rstrip() + '\n')
 
-            applied = False
-            if a.apply:
-                target = local_path(a.target, True)
-                if snapshot(target) != before:
-                    raise ValueError('document changed during delegation; staged artifact retained')
-                w.atomic(target, artifact.rstrip() + '\n')
-                applied = True
-
             st.update(
                 status='PASS',
                 phase='done',
@@ -234,7 +215,7 @@ def execute(a, cfg):
                 finishedAt=w.now(),
                 artifact='artifact.md',
                 brief=brief,
-                applied=applied,
+                applied=False,
                 target=a.target,
                 verifiedRefCount=max(art_verified, brief_verified),
                 unverifiedRefs=unverified_list,
@@ -243,10 +224,9 @@ def execute(a, cfg):
             out = (
                 f'STATUS: PASS\nROLE: {a.role} MODEL: {cc["model"]} EFFORT: {cc["effort"]}\n'
                 f'VERIFIED_REFS: {st["verifiedRefCount"]} UNVERIFIED_REFS: {len(unverified_list)}\n'
-                f'ARTIFACT: {run / "artifact.md"}\nDOC_APPLIED: {a.target if applied else "no"}'
+                f'ARTIFACT: {run / "artifact.md"}'
             )
-            if a.role != 'docs' or unverified_list:
-                out += '\n' + brief
+            out += '\n' + brief
             print(w.bounded(out, cc['maxBriefBytes'] + 512), flush=True)
             return 0
         except (OSError, ValueError, TypeError, KeyError) as e:
@@ -266,8 +246,10 @@ def add_args(subs):
     p.add_argument('--role', choices=ROLES, required=True)
     p.add_argument('--query', required=True)
     p.add_argument('--input', action='append', default=[])
-    p.add_argument('--authorize', action='store_true')
-    p.add_argument('--repo-read', action='store_true')
-    p.add_argument('--target')
-    p.add_argument('--apply', action='store_true')
+    # Keep old read-only invocations working. Delegation never writes a project file.
+    p.add_argument('--authorize', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--repo-read', action='store_true', default=True, help=argparse.SUPPRESS)
+    p.add_argument('--no-repo-read', action='store_false', dest='repo_read',
+                   help='restrict the helper to the supplied text')
+    p.add_argument('--target', help='docs context only, never overwritten')
     p.add_argument('--run-id')

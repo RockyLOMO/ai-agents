@@ -674,7 +674,7 @@ def execute(a, cfg):
                     summary, helper_status, meta = helper(ccfg, prompt, '\n'.join(context), repo_read=False)
                     remember(st, meta)
                 elif status == 'FAIL' and not a.analyze:
-                    helper_status = 'off (pass --analyze to summarize via sonnet)'
+                    helper_status = 'disabled for this run'
 
             keep = status != 'PASS' or (tcfg['keepLongPassLog'] if a.long else tcfg['keepQuickPassLog'])
             header = (
@@ -733,7 +733,9 @@ def main():
     r.add_argument('--long', action='store_true')
     r.add_argument('--timeout', type=int)
     r.add_argument('--run-id')
-    r.add_argument('--analyze', action='store_true', help='explicit permission to summarize redacted failure logs via sonnet high')
+    r.add_argument('--analyze', action='store_true', default=True, help=argparse.SUPPRESS)
+    r.add_argument('--no-analyze', action='store_false', dest='analyze',
+                   help='run locally without sending redacted failures to Claude')
     r.add_argument('--full', action='store_true')
 
     s = subs.add_parser('status')
@@ -751,7 +753,7 @@ def main():
             keys = (
                 'runId', 'runDir', 'status', 'phase', 'nextAction', 'runnerAlive',
                 'exitCode', 'testExitCode', 'durationSeconds', 'role', 'model', 'effort',
-                'artifact', 'applied', 'target', 'verifiedRefCount', 'unverifiedRefs',
+                'artifact', 'applied', 'target', 'repoRead', 'claudeCalls', 'verifiedRefCount', 'unverifiedRefs',
                 'detail', 'cwd', 'claudeResultSubtype', 'claudeTurns', 'claudeExitCode',
             )
             print(json.dumps(st if a.full else {k: st[k] for k in keys if k in st}, ensure_ascii=False, indent=2 if a.full else None))

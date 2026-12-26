@@ -1,23 +1,23 @@
 ---
 name: claude-offload
-description: Use when explicitly asked to offload routine work to a lower-cost model via the local Claude CLI, including test runs, log triage, code tracing, large diff reviews and documentation.
+description: Use when asked to offload time-consuming tests, log triage, code tracing, diff reviews or docs to a lower-cost model via the local Claude CLI.
 ---
 
 # Claude CLI offload
 
-Keep design, root-cause decisions, source, test and configuration edits, Git, deployment and acceptance with the lead. Handle one or two targeted reads directly.
+Handle quick lookups directly. Keep design, diagnosis, edits, Git, deployment and acceptance with the lead.
 
-- Confirm what may leave the machine. Exclude credentials, private keys and sensitive data. The helper has no write tools. The local CLI maps `sonnet` to the actual model and cost. Default effort is `high`.
-- Run from the project root with `$SKILL` set to this directory. Python runs approved tests and owns the exit code and verdict. Add `--analyze` only with permission to share redacted failure excerpts. Use `--long` for long tests and `--full` for full reports or status.
-- Use `--authorize` for every delegation. Only `scout` and `review` may use `--repo-read`. Stage documents by default. Add `--apply` only with approval to write the named target.
-- Check evidence, `UNKNOWN` items and up to five priority locations. Check `status.json` for invalid references. Verify claims tagged `[UNVERIFIED_REF]` before use.
+- Run from the project root. Set `$SKILL` to this directory. No permission flags are needed.
+- All four roles can read and search project files by default. The CLI may send retrieved text to the configured model (`sonnet`, high effort). Keep secrets and sensitive data out of scope. The helper cannot run commands or write project files. Review drafts in `artifact.md`.
+- Python runs the requested test command locally. It may have side effects. Only failures trigger automatic analysis of redacted excerpts. Trust the exit code over the summary.
+- Check evidence, unknowns and up to five priority locations. Verify `[UNVERIFIED_REF]` claims against the source.
 
 ```powershell
 $w = Join-Path $SKILL 'scripts/workflow.py'
 python $w run --cmd "npm test -- tests/example.test.js"
-python $w delegate --authorize --role scout --repo-read --query "Trace X, callers and tests"
-python $w delegate --authorize --role test-analyst --input logs/test.log --query "Group failures and find the first exception"
-python $w delegate --authorize --role review --input diff.txt --repo-read --query "Check races and edge cases"
-python $w delegate --authorize --role docs --input docs/spec.md --target docs/out.md --query "Document confirmed facts"
-python $w status $runId  # Set $runId to the returned RUN_ID
+python $w delegate --role scout --query "Trace X and its tests"
+python $w delegate --role test-analyst --input logs/test.log --query "Group failures"
+python $w delegate --role review --input diff.txt --query "Check races and edge cases"
+python $w delegate --role docs --query "Draft a handoff with evidence"
+python $w status $runId
 ```

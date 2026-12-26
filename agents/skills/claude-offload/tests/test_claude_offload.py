@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -87,10 +87,8 @@ class ClaudeOffloadTests(unittest.TestCase):
             role='scout',
             query='locate app',
             input=[],
-            authorize=True,
             repo_read=True,
             target=None,
-            apply=False,
             run_id='test-delegate-grounding',
         )
         buf = io.StringIO()
@@ -110,16 +108,53 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertEqual(len(st['unverifiedRefs']), 1)
         self.assertEqual(st['unverifiedRefs'][0]['ref'], 'src/ghost.py:7')
 
-    def test_delegate_blocks_unauthorized_and_illegal_paths(self):
-        cfg = w.config()
-        base = dict(role='docs', query='write', input=[], authorize=False, repo_read=False, target=None, apply=False, run_id=None)
+    def test_delegate_defaults_read_repo_but_never_write_targets(self):
+        response = json.dumps({'brief': 'summary', 'artifact': '# Draft'})
+        doc = self.root / 'docs' / 'guide.md'
+        doc.write_text('original', encoding='utf-8')
+        for role in d.ROLES:
+            argv = ['workflow.py', 'delegate', '--role', role, '--query', 'inspect', '--run-id', role]
+            if role == 'docs':
+                argv.extend(['--target', 'docs/guide.md'])
+            with self.subTest(role=role), mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
+                with mock.patch.object(w, 'helper', return_value=(response, 'ok', {'cwd': str(self.root)})) as helper:
+                    self.assertEqual(w.main(), 0)
+                self.assertTrue(helper.call_args.kwargs['repo_read'])
+                run = w.run_path(role)
+                self.assertFalse(w.read_status(run)['applied'])
+                self.assertEqual((run / 'artifact.md').read_text(encoding='utf-8'), '# Draft\n')
+        self.assertEqual(doc.read_text(encoding='utf-8'), 'original')
+
+    def test_removed_apply_is_rejected_before_model_call(self):
+        argv = ['workflow.py', 'delegate', '--role', 'docs', '--query', 'draft', '--target', 'docs/a.md', '--apply']
+        with mock.patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()), mock.patch.object(w, 'helper') as helper:
+            with self.assertRaises(SystemExit):
+                w.main()
+            helper.assert_not_called()
+        self.assertFalse((self.root / 'docs' / 'a.md').exists())
+
+    def test_delegate_blocks_illegal_paths_and_secrets(self):
+        for name in ('AGENTS.md', 'docs/plans/foo.md', '../escape.md', '.git/config'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                d.local_path(name, draft=True)
+        path = self.root / 'docs' / 'guide.md'
+        self.assertEqual(d.local_path('docs/guide.md', draft=True), path)
+        path.write_text('password=example', encoding='utf-8')
         with self.assertRaises(ValueError):
-            d.execute(argparse.Namespace(**base), cfg)
-        with self.assertRaises(ValueError):
-            d.local_path('AGENTS.md', write=True)
-        with self.assertRaises(ValueError):
-            d.local_path('docs/plans/foo.md', write=True)
-        self.assertEqual(d.local_path('docs/guide.md', write=True), self.root / 'docs' / 'guide.md')
+            d.read_inputs(['docs/guide.md'], 4096)
+
+    def test_run_analyzes_only_redacted_failures_by_default(self):
+        for name, code, flags, calls in [('ok', 0, [], 0), ('fail', 3, [], 1), ('local', 3, ['--no-analyze'], 0)]:
+            cmd = f'''python -c "import sys; print('password=example'); sys.exit({code})"'''
+            argv = ['workflow.py', 'run', '--run-id', name, '--cmd', cmd, *flags]
+            with self.subTest(name=name), mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
+                with mock.patch.object(w, 'helper', return_value=(None, 'unavailable', {'cwd': str(self.root)})) as helper:
+                    self.assertEqual(w.main(), code)
+                self.assertEqual(helper.call_count, calls)
+                if calls:
+                    self.assertFalse(helper.call_args.kwargs['repo_read'])
+                    self.assertNotIn('password=example', helper.call_args.args[2])
+                    self.assertIn('[REDACTED]', helper.call_args.args[2])
 
     def test_run_locks_fail_status_even_if_sonnet_claims_pass(self):
         cfg = w.config()
