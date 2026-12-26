@@ -28,6 +28,7 @@ WINDOWS = os.name == 'nt'
 
 
 NAME = 'claude-offload'
+EFFORTS = ('high', 'max')
 
 
 def workspace_key(root):
@@ -114,8 +115,8 @@ def config():
     cc = cfg['claude']
     if cc.get('model') != 'sonnet':
         raise ValueError('claude.model must be sonnet')
-    if cc.get('effort') not in ('low', 'medium', 'high', 'max'):
-        raise ValueError('claude.effort must be low|medium|high|max')
+    if cc.get('effort') not in EFFORTS:
+        raise ValueError('claude.effort must be high or max')
     return cfg
 
 
@@ -591,7 +592,7 @@ def helper(cfg, prompt, data=None, *, delegation, on_progress=None):
 
 
 def execute(a, cfg):
-    """Run a test command deterministically; optionally compress failure logs via sonnet high."""
+    """Run tests locally and optionally summarize failures with Sonnet."""
     tcfg, ccfg = cfg['test'], cfg['claude']
     timeout = a.timeout or tcfg['longTimeoutSeconds' if a.long else 'quickTimeoutSeconds']
     with run_activity(
@@ -710,14 +711,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest='action', required=True)
 
+    d = subs.add_parser('delegate', allow_abbrev=False)
+    d.add_argument('task', help='read-only task for Claude')
+    d.add_argument('--input', action='append', default=[], help='evidence file (repeatable)')
+
     r = subs.add_parser('run', allow_abbrev=False)
-    commands = r.add_mutually_exclusive_group(required=True)
-    commands.add_argument('--cmd')
-    commands.add_argument('--cmd-b64')
+    r.add_argument('cmd', help='local test command')
     r.add_argument('--shell', choices=['bash', 'powershell'], default='powershell' if WINDOWS else 'bash')
     r.add_argument('--long', action='store_true')
     r.add_argument('--timeout', type=int)
-    r.add_argument('--run-id')
     r.add_argument('--no-analyze', action='store_false', dest='analyze',
                    help='run locally without sending redacted failures to Claude')
     r.add_argument('--full', action='store_true')
@@ -726,8 +728,9 @@ def main():
     s.add_argument('run_id')
     s.add_argument('--full', action='store_true')
 
-    import delegate
-    delegate.add_args(subs)
+    for sub in (d, r):
+        sub.add_argument('--run-id')
+        sub.add_argument('--effort', choices=EFFORTS, help='Claude effort for this task (default: high)')
 
     a = parser.parse_args()
     try:
@@ -736,22 +739,21 @@ def main():
             st = read_status(run)
             keys = (
                 'runId', 'runDir', 'status', 'phase', 'nextAction', 'runnerAlive',
-                'exitCode', 'testExitCode', 'durationSeconds', 'role', 'model', 'effort',
-                'artifact', 'target', 'claudeCalls', 'verifiedRefCount', 'unverifiedRefs',
+                'exitCode', 'testExitCode', 'durationSeconds', 'model', 'effort',
+                'artifact', 'claudeCalls', 'verifiedRefCount', 'unverifiedRefs',
                 'detail', 'cwd', 'claudeResultSubtype', 'claudeTurns', 'claudeExitCode',
             )
             print(json.dumps(st if a.full else {k: st[k] for k in keys if k in st}, ensure_ascii=False, indent=2 if a.full else None))
             return 0
         cfg = config()
+        if a.effort:
+            cfg['claude']['effort'] = a.effort
         if a.action == 'run':
-            if a.cmd_b64 is not None:
-                a.cmd = base64.b64decode(a.cmd_b64, validate=True).decode('utf-8')
             if a.timeout is not None and a.timeout <= 0:
                 raise ValueError('timeout must be positive')
             return execute(a, cfg)
-        if a.action == 'delegate':
-            return delegate.execute(a, cfg)
-        raise ValueError('unknown action')
+        import delegate
+        return delegate.execute(a, cfg)
     except KeyboardInterrupt:
         print('STATUS: CANCELLED', file=sys.stderr)
         return 130
