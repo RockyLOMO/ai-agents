@@ -78,6 +78,17 @@ function validateWeightMap(raw, keyRe, label, keyHint) {
   }
   return out;
 }
+function validateWindowsList(raw, label) {
+  const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null);
+  if (!arr || !arr.length || arr.length > 16) throw Error(`invalid ${label}（必须包含 1–16 个时间段）`);
+  return arr.map((w, i) => {
+    if (!isObj(w)) throw Error(`invalid ${label}[${i}]（必须是对象）`);
+    const days = validateDaysArray(w.days, `${label}[${i}].days`);
+    const from = String(w.from ?? '').trim(), to = String(w.to ?? '').trim();
+    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid ${label}[${i}].from/to（必须写成 HH:MM）`);
+    return { days, from, to };
+  });
+}
 function validateScheduleMap(raw, keyRe, label, keyHint) {
   if (raw === undefined || raw === null) return {};
   if (!isObj(raw)) throw Error(`invalid ${label}（必须是一个 JSON 对象）`);
@@ -89,10 +100,8 @@ function validateScheduleMap(raw, keyRe, label, keyHint) {
     if (!isObj(v)) throw Error(`invalid ${label}.${k}（必须是对象）`);
     const enabled = v.enabled === undefined ? true : v.enabled;
     if (typeof enabled !== 'boolean') throw Error(`invalid ${label}.${k}.enabled（必须是布尔值）`);
-    const days = validateDaysArray(v.days, `${label}.${k}.days`);
-    const from = String(v.from ?? '').trim(), to = String(v.to ?? '').trim();
-    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid ${label}.${k}.from/to（必须写成 HH:MM）`);
-    out[k] = { enabled, days, from, to };
+    const windows = v.windows !== undefined ? validateWindowsList(v.windows, `${label}.${k}.windows`) : validateWindowsList([{ days: v.days, from: v.from, to: v.to }], `${label}.${k}.windows`);
+    out[k] = { enabled, windows };
   }
   return out;
 }
@@ -117,6 +126,12 @@ export function validateScheduleSwitches(raw) {
     seen.add(id);
     const enabled = it.enabled === undefined ? true : it.enabled;
     if (typeof enabled !== 'boolean') throw Error(`invalid ${where}.enabled（必须是布尔值）`);
+    const fromProvider = it.from_provider === undefined || it.from_provider === null ? '' : String(it.from_provider).trim();
+    if (fromProvider && !SCHEDULE_PROVIDER_RE.test(fromProvider)) throw Error(`invalid ${where}.from_provider（非法上游名）`);
+    const toProvider = it.to_provider === undefined || it.to_provider === null ? '' : String(it.to_provider).trim();
+    if (toProvider && !SCHEDULE_PROVIDER_RE.test(toProvider)) throw Error(`invalid ${where}.to_provider（非法上游名）`);
+    const restrictSource = it.restrict_source === undefined || it.restrict_source === null ? false : it.restrict_source;
+    if (typeof restrictSource !== 'boolean') throw Error(`invalid ${where}.restrict_source（必须是布尔值）`);
     const fromRaw = Array.isArray(it.from_models) ? it.from_models : (typeof it.from_models === 'string' ? it.from_models.split(/[,，\s]+/) : null);
     if (!fromRaw) throw Error(`invalid ${where}.from_models（必须是模型名数组或逗号分隔字符串）`);
     const fromModels = [], seenFm = new Set();
@@ -134,16 +149,14 @@ export function validateScheduleSwitches(raw) {
     if (isFreeAlias(normName(toModel))) throw Error(`invalid ${where}.to_model（不能是保留别名 ${toModel}）`);
     const effortRaw = it.effort === undefined || it.effort === null ? '' : String(it.effort).trim().toLowerCase();
     if (effortRaw && !SCHEDULE_EFFORTS.includes(effortRaw)) throw Error(`invalid ${where}.effort（只能是空或 ${SCHEDULE_EFFORTS.join(' / ')}）`);
-    const days = validateDaysArray(it.days, `${where}.days`);
-    const from = String(it.from ?? '').trim(), to = String(it.to ?? '').trim();
-    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid ${where}.from/to（必须写成 HH:MM）`);
+    const windows = it.windows !== undefined ? validateWindowsList(it.windows, `${where}.windows`) : validateWindowsList([{ days: it.days, from: it.from, to: it.to }], `${where}.windows`);
     const switchMode = it.switch_mode === undefined || it.switch_mode === null ? 'grace' : String(it.switch_mode).trim();
     if (!['safe', 'grace', 'immediate'].includes(switchMode)) throw Error(`invalid ${where}.switch_mode（只能是 safe / grace / immediate）`);
     const idleMin = it.idle_minutes === undefined || it.idle_minutes === null ? 0 : Number(it.idle_minutes);
     if (!Number.isInteger(idleMin) || idleMin < 0 || idleMin > 1440) throw Error(`invalid ${where}.idle_minutes（必须是 0–1440 的整数）`);
     const maxWait = it.max_wait_seconds === undefined || it.max_wait_seconds === null ? 300 : Number(it.max_wait_seconds);
     if (!Number.isInteger(maxWait) || maxWait < 0 || maxWait > 3600) throw Error(`invalid ${where}.max_wait_seconds（必须是 0–3600 的整数）`);
-    out.push({ id, enabled, from_models: fromModels, to_model: toModel, effort: effortRaw, days, from, to, switch_mode: switchMode, idle_minutes: idleMin, max_wait_seconds: maxWait });
+    out.push({ id, enabled, from_provider: fromProvider, from_models: fromModels, to_provider: toProvider, to_model: toModel, effort: effortRaw, restrict_source: restrictSource, windows, switch_mode: switchMode, idle_minutes: idleMin, max_wait_seconds: maxWait });
   }
   return out;
 }
@@ -336,29 +349,37 @@ export function validateConfig(c) {
   //      不顺着链往下拼别的模型的链，所以 glm-5.4 → kimi-k3 和 kimi-k3 → glm-5.4 可以同时写（双向兜底）；一次请求里每个模型最多走一遍（不会 A → B → A）由 ModelRouter / 入口保证
   //      （2026-12-17b 以前这里把双向写成当成"成环"拒掉）
   const fb = c.fallbacks;
-  if (fb !== undefined && fb !== null && !isObj(fb)) throw Error('fallbacks 要是一个对象：{ "模型[@上游]": ["兜底模型[@上游]", …] }');
+  if (fb !== undefined && fb !== null && !isObj(fb)) throw Error('fallbacks 要是一个对象：{ "模型[@上游]": ["兜底模型[@上游][#思考]", …] }');
   const fbName = s => String(s).trim().toLowerCase().replace(/\[[^\]]*\]$/, '');   // 和 model-router 的 canon 是同一个写法（这里不 import 它：config-store 不认识模型规则）
-  const parseRef = (s, where) => {
-    const t = String(s).trim(), at = t.lastIndexOf('@');
+  const parseRef = (s, where, allowEffort = false) => {
+    let t = String(s).trim(), effort = '';
+    const hash = t.lastIndexOf('#');
+    if (hash >= 0) {
+      if (!allowEffort) throw Error(`invalid ${where}（源模型不能带 #思考 后缀）`);
+      effort = t.slice(hash + 1).trim().toLowerCase();
+      t = t.slice(0, hash).trim();
+      if (!SCHEDULE_EFFORTS.includes(effort)) throw Error(`invalid ${where}（#思考 只能是 ${SCHEDULE_EFFORTS.join(' / ')}）`);
+    }
+    const at = t.lastIndexOf('@');
     if (at >= 0) {
       const left = t.slice(0, at).trim(), right = t.slice(at + 1).trim();
       if (!left || !right || !SCHEDULE_PROVIDER_RE.test(right)) throw Error(`invalid ${where}（上游引用格式要写成 模型@上游，且上游名只能含字母/数字/_/-）`);
-      return { raw: `${left}@${right}`, model: fbName(left), provider: right, key: `${fbName(left)}@${right}` };
+      return { raw: `${left}@${right}${effort ? '#' + effort : ''}`, model: fbName(left), provider: right, effort, key: `${fbName(left)}@${right}` };
     }
     if (!t) throw Error(`invalid ${where}（模型名不能为空）`);
-    return { raw: t, model: fbName(t), provider: '', key: fbName(t) };
+    return { raw: `${t}${effort ? '#' + effort : ''}`, model: fbName(t), provider: '', effort, key: fbName(t) };
   };
   n.fallbacks = {};
   for (const [k, v] of Object.entries(fb || {})) {
     const chain = Array.isArray(v) ? v : [v];
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
-    const src = parseRef(k, 'fallbacks.' + k), seen = new Set(), outChain = [];
-    if (chain.some(x => fbName(parseRef(x, 'fallbacks.' + k).model.replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
+    const src = parseRef(k, 'fallbacks.' + k, false), seen = new Set(), outChain = [];
+    if (chain.some(x => fbName(parseRef(x, 'fallbacks.' + k, true).model.replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
     if (src.model === GO_CHAT_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
     if (src.provider && isFreeAlias(src.model)) throw Error('invalid fallbacks.' + k + '（' + src.model + ' 不能带 @上游 后缀）');
     for (const x of chain) {
-      const ref = parseRef(x, 'fallbacks.' + k);
-      if (ref.provider && isFreeAlias(ref.model)) throw Error('invalid fallbacks.' + k + '（' + ref.model + ' 不能带 @上游 后缀）');
+      const ref = parseRef(x, 'fallbacks.' + k, true);
+      if ((ref.provider || ref.effort) && isFreeAlias(ref.model)) throw Error('invalid fallbacks.' + k + '（' + ref.model + ' 不能带 @上游 或 #思考 后缀）');
       if (/^(opencode_go|opencode-go)\//i.test(ref.raw) && fbName(ref.raw.replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');
       if (ref.key === src.key) throw Error('invalid fallbacks.' + k + '（兜底链不能指向自己）');
       if (seen.has(ref.key)) throw Error('invalid fallbacks.' + k + '（兜底模型 ' + ref.key + ' 重复了）');

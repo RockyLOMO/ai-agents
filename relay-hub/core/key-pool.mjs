@@ -3,16 +3,17 @@
 // 状态一律按稳定 ID 记（key 的哈希，不是数组下标）：key 池文件重新排序、增删都不丢冷却和绑定；被删掉的 key 立即不可选，
 // 在途请求晚到的错误只会记到"同一把真实 key"头上。冷却按"key × 实际目标模型"记。
 import crypto from 'node:crypto';
-import { inScheduledWindow, legacyWindow, normalizeDays } from './model-router.mjs';
+import { compileWindows, inScheduledWindows } from './model-router.mjs';
 
 function compileKeySchedule(raw, where = 'schedule') {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('invalid ' + where);
-  const from = String(raw.from ?? '').trim(), to = String(raw.to ?? '').trim();
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to)) throw Error('invalid ' + where + '.from/to');
   const enabled = raw.enabled !== false;
-  const days = normalizeDays(raw.days, where + '.days');
-  return { enabled, days, from, to, window: legacyWindow(from, to) };
+  const windows = raw.windows !== undefined
+    ? compileWindows(raw.windows, where + '.windows')
+    : compileWindows([{ days: raw.days, from: raw.from, to: raw.to }], where + '.windows');
+  return { enabled, windows };
 }
+const serializeSchedule = sc => (sc ? { enabled: sc.enabled, windows: sc.windows.map(({ days, from, to }) => ({ days, from, to })) } : null);
 
 export const NO_KEY = -1;                                   // 不由池子接管的请求（客户端自带凭证）的虚拟 key
 export const LEVEL_DOWN_MS = 30 * 60e3;                     // 多个分组都回 503：整个模型按不可用处理这么久（只留给回探）
@@ -153,14 +154,14 @@ export class KeyPool {
   isUpstreamActive(now = this.now()) {
     if (this.UPSTREAM_WEIGHT <= 0) return false;
     const sc = this.UPSTREAM_SCHEDULE;
-    return !sc || !sc.enabled || inScheduledWindow(sc.window, sc.days, now);
+    return !sc || !sc.enabled || inScheduledWindows(sc.windows, now);
   }
   groupScheduleOf(g) { return this.GROUP_SCHEDULES.get(g) || null; }
   isGroupActive(g, now = this.now()) {
     if (!this.isUpstreamActive(now)) return false;
     if (this.groupWeight(g) <= 0) return false;
     const sc = this.GROUP_SCHEDULES.get(g);
-    return !sc || !sc.enabled || inScheduledWindow(sc.window, sc.days, now);
+    return !sc || !sc.enabled || inScheduledWindows(sc.windows, now);
   }
   effectiveKeyWeight(k) {
     if (!k) return 0;
@@ -172,7 +173,7 @@ export class KeyPool {
     if (this.KEY_WEIGHTS.has(k.id) && this.KEY_WEIGHTS.get(k.id) <= 0) return false;
     const sc = this.keyScheduleOf(k);
     if (!sc || !sc.enabled) return true;
-    return inScheduledWindow(sc.window, sc.days, now);
+    return inScheduledWindows(sc.windows, now);
   }
   // ---- 可用性 ----
   pairT(i, model) { return this.pairCool.get(pairKey(i, model)) || 0; }
@@ -340,7 +341,7 @@ export class KeyPool {
       const sc = this.keyScheduleOf(k), wOver = this.KEY_WEIGHTS.has(k.id) ? this.KEY_WEIGHTS.get(k.id) : null;
       const effW = this.effectiveKeyWeight(k), activeNow = this.isKeyActive(k, now);
       const state = !this.isUpstreamActive(now) ? 'inactive (upstream)' : !this.isGroupActive(k.group, now) ? 'inactive (group)' : wOver === 0 ? 'paused (weight 0)' : !activeNow ? 'inactive (schedule)' : t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active';
-      return { id: k.id, upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: effW > 0 ? effW : 'unweighted', effectiveWeight: effW, weightOverride: wOver, scheduledActive: activeNow, schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : null, state };
+      return { id: k.id, upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: effW > 0 ? effW : 'unweighted', effectiveWeight: effW, weightOverride: wOver, scheduledActive: activeNow, schedule: serializeSchedule(sc), state };
     });
   }
   // 某个源模型此刻的走法：哪些级因为在熔断被跳过、实际在用哪个、最早什么时候恢复、哪些是因 503 整级不请求（健康检查的 fallbackOpen、页面模型状态用）

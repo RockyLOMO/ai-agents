@@ -24,15 +24,20 @@ export function normalizeDays(raw, where = 'days') {
 // 模型名归一：小写、去掉 [1m] 之类后缀。选路、统计、规则都用归一名字；写进请求体用原文（上游那边的写法区分大小写、后缀有意义）。
 export const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
 export function parseModelRef(raw) {
-  const s = String(raw ?? '').trim();
+  let s = String(raw ?? '').trim(), effort = '';
+  const hash = s.lastIndexOf('#');
+  if (hash > 0 && hash < s.length - 1) {
+    effort = s.slice(hash + 1).trim().toLowerCase();
+    s = s.slice(0, hash).trim();
+  }
   const at = s.lastIndexOf('@');
   if (at > 0 && at < s.length - 1) {
     const left = s.slice(0, at).trim(), right = s.slice(at + 1).trim();
-    return { model: canon(left), rawModel: left, provider: right };
+    return { model: canon(left), rawModel: left, provider: right, effort };
   }
-  return { model: canon(s), rawModel: s, provider: '' };
+  return { model: canon(s), rawModel: s, provider: '', effort };
 }
-export const formatModelRef = (model, provider) => (provider ? `${model}@${provider}` : String(model ?? ''));
+export const formatModelRef = (model, provider = '', effort = '') => `${String(model ?? '')}${provider ? '@' + provider : ''}${effort ? '#' + effort : ''}`;
 export const FORCE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];   // 会话强制思考级别（output_config.effort）允许的值（2026-12-25c 扩至 5 档，含 xhigh）
 export function normalizeEfforts(list) {
   if (!Array.isArray(list)) return null;
@@ -118,6 +123,43 @@ export function scheduledWindowEnd(w, days, now) {
   for (let k = 1; k <= 7; k++) if (days.includes((wd + k) % 7)) return day + k * DAY + w.from * MIN;
   return windowEnd(w, now);
 }
+// 多时间段：接受数组 [{ days?, from, to }, ...] 或单对象 { days?, from, to }，归一成带预编译 window 的数组（1..16 段）
+export function compileWindows(raw, where = 'windows') {
+  const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null);
+  if (!arr || !arr.length || arr.length > 16) throw Error(where + '：时间段必须是 1–16 段的非空数组');
+  return arr.map((item, i) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error(`${where}[${i}]：时间段必须是对象`);
+    const from = String(item.from ?? '').trim(), to = String(item.to ?? '').trim();
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to)) throw Error(`${where}[${i}]：from/to 必须写成 HH:MM`);
+    const days = normalizeDays(item.days, `${where}[${i}].days`);
+    return { days, from, to, window: legacyWindow(from, to) };
+  });
+}
+export function inScheduledWindows(windows, now) {
+  return Array.isArray(windows) && windows.some(w => inScheduledWindow(w.window || legacyWindow(w.from, w.to), w.days, now));
+}
+export function scheduledWindowsStart(windows, now) {
+  if (!Array.isArray(windows)) return null;
+  let best = null;
+  for (const w of windows) {
+    const win = w.window || legacyWindow(w.from, w.to);
+    if (!inScheduledWindow(win, w.days, now)) continue;
+    const st = scheduledWindowStart(win, w.days, now);
+    if (st !== null && (best === null || st < best)) best = st;
+  }
+  return best;
+}
+export function scheduledWindowsEnd(windows, now) {
+  if (!Array.isArray(windows) || !windows.length) return now;
+  let activeMax = 0, anyActive = false, nextMin = Infinity;
+  for (const w of windows) {
+    const win = w.window || legacyWindow(w.from, w.to);
+    const e = scheduledWindowEnd(win, w.days, now);
+    if (inScheduledWindow(win, w.days, now)) { anyActive = true; if (e > activeMax) activeMax = e; }
+    else if (e < nextMin) nextMin = e;
+  }
+  return anyActive ? activeMax : (Number.isFinite(nextMin) ? nextMin : now);
+}
 // 规则里写的时间窗：{ from: "23:00", toExclusive: "09:00" }，或沿用旧写法 { from: "23:00", to: "08:59" }（to 那一分钟算在内）；两种只能写一种。
 // 内置规则传进来的已经是归一好的分钟数（{ from: 1380, to: 540 }），原样接受
 export function ruleWindow(o, where) {
@@ -145,10 +187,10 @@ export function ruleWindow(o, where) {
 // 入口：hasBinding = 会话对"请求的模型"已有绑定；active = 在途请求数；lastCompleted = 最后一次请求结束的时刻；win = 规则的时间窗
 // 返回 { idleMs, idleOk, idleMinutes, deadline, forcedByDeadline }：idleMs = 空闲了多久（在途 / 还没完成过请求 = null，不算空闲）；idleOk = 已有绑定的会话此刻能不能主动迁；
 //      deadline = 强制截止（没有 = 0）；forcedByDeadline = mode = force 且已经到了截止
-export function evaluateSwitchPolicy(rule, { now, hasBinding, active = 0, lastCompleted = 0, win = null, days = null }) {
+export function evaluateSwitchPolicy(rule, { now, hasBinding, active = 0, lastCompleted = 0, win = null, days = null, windows = null }) {
   const sw = rule?.switch || {}, idleMinutes = sw.idleMinutes ?? 0;
   const idleMs = !hasBinding || active > 0 || !lastCompleted ? null : Math.max(0, now - lastCompleted);
-  const start = win ? scheduledWindowStart(win, days, now) : null;
+  const start = windows ? scheduledWindowsStart(windows, now) : (win ? scheduledWindowStart(win, days, now) : null);
   const deadline = typeof sw.forceAfterSeconds === 'number' && start !== null ? start + sw.forceAfterSeconds * 1000 : 0;
   return { idleMs, idleOk: !hasBinding || (idleMs !== null && idleMs >= idleMinutes * MIN), idleMinutes, deadline, forcedByDeadline: sw.mode === 'force' && deadline > 0 && now >= deadline };
 }
@@ -342,6 +384,8 @@ export const MATCHERS = {
   originalProviderIds: (v, ctx) => !!ctx.binding && v.includes(ctx.binding.providerId),
   weekday: (v, ctx) => v.includes(ctx.weekday),
   timeWindows: (v, ctx) => v.some(w => inWindow(w, ctx.now)),
+  scheduledWindows: (v, ctx) => inScheduledWindows(v, ctx.now),
+  sourceProviders: (v, ctx) => v.includes(ctx.sourceProvider),
   sessionState: (v, ctx) => v.some(s => ctx.states.has(s)),
   forcePresent: (v, ctx) => v === !!ctx.force,
   idleMinutes: (v, ctx) => ctx.idleMinutes !== null && ctx.idleMinutes >= v.min && ctx.idleMinutes <= v.max,
@@ -354,33 +398,56 @@ const list = (v, what) => { const a = (Array.isArray(v) ? v : [v]).map(x => type
 // 配置里的 routing_rules 按 id 归并覆盖（不能删除，requested-model 不能停用），也可以加新 id 的规则。
 // 优先级（同一个阶段里大的先）：1000 夜间强制切换上游 → 900 高峰期模型分流 → 800 手动指定 → 700 已有会话绑定 → 0 原始请求模型。
 // 以后加"什么时段、哪些会话、用哪个模型、等多久再强制"的规则只改配置（priority + match + switch），不改这里的代码。
-export function builtinRules(c, { nightWindow, nightDays = ALL_DAYS, nightProviders, nightModel, grace, scheduleSwitches = [] }) {
+export function builtinRules(c, { nightWindow, nightDays = ALL_DAYS, nightProviders, nightModel, grace, scheduleSwitches = [], allProviders = [] }) {
   const g = grace ?? c.night_switch_grace_seconds ?? 300, on = c.night_opencode_enabled !== false && nightProviders.length > 0, routingOn = !!c.claude_session_routing;
   const daysN = normalizeDays(nightDays, 'night_opencode_days');
   const nightSwitch = { mode: 'force', idleMinutes: 0, forceAfterSeconds: g };   // 夜间两条规则共用同一个截止（compile 保证只有这一个值）
   const hasSchedules = Array.isArray(scheduleSwitches) && scheduleSwitches.length > 0;
-  const schedRules = hasSchedules ? scheduleSwitches.map(item => ({
-    id: 'sched-' + item.id,
-    phase: 'intent',
-    priority: 900,
-    enabled: item.enabled !== false,
-    isScheduleSwitch: true,
-    match: {
-      ...(item.from_models.includes('*') ? {} : { logicalModels: item.from_models.map(canon) }),
-      weekday: [...item.days],
-      timeWindows: [legacyWindow(item.from, item.to)],
-    },
-    action: {
-      type: 'preferModel',
-      model: canon(item.to_model),
-      ...(item.effort ? { effort: item.effort } : {}),
-    },
-    switch: {
-      mode: item.switch_mode === 'safe' ? 'prefer-safe' : 'force',
-      idleMinutes: item.switch_mode === 'immediate' ? 0 : (item.idle_minutes ?? 0),
-      forceAfterSeconds: item.switch_mode === 'safe' ? null : item.switch_mode === 'immediate' ? 0 : (item.max_wait_seconds ?? 300),
-    },
-  })) : [];
+  const schedRules = [];
+  if (hasSchedules) {
+    for (const item of scheduleSwitches) {
+      const wins = compileWindows(item.windows || [{ days: item.days, from: item.from, to: item.to }], 'schedule_switches.' + item.id);
+      const graceSec = item.switch_mode === 'safe' ? null : item.switch_mode === 'immediate' ? 0 : (item.max_wait_seconds ?? 300);
+      if (item.restrict_source && item.from_provider) {
+        const allowIds = (allProviders.length ? allProviders : ['opencode']).filter(p => p !== item.from_provider);
+        if (allowIds.length) {
+          schedRules.push({
+            id: 'sched-limit-' + item.id,
+            phase: 'constraint',
+            priority: 950,
+            enabled: item.enabled !== false,
+            match: { scheduledWindows: wins },
+            action: { type: 'restrictProviders', providerIds: allowIds },
+            switch: { mode: 'force', idleMinutes: 0, forceAfterSeconds: graceSec ?? 0 },
+          });
+        }
+      }
+      schedRules.push({
+        id: 'sched-' + item.id,
+        phase: 'intent',
+        priority: 900,
+        enabled: item.enabled !== false,
+        isScheduleSwitch: true,
+        restrictSource: !!item.restrict_source,
+        match: {
+          ...(item.from_models.includes('*') ? {} : { logicalModels: item.from_models.map(canon) }),
+          ...(item.from_provider ? { sourceProviders: [item.from_provider] } : {}),
+          scheduledWindows: wins,
+        },
+        action: {
+          type: 'preferModel',
+          model: canon(item.to_model),
+          ...(item.to_provider ? { provider: item.to_provider } : {}),
+          ...(item.effort ? { effort: item.effort } : {}),
+        },
+        switch: {
+          mode: item.switch_mode === 'safe' ? 'prefer-safe' : 'force',
+          idleMinutes: item.switch_mode === 'immediate' ? 0 : (item.idle_minutes ?? 0),
+          forceAfterSeconds: graceSec,
+        },
+      });
+    }
+  }
   return [
     { id: 'night-limit', phase: 'constraint', priority: 1000, enabled: on, match: { weekday: [...daysN], timeWindows: [nightWindow] }, action: { type: 'restrictProviders', providerIds: nightProviders }, switch: { ...nightSwitch } },
     { id: 'night-switch', phase: 'intent', priority: 1000, enabled: on, match: { weekday: [...daysN], timeWindows: [nightWindow] }, action: { type: 'preferModel', model: nightModel, whenUnavailable: true }, switch: { ...nightSwitch } },
@@ -408,8 +475,8 @@ export function compileRules(builtins, overrides, registry) {
     if (o.action !== undefined && (!o.action || typeof o.action !== 'object' || Array.isArray(o.action))) throw Error('routing_rules.' + o.id + '：action 要是一个对象');
     if (o.switch !== undefined && (!o.switch || typeof o.switch !== 'object' || Array.isArray(o.switch))) throw Error('routing_rules.' + o.id + '：switch 要是一个对象');
     const base = rules.find(r => r.id === o.id);
-    const r = base ? { ...base, match: { ...base.match }, action: { ...base.action }, switch: { ...base.switch }, isScheduleSwitch: !!base.isScheduleSwitch }
-      : { id: o.id, phase: o.phase, priority: o.priority ?? 0, enabled: o.enabled ?? true, isScheduleSwitch: !!o.isScheduleSwitch, match: {}, action: {}, switch: { mode: 'prefer-safe' } };
+    const r = base ? { ...base, match: { ...base.match }, action: { ...base.action }, switch: { ...base.switch }, isScheduleSwitch: !!base.isScheduleSwitch, restrictSource: !!base.restrictSource }
+      : { id: o.id, phase: o.phase, priority: o.priority ?? 0, enabled: o.enabled ?? true, isScheduleSwitch: !!o.isScheduleSwitch, restrictSource: !!o.restrictSource, match: {}, action: {}, switch: { mode: 'prefer-safe' } };
     for (const k of ['priority', 'enabled']) if (o[k] !== undefined) r[k] = o[k];
     if (o.phase !== undefined) r.phase = o.phase;
     Object.assign(r.match, o.match || {}); Object.assign(r.action, o.action || {}); Object.assign(r.switch, o.switch || {});
@@ -428,6 +495,8 @@ export function compileRules(builtins, overrides, registry) {
     for (const [k, v] of Object.entries(r.match)) {
       if (!MATCHERS[k]) throw Error(where + '：不认识匹配字段 ' + k + '（只能用 ' + Object.keys(MATCHERS).join('、') + '）');
       if (k === 'timeWindows') m[k] = (Array.isArray(v) ? v : [v]).map(w => ruleWindow(w, where));
+      else if (k === 'scheduledWindows') m[k] = compileWindows(v, where + '.scheduledWindows');
+      else if (k === 'sourceProviders') { m[k] = list(v, where + '.sourceProviders'); if (m[k].some(x => typeof x !== 'string')) throw Error(where + '：sourceProviders 要是由上游名组成的数组'); }
       else if (k === 'weekday') { m[k] = list(v, where + '.weekday').map(Number); if (m[k].some(n => !Number.isInteger(n) || n < 0 || n > 6)) throw Error(where + '：weekday 要是 0 ~ 6（0 = 周日）'); }
       else if (k === 'sessionState') { m[k] = list(v, where + '.sessionState'); if (m[k].some(s => !STATES.includes(s))) throw Error(where + '：sessionState 只能是 ' + STATES.join('、')); }
       else if (k === 'idleMinutes') { if (!v || typeof v !== 'object' || Array.isArray(v)) throw Error(where + '：idleMinutes 要写成 { "min": 10 } 或 { "max": 30 }'); m[k] = { min: v.min ?? 0, max: v.max ?? Infinity }; }
@@ -450,6 +519,11 @@ export function compileRules(builtins, overrides, registry) {
       if (!registry.known(x)) throw Error(where + '：不认识模型 ' + x + '（能力注册表和 provider 配置里都没有它）');
     }
     if (a.type === 'preferModel' && !a.model) throw Error(where + '：preferModel 要带 model');
+    if (a.provider !== undefined && a.provider !== null && a.provider !== '') {
+      const pv = String(a.provider).trim();
+      if (!registry.hasProvider(pv)) throw Error(where + '：没有叫 ' + pv + ' 的 provider');
+      a.provider = pv;
+    } else if (a.provider === '' || a.provider === null) delete a.provider;
     if (a.effort !== undefined && a.effort !== null && a.effort !== '') {
       const ef = typeof a.effort === 'string' ? a.effort.trim().toLowerCase() : '';
       if (!FORCE_EFFORTS.includes(ef)) throw Error(where + '：action.effort 只能是 ' + FORCE_EFFORTS.join(' / '));
@@ -460,7 +534,7 @@ export function compileRules(builtins, overrides, registry) {
     if (a.chain !== undefined && a.chain !== true) throw Error(where + '：chain 只能写 true');
     if (a.whenUnavailable !== undefined && typeof a.whenUnavailable !== 'boolean') throw Error(where + '：whenUnavailable 要是 true / false');
     // ---- switch 归一成 { mode, idleMinutes?, forceAfterSeconds }（含义见 evaluateSwitchPolicy；旧写法 graceSeconds 就是 forceAfterSeconds）----
-    const sw = r.switch, timed = (m.timeWindows || []).length > 0, nightRule = r.id === 'night-limit' || r.id === 'night-switch';
+    const sw = r.switch, timed = (m.timeWindows || []).length > 0 || (m.scheduledWindows || []).length > 0, nightRule = r.id === 'night-limit' || r.id === 'night-switch';
     const legacy = sw.forceAfterSeconds === undefined && sw.graceSeconds !== undefined;
     const forceAfter = legacy ? sw.graceSeconds : sw.forceAfterSeconds, mode = sw.mode ?? 'prefer-safe';
     const maxForce = nightRule ? 600 : 3600;
@@ -596,7 +670,7 @@ export class ModelRouter {
       this.switchWhy = '';
       return true;
     }
-    const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
+    const prov = m => (bound && bound.model === m ? bound.providerId : reg.providersOf(m)[0]), toProv = d.intentProvider || prov(d.intentModel), fromProv = prov(d.fromModel), count = !!ctx.count;
     const needs = count ? {} : { ...historyNeeds(h) };   // 会话强制了思考级别时发送前会把 thinking 改成 adaptive（disabled 不再成立），别再用"请求里关了 thinking"拦跨模型
     if ((ctx.force && FORCE_EFFORTS.includes(ctx.force.effort)) || (d.intentEffort && FORCE_EFFORTS.includes(d.intentEffort))) needs.thinkingOff = false;
     const v = validateSwitch({ to: { logicalModel: d.intentModel, providerId: toProv, caps: reg.caps(d.intentModel, toProv) },
@@ -608,7 +682,7 @@ export class ModelRouter {
   evaluate(ctx, h) {
     const snap = this.snapshot, now = ctx.now, reg = this.registry, force = ctx.force || null;
     const d = { generation: snap.generation, matchedRuleIds: [], constraintRuleIds: [], intentRuleId: '', reason: '', requested: ctx.requested, requestedRaw: ctx.requestedRaw || '', policy: snap.policy,
-      intentModel: ctx.requested, intentEffort: '', currentModel: ctx.requested, orderedModels: [], orderedTargets: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
+      intentModel: ctx.requested, intentProvider: '', intentEffort: '', currentModel: ctx.requested, orderedModels: [], orderedTargets: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
       restorePending: false, restoreTarget: null, nightRestore: null,
       needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null, forceFallbackDisabled: false, forceHasConfiguredChain: false, forceImmediate: false };
@@ -659,7 +733,8 @@ export class ModelRouter {
     }
     if (h) st.add(h.safe ? 'safe-point' : 'mid-loop'); else st.add('unknown-history');
     d.currentModel = actualBinding ? actualBinding.model : ctx.requested;
-    const base = { ...ctx, now, binding, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, idleMs, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, failureKinds: null };
+    const sourceProvider = actualBinding ? actualBinding.providerId : (reg.providersOf(ctx.requested)[0] || reg.primaryId);
+    const base = { ...ctx, now, binding, sourceProvider, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, idleMs, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, failureKinds: null };
 
     // ---- constraint：全部评估，允许的 provider 取交集，最早的硬截止生效 ----
     let allowed = null, deadline = 0;
@@ -669,7 +744,7 @@ export class ModelRouter {
       if (!h && (r.match.sessionState || []).some(x => hist(x, r))) { d.needHistory = true; continue; }   // 等读完历史再评估这条
       if (!this.matches(r, base)) continue;
       d.matchedRuleIds.push(r.id); d.constraintRuleIds.push(r.id);
-      const ids = r.action.providerIds, start = windowStart(r.match.timeWindows?.[0], now);
+      const ids = r.action.providerIds, start = r.match.scheduledWindows ? scheduledWindowsStart(r.match.scheduledWindows, now) : windowStart(r.match.timeWindows?.[0], now);
       allowed = allowed ? allowed.filter(p => ids.includes(p)) : [...ids];
       if (r.switch.forceAfterSeconds > 0 && start !== null) deadline = deadline ? Math.min(deadline, start + r.switch.forceAfterSeconds * 1000) : start + r.switch.forceAfterSeconds * 1000;
     }
@@ -722,20 +797,22 @@ export class ModelRouter {
         if (!this.matches(r, base)) continue;
         const a = r.action;
         if (a.type === 'preferModel') {
-          const target = canon(a.model), effort = a.effort || '';
+          const target = canon(a.model), targetProv = a.provider || '', effort = a.effort || '';
           if (r.isScheduleSwitch || (r.switch?.mode === 'force' && !linked(r))) {
-            if (!actualBinding || actualBinding.model === target) return { ruleId: r.id, model: target, rule: r, effort };
-            const pol = evaluateSwitchPolicy(r, { now, hasBinding: true, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: r.match.timeWindows?.[0], days: r.match.weekday });
+            const onTarget = actualBinding && actualBinding.model === target && (!targetProv || actualBinding.providerId === targetProv);
+            if (!actualBinding || onTarget) return { ruleId: r.id, model: target, provider: targetProv, rule: r, effort };
+            const pol = evaluateSwitchPolicy(r, { now, hasBinding: true, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, win: r.match.timeWindows?.[0], days: r.match.weekday, windows: r.match.scheduledWindows });
             const isImmediate = r.switch.mode === 'force' && r.switch.forceAfterSeconds === 0;
             if (pol.forcedByDeadline || isImmediate) {
-              return { ruleId: r.id, model: target, rule: r, effort, forcedByDeadline: true, deadline: pol.deadline, switchPolicy: { ruleId: r.id, priority: r.priority, idleMinutes: pol.idleMinutes, deadline: pol.deadline, forcedByDeadline: true } };
+              return { ruleId: r.id, model: target, provider: targetProv, rule: r, effort, forcedByDeadline: true, deadline: pol.deadline, switchPolicy: { ruleId: r.id, priority: r.priority, idleMinutes: pol.idleMinutes, deadline: pol.deadline, forcedByDeadline: true } };
             }
             if (!h) { d.needHistory = true; continue; }
-            if (h.safe && pol.idleOk) return { ruleId: r.id, model: target, rule: r, effort };
+            if (h.safe && pol.idleOk) return { ruleId: r.id, model: target, provider: targetProv, rule: r, effort };
             if (!schedPending && pol.deadline > 0) schedPending = { target, reason: r.id, deadline: pol.deadline };
+            if (r.restrictSource && pol.deadline > 0 && actualBinding && !d.grace) d.grace = { model: actualBinding.model, provider: actualBinding.providerId, until: pol.deadline, ruleId: r.id };
             continue;
           }
-          return { ruleId: r.id, model: target, rule: r, effort };
+          return { ruleId: r.id, model: target, provider: targetProv, rule: r, effort };
         }
         if (a.type === 'keepBinding') {
           if (!binding) continue;
@@ -780,7 +857,7 @@ export class ModelRouter {
       it = { ruleId: r.id, model, rule: r };
     }
     it ||= day;
-    d.intentRuleId = it.ruleId; d.intentModel = it.model; d.intentEffort = it.effort || ''; d.intentSwitchMode = it.rule?.switch?.mode || 'prefer-safe';
+    d.intentRuleId = it.ruleId; d.intentModel = it.model; d.intentProvider = it.provider || ''; d.intentEffort = it.effort || ''; d.intentSwitchMode = it.rule?.switch?.mode || 'prefer-safe';
     if (it.ruleId === 'manual-force' && force?.immediate === true) {
       d.forceImmediate = true;
       d.intentSwitchMode = 'force';
@@ -815,7 +892,7 @@ export class ModelRouter {
     if (d.crossModel && !h) d.needHistory = true;
     if ((it.ruleId === 'weekday-peak' || bindingOf(ctx.requested)?.by === 'weekday-peak') && !force) st.add('peak-bound');   // 这个会话的 GLM 是时段分流给的（不是手动 / 请求指定）
     d.orderedModels = [d.intentModel];
-    d.orderedTargets = [{ model: d.intentModel, provider: '' }];
+    d.orderedTargets = [{ model: d.intentModel, provider: d.intentProvider, effort: d.intentEffort }];
 
     // ---- fallback：只在分类失败 / 候选耗尽时由 handle 激活；这里先按顺序列出来、去重，也不能扩大 constraint ----
     // 兜底规则里的 logicalModels 说的是"哪个模型失败了" = 这次的意图模型（时段分流把 Flash 会话派给了 GLM，会失败的也是 GLM），不是客户端请求的那个
@@ -832,15 +909,15 @@ export class ModelRouter {
       const ms = a.chain ? (srcMap[d.intentModel + '@' + intentProv] || srcMap[d.intentModel] || []) : a.models || [];
       // peak-glm-exhausted：这里只把 Flash 列为候选；要不要真的退到它由入口在放弃 GLM 那一刻决定（这一次请求里 GLM 报了额度错误、或者全池本来就有仍然有效的限额证据）
       for (const entry of ms) {
-        const ref = parseModelRef(entry), m = ref.model, fp = ref.provider;
+        const ref = parseModelRef(entry), m = ref.model, fp = ref.provider, fe = ref.effort || '';
         if (!m) continue;
         if (m === 'go-free') {
           if (d.orderedModels.includes('go-free')) continue;
           if (!reg.hasProvider('opencode')) continue;
           if (allowed && !allowed.includes('opencode')) continue;
           if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
-          d.orderedModels.push('go-free'); d.orderedTargets.push({ model: 'go-free', provider: 'opencode' });
-          d.fallbacks.push({ model: 'go-free', provider: 'opencode', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
+          d.orderedModels.push('go-free'); d.orderedTargets.push({ model: 'go-free', provider: 'opencode', effort: '' });
+          d.fallbacks.push({ model: 'go-free', provider: 'opencode', effort: '', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
           d.matchedRuleIds.push(r.id);
           continue;
         }
@@ -853,8 +930,8 @@ export class ModelRouter {
         if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
         seenRefs.add(refKey);
         d.orderedModels.push(m);
-        d.orderedTargets.push({ model: m, provider: fp });
-        d.fallbacks.push({ model: m, provider: fp, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
+        d.orderedTargets.push({ model: m, provider: fp, effort: fe });
+        d.fallbacks.push({ model: m, provider: fp, effort: fe, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
         d.matchedRuleIds.push(r.id);
       }
     }
