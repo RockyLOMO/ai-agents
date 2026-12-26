@@ -677,7 +677,8 @@ export class GoFreePool {
   _activeKeys() {
     const pool = this.getPool();
     if (!pool || !Array.isArray(pool.KEYS)) return [];
-    return pool.KEYS.filter(k => k && k.key && pool.groupWeight(k.group) > 0);
+    const now = this.now();
+    return pool.KEYS.filter(k => k && k.key && pool.groupWeight(k.group) > 0 && (typeof pool.isKeyActive !== 'function' || pool.isKeyActive(k, now)));
   }
 
   _keyGen(keyId) { return this.keyGenMap.get(keyId) || 0; }

@@ -3,6 +3,16 @@
 // 状态一律按稳定 ID 记（key 的哈希，不是数组下标）：key 池文件重新排序、增删都不丢冷却和绑定；被删掉的 key 立即不可选，
 // 在途请求晚到的错误只会记到"同一把真实 key"头上。冷却按"key × 实际目标模型"记。
 import crypto from 'node:crypto';
+import { inScheduledWindow, legacyWindow, normalizeDays } from './model-router.mjs';
+
+function compileKeySchedule(raw, where = 'schedule') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('invalid ' + where);
+  const from = String(raw.from ?? '').trim(), to = String(raw.to ?? '').trim();
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to)) throw Error('invalid ' + where + '.from/to');
+  const enabled = raw.enabled !== false;
+  const days = normalizeDays(raw.days, where + '.days');
+  return { enabled, days, from, to, window: legacyWindow(from, to) };
+}
 
 export const NO_KEY = -1;                                   // 不由池子接管的请求（客户端自带凭证）的虚拟 key
 export const LEVEL_DOWN_MS = 30 * 60e3;                     // 多个分组都回 503：整个模型按不可用处理这么久（只留给回探）
@@ -36,7 +46,7 @@ export class KeyPool {
   constructor({ providerId, isPrimary, now = () => Date.now(), log = () => {}, hot, chainOf = () => [], keyInfoOf = () => null, models = null }) {
     this.providerId = providerId; this.isPrimary = isPrimary; this.now = now; this.log = log; this.hot = hot; this.chainOf = chainOf; this.keyInfoOf = keyInfoOf;
     this.specModels = models;
-    this.KEYS = []; this.ids = new Map(); this.GROUP_WEIGHTS = Object.create(null); this.GROUP_NOTES = Object.create(null); this.allow = []; this.disabled = [];
+    this.KEYS = []; this.ids = new Map(); this.GROUP_WEIGHTS = Object.create(null); this.GROUP_NOTES = Object.create(null); this.KEY_SCHEDULES = new Map(); this.allow = []; this.disabled = [];
     this.keyCool = new Map(); this.pairCool = new Map(); this.pair503 = new Set(); this.quota = new Map(); this.hard = new Map();
     this.probeAt = new Map(); this.probing = new Set(); this.skipLogAt = new Map(); this.knownSources = new Set();
     this.level503 = new Map(); this.levelCool = new Map(); this.relayGroups = new Map(); this.relayGroupAt = new Map(); this.lastErr = new Map();
@@ -50,7 +60,8 @@ export class KeyPool {
       const obj = x && typeof x === 'object';
       const k = obj ? x.key : x, w = obj ? Number(x.weight) : 0, g = obj ? String(x.group || '').trim() : '';
       const key = String(k || '').trim();
-      return { upstream: this.providerId, id: keyIdOf(key), key, weight: Number.isFinite(w) && w > 0 ? w : 0, group: g || (this.isPrimary ? 'default' : 'a'), account: obj && x.account ? String(x.account).trim().slice(0, 60) : '',
+      const schedule = obj && x.schedule ? compileKeySchedule(x.schedule, `keys[${i}].schedule`) : null;
+      return { upstream: this.providerId, id: keyIdOf(key), key, weight: Number.isFinite(w) && w > 0 ? w : 0, group: g || (this.isPrimary ? 'default' : 'a'), account: obj && x.account ? String(x.account).trim().slice(0, 60) : '', schedule,
         label: `#${i + 1}(…${key.slice(-4)})`, tag: `#${i + 1}(*${key.slice(-4)})`, quota: null };   // label / tag 只有序号和末 4 位；tag 是纯 ASCII，能放进响应头
     }).filter(x => x.key);
     this.ids = new Map(this.KEYS.map((k, i) => [k.id, i]));
@@ -82,6 +93,7 @@ export class KeyPool {
     for (const [i, q] of old.quota) { const n = ni(i); if (n >= 0) this.quota.set(n, q); }
     for (const [i, q] of old.KEYS.entries()) { const n = ni(i); if (n >= 0) { this.KEYS[n].quota = q.quota; if (old.relayGroups.has(i)) { this.relayGroups.set(n, old.relayGroups.get(i)); this.relayGroupAt.set(n, old.relayGroupAt.get(i) || 0); } } }
     for (const m of ['probeAt', 'skipLogAt', 'level503', 'levelCool', 'lastErr']) for (const [k, v] of old[m]) this[m].set(k, v);
+    if (old.KEY_SCHEDULES) for (const [id, sc] of old.KEY_SCHEDULES) this.KEY_SCHEDULES.set(id, sc);
     for (const s of old.knownSources) this.knownSources.add(s);
     return this;
   }
@@ -96,9 +108,31 @@ export class KeyPool {
     for (const m of ['probeAt', 'level503', 'levelCool', 'lastErr']) for (const k of [...this[m].keys()]) if (!keep(modelOf(k))) this[m].delete(k);   // 这些键是"源模型|模型"或"模型"，取最后一段比
     for (const k of [...this.knownSources]) if (!keep(k)) this.knownSources.delete(k);
   }
+  // ---- 按 key 生效时间（未生效等效权重 0）----
+  setKeySchedules(mapOrObj) {
+    this.KEY_SCHEDULES.clear();
+    if (!mapOrObj) return;
+    const prefix = this.providerId + ':';
+    const entries = mapOrObj instanceof Map ? mapOrObj.entries() : Object.entries(mapOrObj);
+    for (const [rawKey, rawVal] of entries) {
+      if (!rawVal || typeof rawVal !== 'object') continue;
+      let id = '';
+      if (rawKey.startsWith(prefix)) id = rawKey.slice(prefix.length);
+      else if (!rawKey.includes(':')) id = rawKey;
+      else continue;
+      try { this.KEY_SCHEDULES.set(id, compileKeySchedule(rawVal, `key_schedules.${rawKey}`)); } catch { /* ignore invalid entry; caller validates */ }
+    }
+  }
+  keyScheduleOf(k) { return k ? (this.KEY_SCHEDULES.get(k.id) || k.schedule || null) : null; }
+  isKeyActive(k, now = this.now()) {
+    if (!k) return false;
+    const sc = this.keyScheduleOf(k);
+    if (!sc || !sc.enabled) return true;
+    return inScheduledWindow(sc.window, sc.days, now);
+  }
   // ---- 可用性 ----
   pairT(i, model) { return this.pairCool.get(pairKey(i, model)) || 0; }
-  usable(i, model, now) { return i >= 0 && now >= (this.keyCool.get(i) || 0) && now >= this.pairT(i, model); }   // i < 0（不认识的 ID / 已删的 key）不可用
+  usable(i, model, now) { return i >= 0 && this.isKeyActive(this.KEYS[i], now) && now >= (this.keyCool.get(i) || 0) && now >= this.pairT(i, model); }   // i < 0 或未在生效时段 → 不可用
   // "级"的键（lv）：整级因 503 下线、回探节奏这些状态按"源模型|这一级的模型"记，和 16h 的 levelKey(src, level) 同义 ——
   // glm-5.4 作为 minimax-m4 的兜底那一级被 503 了，不影响直接请求 glm-5.4 的那一级（它自己再试一次、各自回探）
   level503Down(lv, now) { return now < (this.levelCool.get(lv) || 0); }
@@ -115,12 +149,12 @@ export class KeyPool {
   // 全池都有"仍然有效的额度耗尽证据"（每把有效组内的 key 对这个模型都报过额度错误）：兜底规则的 match.failureKinds: ['exhausted'] 用它判断激活条件。
   // （2026-12-17b 起不再用来决定"时段分流的 GLM 要不要先回 Flash"：那份特例 peak-glm-exhausted 已停用，GLM 额度耗尽走普通的兜底链）
   modelExhausted(model, now = this.now()) {
-    const active = this.KEYS.map((_, i) => i).filter(i => this.groupWeight(this.KEYS[i].group) > 0);
+    const active = this.KEYS.map((_, i) => i).filter(i => this.groupWeight(this.KEYS[i].group) > 0 && this.isKeyActive(this.KEYS[i], now));
     return active.length > 0 && active.every(i => { const q = this.quota.get(i); return !!q && q.until > now && (q.all || q.model === model); });
   }
-  earliestCool(model) {                                    // 全池都在熔断时最早恢复的时刻（给 Retry-After 用）
+  earliestCool(model, now = this.now()) {                                    // 全池都在熔断时最早恢复的时刻（给 Retry-After 用）
     let t = Infinity;
-    this.KEYS.forEach((k, i) => { if (this.groupWeight(k.group) <= 0) return; const u = Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)); if (u < t) t = u; });
+    this.KEYS.forEach((k, i) => { if (this.groupWeight(k.group) <= 0 || !this.isKeyActive(k, now)) return; const u = Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)); if (u < t) t = u; });
     return t;
   }
   // ---- 选 key ----
@@ -194,15 +228,15 @@ export class KeyPool {
   }
   // 这一级所有 key 都在熔断（或整级因 503 下线）：隔了 PROBE_MS 就放一个请求回去探（half-open）。同一个模型同一时刻只放一个：成功（2xx）才解除，失败就接着熔断。
   // 回探挑冷却最早到期的那个 key（≈ 最久没试过的），这样每个回探窗口会轮到不同的 key。
-  earliestKey(model, skip = null, only = null) {                       // 冷却最早到期的那个 key（≈ 最久没试过的）：回探 / 回探后的 key 轮换用它，这样每个回探窗口会轮到不同的 key；skip 同 candidates（这个请求不再选的不挑，2026-12-17f）
+  earliestKey(model, skip = null, only = null, now = this.now()) {                       // 冷却最早到期的那个 key（≈ 最久没试过的）：回探 / 回探后的 key 轮换用它，这样每个回探窗口会轮到不同的 key；skip 同 candidates（这个请求不再选的不挑，2026-12-17f）
     let best = null;
-    this.KEYS.forEach((k, i) => { if (skip?.has(k.id) || (only && !only.has(k.id)) || this.groupWeight(k.group) <= 0) return; if (best === null || Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)) < Math.max(this.keyCool.get(best) || 0, this.pairT(best, model))) best = i; });
+    this.KEYS.forEach((k, i) => { if (skip?.has(k.id) || (only && !only.has(k.id)) || this.groupWeight(k.group) <= 0 || !this.isKeyActive(k, now)) return; if (best === null || Math.max(this.keyCool.get(i) || 0, this.pairT(i, model)) < Math.max(this.keyCool.get(best) || 0, this.pairT(best, model))) best = i; });
     return best;
   }
   // skip：这个请求不再选的 key 不拿来回探（2026-12-17f）。池里的 key 都被它放弃过 → 不回探，而且不算一次回探（probing、回探节奏都不动）—— 回探留给别的请求
   tryProbe(model, pooled, now = this.now(), lv = model, skip = null, only = null) {  // 整级因 503 下线（levelCool）期间同样按这个节奏回探：那正是"下线后怎么恢复"的办法
     if (this.probing.has(model) || now - (this.probeAt.get(lv) || 0) < this.hot().PROBE_MS) return null;
-    const i = pooled ? this.earliestKey(model, skip, only) : NO_KEY;
+    const i = pooled ? this.earliestKey(model, skip, only, now) : NO_KEY;
     if (i === null) return null;
     this.probing.add(model); this.probeAt.set(lv, now);
     return { i, tag: i >= 0 ? this.KEYS[i].label : '' };
@@ -256,7 +290,8 @@ export class KeyPool {
   keysOpenNow(now = this.now()) {
     return this.KEYS.map((k, i) => {
       const t = this.keyCool.get(i) || 0, info = this.isPrimary ? this.keyInfoOf(k.key) : null;   // relayGroup / models / infoAt：这个 key 在中转那边的分组、能用的模型清单、是什么时候问到的
-      return { upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: k.weight > 0 ? k.weight : 'unweighted', state: t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active' };
+      const sc = this.keyScheduleOf(k), activeNow = this.isKeyActive(k, now);
+      return { id: k.id, upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: k.weight > 0 ? k.weight : 'unweighted', scheduledActive: activeNow, schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : null, state: !activeNow ? 'inactive (schedule)' : t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active' };
     });
   }
   // 某个源模型此刻的走法：哪些级因为在熔断被跳过、实际在用哪个、最早什么时候恢复、哪些是因 503 整级不请求（健康检查的 fallbackOpen、页面模型状态用）
@@ -286,11 +321,19 @@ export class KeyPool {
     return Object.fromEntries([...this.hold].map(([g, h]) => [g, { key: K[h.i] ? K[h.i].tag : '', since: new Date(h.at).toISOString(), leftS: Math.max(0, Math.ceil((holdMs - (now - h.at)) / 1000)) }]));
   }
   setWeights(w) { for (const g of Object.keys(this.GROUP_WEIGHTS)) delete this.GROUP_WEIGHTS[g]; for (const [g, n] of Object.entries(w || {})) { const v = Number(n); if (Number.isFinite(v) && v >= 0) this.GROUP_WEIGHTS[String(g).trim()] = v; } }   // 改组间权重（设置对话框）：0 = 暂停该组（0% 流量）；没写 = 按 1 算。只换权重 —— 熔断、sticky 盯住的 key、连接池都不动
-  groupsInfo() {                                           // key 池里现在有哪些组：各几把 key、组间权重（null = 没配，按 1 算；0 = 暂停，0% 流量）、按权重占总流量多少
+  groupsInfo(now = this.now()) {                                           // key 池里现在有哪些组：各几把 key、组间权重（null = 没配，按 1 算；0 = 暂停，0% 流量）、按权重占总流量多少
     const list = new Map();
-    for (const g of Object.keys(this.GROUP_WEIGHTS)) list.set(g, { group: g, weight: this.GROUP_WEIGHTS[g], keys: 0, note: this.GROUP_NOTES[g] || '' });
-    for (const k of this.KEYS) { if (!list.has(k.group)) list.set(k.group, { group: k.group, weight: null, keys: 0, note: this.GROUP_NOTES[k.group] || '' }); list.get(k.group).keys++; }
-    const eff = g => (g.weight === null ? 1 : g.weight);
+    for (const g of Object.keys(this.GROUP_WEIGHTS)) list.set(g, { group: g, weight: this.GROUP_WEIGHTS[g], keys: 0, activeKeys: 0, scheduledOff: false, note: this.GROUP_NOTES[g] || '' });
+    for (const k of this.KEYS) {
+      if (!list.has(k.group)) list.set(k.group, { group: k.group, weight: null, keys: 0, activeKeys: 0, scheduledOff: false, note: this.GROUP_NOTES[k.group] || '' });
+      const row = list.get(k.group);
+      row.keys++;
+      if (this.isKeyActive(k, now)) row.activeKeys++;
+    }
+    const eff = g => {
+      if (g.keys > 0 && g.activeKeys === 0) { g.scheduledOff = true; return 0; }
+      return g.weight === null ? 1 : g.weight;
+    };
     const out = [...list.values()], total = out.reduce((n, g) => n + eff(g), 0);
     for (const g of out) g.share = total ? Math.round(1000 * eff(g) / total) / 10 : 0;
     return { list: out, disabled: this.disabled };

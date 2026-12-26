@@ -7,7 +7,9 @@ import path from 'node:path';
 // 默认值。没写在配置文件里的项一律按这里算（设置页保存时"要写的正好是默认值"就不往文件里写）。
 export const DEFAULTS = Object.freeze({
   recent_refresh_s: 10,                                          // 查询页面自动刷新间隔（秒）
-  night_opencode_enabled: true, night_opencode_from: '23:00', night_opencode_to: '08:59',   // 夜间规则的开关和时段（to 那一分钟算在内；归一后是 09:00 不含）
+  night_opencode_enabled: true, night_opencode_from: '23:00', night_opencode_to: '08:59', night_opencode_days: Object.freeze([1, 2, 3, 4, 5, 6, 0]),   // 夜间规则的开关、周几和时段（to 那一分钟算在内；归一后是 09:00 不含）
+  key_schedules: Object.freeze({}),                              // 按 key（provider:keyId）限定的生效时间（周几 + HH:MM-HH:MM）；未生效等效权重 0
+  schedule_switches: Object.freeze([]),                          // 通用按时段切模型规则（周几 + HH:MM-HH:MM + 源模型 + 目标模型 + 思考级别 + 切换策略）
   // 夜间宽限（0 ~ 600 秒）= 夜间规则 night-limit / night-switch 的 switch.forceAfterSeconds；夜间改用的模型。routing_rules 里显式改了那两条规则的 forceAfterSeconds 时以规则为准（见入口 compile）
   night_switch_grace_seconds: 300, night_model: 'deepseek-v4.1-flash',
   // claude_session_idle_minutes = 高峰规则 weekday-peak 的 switch.idleMinutes（既有 Flash 会话空闲满这么多分钟、而且到了安全点才迁到 GLM）；routing_rules 里显式改了同样以规则为准
@@ -41,6 +43,84 @@ export const GO_FREE_DEFAULTS = Object.freeze({
 });
 const GO_FREE_KEYS = new Set(Object.keys(GO_FREE_DEFAULTS));
 const GO_FREE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+const SCHEDULE_DAYS_ORDER = Object.freeze([1, 2, 3, 4, 5, 6, 0]);
+const SCHEDULE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const SCHEDULE_KEY_REF_RE = /^[a-z0-9_-]+:[0-9a-f]{16}$/i;
+const SCHEDULE_RULE_ID_RE = /^[\w-]{1,40}$/;
+const SCHEDULE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+function validateDaysArray(raw, label) {
+  if (raw === undefined || raw === null) return [...SCHEDULE_DAYS_ORDER];
+  if (!Array.isArray(raw) || !raw.length) throw Error(`invalid ${label}（至少选一天，0–6，0 = 周日）`);
+  const set = new Set();
+  for (const x of raw) {
+    if (typeof x !== 'number' || !Number.isInteger(x) || x < 0 || x > 6) throw Error(`invalid ${label}（元素必须是 0–6 的整数，0 = 周日）`);
+    set.add(x);
+  }
+  return SCHEDULE_DAYS_ORDER.filter(d => set.has(d));
+}
+export function validateKeySchedules(raw) {
+  if (raw === undefined || raw === null) return {};
+  if (!isObj(raw)) throw Error('invalid key_schedules（必须是一个 JSON 对象）');
+  const entries = Object.entries(raw);
+  if (entries.length > 256) throw Error('invalid key_schedules（最多 256 项）');
+  const out = {};
+  for (const [k, v] of entries) {
+    if (!SCHEDULE_KEY_REF_RE.test(k)) throw Error(`invalid key_schedules.${k}（键格式必须是 provider:16位hex）`);
+    if (!isObj(v)) throw Error(`invalid key_schedules.${k}（必须是对象）`);
+    const enabled = v.enabled === undefined ? true : v.enabled;
+    if (typeof enabled !== 'boolean') throw Error(`invalid key_schedules.${k}.enabled（必须是布尔值）`);
+    const days = validateDaysArray(v.days, `key_schedules.${k}.days`);
+    const from = String(v.from ?? '').trim(), to = String(v.to ?? '').trim();
+    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid key_schedules.${k}.from/to（必须写成 HH:MM）`);
+    out[k] = { enabled, days, from, to };
+  }
+  return out;
+}
+export function validateScheduleSwitches(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw Error('invalid schedule_switches（必须是数组）');
+  if (raw.length > 64) throw Error('invalid schedule_switches（最多 64 条）');
+  const out = [], seen = new Set();
+  const normName = s => String(s).trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
+  for (let i = 0; i < raw.length; i++) {
+    const it = raw[i], where = `schedule_switches[${i}]`;
+    if (!isObj(it)) throw Error(`invalid ${where}（必须是对象）`);
+    const id = it.id === undefined || it.id === null || String(it.id).trim() === '' ? `sw-${i + 1}` : String(it.id).trim();
+    if (!SCHEDULE_RULE_ID_RE.test(id)) throw Error(`invalid ${where}.id（字母、数字、_、-，最长 40 个字符）`);
+    if (seen.has(id)) throw Error(`invalid ${where}.id（重复 ID：${id}）`);
+    seen.add(id);
+    const enabled = it.enabled === undefined ? true : it.enabled;
+    if (typeof enabled !== 'boolean') throw Error(`invalid ${where}.enabled（必须是布尔值）`);
+    const fromRaw = Array.isArray(it.from_models) ? it.from_models : (typeof it.from_models === 'string' ? it.from_models.split(/[,，\s]+/) : null);
+    if (!fromRaw) throw Error(`invalid ${where}.from_models（必须是模型名数组或逗号分隔字符串）`);
+    const fromModels = [], seenFm = new Set();
+    for (const x of fromRaw) {
+      const s = String(x ?? '').trim();
+      if (!s) continue;
+      if (s !== '*' && (s.length > 120 || /[\s"\\\x00-\x1f\x7f]/.test(s))) throw Error(`invalid ${where}.from_models（非法模型名：${s}）`);
+      const k = normName(s);
+      if (isFreeAlias(k)) throw Error(`invalid ${where}.from_models（不能包含保留别名 ${k}）`);
+      if (!seenFm.has(k)) { seenFm.add(k); fromModels.push(s); }
+    }
+    if (!fromModels.length) throw Error(`invalid ${where}.from_models（至少填一个源模型或 *）`);
+    const toModel = String(it.to_model ?? '').trim();
+    if (!toModel || toModel.length > 120 || /[\s"\\\x00-\x1f\x7f]/.test(toModel)) throw Error(`invalid ${where}.to_model（必须是合法模型名）`);
+    if (isFreeAlias(normName(toModel))) throw Error(`invalid ${where}.to_model（不能是保留别名 ${toModel}）`);
+    const effortRaw = it.effort === undefined || it.effort === null ? '' : String(it.effort).trim().toLowerCase();
+    if (effortRaw && !SCHEDULE_EFFORTS.includes(effortRaw)) throw Error(`invalid ${where}.effort（只能是空或 ${SCHEDULE_EFFORTS.join(' / ')}）`);
+    const days = validateDaysArray(it.days, `${where}.days`);
+    const from = String(it.from ?? '').trim(), to = String(it.to ?? '').trim();
+    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid ${where}.from/to（必须写成 HH:MM）`);
+    const switchMode = it.switch_mode === undefined || it.switch_mode === null ? 'grace' : String(it.switch_mode).trim();
+    if (!['safe', 'grace', 'immediate'].includes(switchMode)) throw Error(`invalid ${where}.switch_mode（只能是 safe / grace / immediate）`);
+    const idleMin = it.idle_minutes === undefined || it.idle_minutes === null ? 0 : Number(it.idle_minutes);
+    if (!Number.isInteger(idleMin) || idleMin < 0 || idleMin > 1440) throw Error(`invalid ${where}.idle_minutes（必须是 0–1440 的整数）`);
+    const maxWait = it.max_wait_seconds === undefined || it.max_wait_seconds === null ? 300 : Number(it.max_wait_seconds);
+    if (!Number.isInteger(maxWait) || maxWait < 0 || maxWait > 3600) throw Error(`invalid ${where}.max_wait_seconds（必须是 0–3600 的整数）`);
+    out.push({ id, enabled, from_models: fromModels, to_model: toModel, effort: effortRaw, days, from, to, switch_mode: switchMode, idle_minutes: idleMin, max_wait_seconds: maxWait });
+  }
+  return out;
+}
 export function validateGoFreeConfig(raw) {
   const cloneDefault = () => ({
     enabled: false,
@@ -113,7 +193,7 @@ export function validateGoFreeConfig(raw) {
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled', 'concurrent_overflow_fallback']);
 const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_idle_minutes', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。2026-12-24e 起所有设置项（含 model_upstreams / model_providers / idle_timeout_ms / max_concurrent / upstream）都支持热加载；仅 port / host / log_file 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'key_schedules', 'schedule_switches',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free',
   // 2026-12-24e 起：全部设置热加载
@@ -190,7 +270,10 @@ export function validateConfig(c) {
   const fromS = String(c.night_opencode_from ?? DEFAULTS.night_opencode_from).trim(), toS = String(c.night_opencode_to ?? DEFAULTS.night_opencode_to).trim();
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(fromS) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(toS)) throw Error('invalid night_opencode_from / night_opencode_to（要写成 HH:MM）');
   n.night_opencode_from = fromS; n.night_opencode_to = toS;
+  n.night_opencode_days = validateDaysArray(c.night_opencode_days, 'night_opencode_days');
   bool('night_opencode_enabled', DEFAULTS.night_opencode_enabled);
+  n.key_schedules = validateKeySchedules(c.key_schedules);
+  n.schedule_switches = validateScheduleSwitches(c.schedule_switches);
   int('night_switch_grace_seconds', DEFAULTS.night_switch_grace_seconds, 0, 600);
   const nightModel = String(c.night_model ?? DEFAULTS.night_model).trim();
   if (!nightModel || /[\s"\\\x00-\x1f\x7f]/.test(nightModel) || nightModel.length > 120) throw Error('invalid night_model（要是一个模型名）');

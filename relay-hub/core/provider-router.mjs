@@ -2,7 +2,7 @@
 // 并在"每次真正发送之前"复核夜间准入。只看配置、会话绑定和时刻：不解析凭据、不选 key、不请求网络。
 //   levels()          → [{ model, ruleId, kinds, targets: [RouteTarget] }]，每层是一个逻辑模型，层内按 provider 顺序
 //   checkAdmission()  → 这一次发送（含重试、探测、count_tokens、排队拿到槽位之后）此刻还能不能发往这个 provider
-import { inWindow, windowEnd, windowStart } from './model-router.mjs';
+import { inScheduledWindow, scheduledWindowEnd, scheduledWindowStart } from './model-router.mjs';
 
 export class ProviderRouter {
   // registry = ModelRegistry；getSnapshot() = 此刻生效的那一份配置快照（硬约束热更新以后，旧请求手里的旧快照不能绕过夜间截止）
@@ -34,12 +34,12 @@ export class ProviderRouter {
   // 返回 { ok: true } 或 { ok: false, reason, until }（until = 这条限制什么时候解除，给 Retry-After / 错误文字用）
   checkAdmission(target, grace = null, now = this.now()) {
     const s = this.getSnapshot(), night = s?.night;
-    if (!night?.on || !inWindow(night.window, now)) return { ok: true };
+    if (!night?.on || !inScheduledWindow(night.window, night.days, now)) return { ok: true };
     if (night.providers.includes(target.providerId)) return { ok: true };
-    const start = windowStart(night.window, now), until = start === null ? 0 : start + night.graceMs;
+    const start = scheduledWindowStart(night.window, night.days, now), until = start === null ? 0 : start + night.graceMs;
     if (grace && grace.trusted && grace.provider === target.providerId && grace.model === target.logicalModel && start !== null && grace.since > 0 && grace.since < start && now < until) return { ok: true };
     return { ok: false, reason: 'night', until: this.windowEnd(now) };
   }
   // 这一夜（这个窗口的这一轮）什么时候结束；全天窗口没有尽头
-  windowEnd(now = this.now()) { return windowEnd(this.getSnapshot()?.night?.window, now); }
+  windowEnd(now = this.now()) { const n = this.getSnapshot()?.night; return scheduledWindowEnd(n?.window, n?.days, now); }
 }

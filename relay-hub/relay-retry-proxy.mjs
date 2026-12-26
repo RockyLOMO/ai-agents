@@ -311,8 +311,8 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCli, validateConfig, validateGoFreeConfig, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
-import { canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
+import { parseCli, validateConfig, validateGoFreeConfig, validateKeySchedules, validateScheduleSwitches, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
+import { ALL_DAYS, normalizeDays, inScheduledWindow, canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
@@ -479,17 +479,19 @@ function compile(c, reg = registryFor(c)) {
   const forceLimit = nightForce('night-limit'), forceSwitch = nightForce('night-switch');
   if (forceLimit !== undefined && forceSwitch !== undefined && forceLimit !== forceSwitch) throw Error('routing_rules：night-limit 和 night-switch 的 switch.forceAfterSeconds 写得不一样（' + forceLimit + ' 和 ' + forceSwitch + '）。夜间的强制截止只能有一个值：两条写成一样，或者只改其中一条');
   const grace = forceSwitch !== undefined ? forceSwitch : forceLimit !== undefined ? forceLimit : n.night_switch_grace_seconds;
-  const rules = compileRules(builtinRules(n, { nightWindow, nightProviders, nightModel, grace }), n.routing_rules, reg);
+  const rules = compileRules(builtinRules(n, { nightWindow, nightDays: n.night_opencode_days, nightProviders, nightModel, grace, scheduleSwitches: n.schedule_switches }), n.routing_rules, reg);
   if (!Number.isInteger(grace) || grace < 0 || grace > 600) throw Error('routing_rules：夜间规则的 switch.forceAfterSeconds 要是 0 ~ 600 之间的整数（夜间必须有一个硬截止，不接受 null）');
   const peakRule = rules.intent.find(r => r.id === 'weekday-peak');   // 高峰分流的空闲门槛以规则里的为准：routing_rules 里显式写了 weekday-peak 的 switch.idleMinutes 就盖过旧的 claude_session_idle_minutes   // 旧字段只在这里编译一次；routing_rules 按 id 归并覆盖
   // 夜间硬约束只从编译后的 night-limit 规则里读（2026-12-17e）：规则评估和发送前的准入复核（ProviderRouter.checkAdmission）用的是同一份时间窗 / provider / 截止
-  const night = nightConstraint(rules, n.routing_rules, { window: nightWindow, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] });
+  const night = nightConstraint(rules, n.routing_rules, { window: nightWindow, days: n.night_opencode_days, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] });
   if (n.night_opencode_enabled && !night.on && !nightProviders.length) n.warnings.push('夜间规则开着，但没有叫 ' + n.night_providers.join('、') + ' 的 provider，夜间规则不生效（night_providers 没写时默认找叫 opencode 的 model_upstreams；新加的 provider 要重启代理之后才认）');   // 没有显式写 night_providers、也没有这个 provider 的老配置：照旧不生效，但说一声
   return {
     generation: ++GEN, raw: n, warnings: n.warnings,
     routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes: peakRule ? peakRule.switch.idleMinutes ?? 0 : n.claude_session_idle_minutes, policy: n.model_switch_policy,
     fallbacks: fb, chains, rules, PRIMARY_MODELS: n.primary_models || [], PRIMARY_MODEL_SET: new Set((n.primary_models || []).map(canon)),
-    night,                                                   // { on, window, providers, model, graceMs, forceAfterSeconds, hm }：规则没启用时是旧字段那一份（给页面显示）+ on = false
+    night,                                                   // { on, window, days, providers, model, graceMs, forceAfterSeconds, hm }：规则没启用时是旧字段那一份（给页面显示）+ on = false
+    keySchedules: n.key_schedules || {},
+    scheduleSwitches: n.schedule_switches || [],
     REFRESH_S: n.recent_refresh_s, RECENT_MAX: n.recent_page_count, RECENT_USER: n.recent_page_user, RECENT_HASH: n.recent_page_pass_sha256,
     SESSION_MAX: n.session_max, SESSION_TTL_MS: n.session_ttl_minutes * 60000,
     FB_PATTERN: n.FB_PATTERN, KEY_PATTERN: n.KEY_PATTERN, FB_COOLDOWN_MS: n.fallback_cooldown_ms, WAITS: n.retry_waits_ms,
@@ -602,6 +604,7 @@ function refreshPool(dest) {
     const stat = fs.statSync(file), version = stat.mtimeMs + '/' + stat.size;
     if (version === dest.version) return;
     const pool = newPool(dest).load(readPoolConfig(dest.spec), dest.pool || null);   // token_file（一行令牌）在 ConfigStore.readPoolConfig 里归一成只有一把 key 的池
+    if (SNAP?.keySchedules) pool.setKeySchedules(SNAP.keySchedules);
     dest.pool = pool; pools.set(dest.name, pool); dest.version = version; dest.failed = false; dest.nextCheck = 0;
     log(dest.name + ' key 池已加载：' + pool.KEYS.length + ' 个 key，组权重 ' + JSON.stringify(pool.GROUP_WEIGHTS) + '；组备注 ' + JSON.stringify(pool.GROUP_NOTES) + '；备用凭证 ' + pool.allow.length + ' 个');
     if (dest === primary) scheduleKeyInfo();
@@ -679,12 +682,17 @@ function syncUpstreams(next, { first = false } = {}) {
   rebuildRedactor();
   if (goChanged) { goEffortCache.nextTry = 0; if (goFreePool) goFreePool.onKeysChange(); }
 }
+function syncKeySchedules(snap = SNAP) {
+  const ks = snap?.keySchedules || {};
+  for (const d of upstreams) if (d.pool) d.pool.setKeySchedules(ks);
+}
 // 换上新的快照（整份替换），再按"实际改了什么"只失效受影响的那部分状态
 function applyConfig(next, reg, { first = false } = {}) {
   const prev = SNAP;
   registry = reg; modelRouter.registry = reg; providerRouter.registry = reg; SNAP = next;
   HOT = { KEY_PICK: next.KEY_PICK, KEY_HOLD_MS: next.KEY_HOLD_MS, PROBE_MS: next.PROBE_MS, KEY_PROBES: next.KEY_PROBES, KEY_PROBE_BUDGET_MS: next.KEY_PROBE_BUDGET_MS, FB_COOLDOWN_MS: next.FB_COOLDOWN_MS };
   syncUpstreams(next, { first });
+  syncKeySchedules(next);
   if (next.CONC_MODE !== 'legacy') adaptive.setMode(next.CONC_MODE, { boost: next.CONC_BOOST });
   modelRouter.setSnapshot(next);
   transport.update({ limits: next.limits, gzip: { level: next.GZIP_LEVEL, minBytes: next.GZIP_MIN }, idleMs: IDLE_MS });
@@ -750,7 +758,15 @@ for (const d of upstreams) refreshPool(d);
 }
 setInterval(() => { hotReload(); for (const dest of upstreams) refreshPool(dest); }, 2000).unref();
 setInterval(() => store.sweep(), 60000).unref();          // 会话：每 60 秒扫一遍过期 / 超出上限的
-const nightLabel = () => SNAP.night.window.from === SNAP.night.window.to ? '全天' : SNAP.night.hm[0] + '–' + SNAP.night.hm[1];   // "23:00–08:59"
+const DAY_NAMES = Object.freeze({ 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 0: '日' });
+function daysLabel(days) {
+  if (!Array.isArray(days) || !days.length || days.length >= 7) return '';
+  const k = days.join(',');
+  if (k === '1,2,3,4,5') return '工作日 ';
+  if (k === '6,0') return '周末 ';
+  return '周' + days.map(d => DAY_NAMES[d]).join('、') + ' ';
+}
+const nightLabel = () => daysLabel(SNAP.night.days) + (SNAP.night.window.from === SNAP.night.window.to ? '全天' : SNAP.night.hm[0] + '–' + SNAP.night.hm[1]);   // "23:00–08:59" 或 "工作日 23:00–08:59"
 const nightActive = (now = Date.now()) => modelRouter.nightActive(now);
 
 // ---- 每个 key 在中转那边的分组和它能用的模型清单：只给查询页面看，不参与选 key ----
@@ -769,6 +785,7 @@ async function probeKeys() {
     for (const k of primary.pool.KEYS) {                        // 信息按 key 记：问的过程中池子重新加载、排序变了都没关系
       const old = keyInfo.get(k.key);
       if (old && Date.now() - old.at < KEY_INFO_TTL_MS) continue;
+      if (!primary.pool.isKeyActive(k, Date.now())) continue;
       if (!primaryAdmitted()) break;                           // 夜间：不问主站。时段过了，下一次定时接着问
       const ask = (path, body) => transport.requestSmall(primary, { method: body ? 'POST' : 'GET', path, body,
         headers: { authorization: 'Bearer ' + k.key, 'x-api-key': k.key, 'anthropic-version': '2023-06-01', 'x-relay-proxy-probe': '1', ...(body ? { 'content-type': 'application/json' } : {}) }, admitted: primaryAdmitted });
@@ -1280,9 +1297,10 @@ async function handle(clientReq, clientRes, rawBody) {
   const preLastCompleted = preEntry?.lastCompleted || 0;
   const force = !isGoSpecial && snap.forceOn && allowed && sKey ? store.forceOf(sKey) : null;   // 这个会话的强制记录（优先级 800：高峰分流 900 的条件成立时排在它前面，夜间 1000 更高；其余时候强制优先于已有绑定）
   const forceEffort = isMsg && force ? forceEffortOf(force) : '';                                // 2026-12-22c：会话强制思考级别（只改 /v1/messages 的请求体，count_tokens 不动）
-  const needsFor = h => { const n = h ? { ...historyNeeds(h) } : {}; if (forceEffort) n.thinkingOff = false; return n; };   // 强制了思考级别后发送前会把 thinking 改成 adaptive，原来的 thinking: disabled 不再当"关了 thinking"校验
+  let desiredEffort = forceEffort;                                                               // 时段切模型规则可指定思考级别（noteDecision 中随 decision 更新）
+  const needsFor = h => { const n = h ? { ...historyNeeds(h) } : {}; if (desiredEffort) n.thinkingOff = false; return n; };   // 强制了思考级别后发送前会把 thinking 改成 adaptive，原来的 thinking: disabled 不再当"关了 thinking"校验
   tr.getEffort = () => {                                  // 2026-12-22e：只在请求结束记 recent 时调一次 —— 强制的写强制值（forced=true），没强制的读原请求体的 output_config.effort
-    if (forceEffort) return { effort: tr.appliedEffort || forceEffort, forced: true };
+    if (desiredEffort) return { effort: tr.appliedEffort || desiredEffort, forced: true };
     const src = wholeBuf || (Buffer.isBuffer(rawBody) ? rawBody : null) || (live && live.buf ? live.buf : null) || (live && live.over && live.cs && live.cs.length ? Buffer.concat(live.cs, live.len) : null);
     const e = bodyEffort(src);
     return e ? { effort: e, forced: false } : null;
@@ -1315,9 +1333,11 @@ async function handle(clientReq, clientRes, rawBody) {
   const binding = entryNow?.bindings.get(requested) || null;
   const noteDecision = () => {                            // 把这次的决定记到会话和这条记录上（第一次、夜间截止后的重算各调用一次）
     const d = decision;
+    const ruleEffort = isMsg && d.intentEffort ? d.intentEffort : '';
+    desiredEffort = d.intentRuleId === 'manual-force' ? forceEffort : (ruleEffort || (force && d.intentRuleId !== 'night-switch' ? forceEffort : ''));
     if (entryNow && isMsg) { if (d.pendingSwitch) entryNow.pendingSwitch = { ...d.pendingSwitch }; else delete entryNow.pendingSwitch; }
     if (entryNow && isMsg && tracked) { if (d.deferred) entryNow.deferred = { rule: d.deferred.ruleId, reason: d.deferred.reason, at: t0 }; else delete entryNow.deferred; }   // 跨模型的意图这次让步了（工具循环中没验证过…）：会话列表里看得到"在等安全点"，到安全点自动切
-    if (d.deferred) tr.reason = (({ 'manual-force': '强制', 'weekday-peak': '分流' }[d.deferred.ruleId] || '切回') + '等安全点：' + d.deferred.reason).slice(0, 60);
+    if (d.deferred) tr.reason = ((d.deferred.ruleId?.startsWith('sched-') ? '时段切换' : ({ 'manual-force': '强制', 'weekday-peak': '分流' }[d.deferred.ruleId] || '切回')) + '等安全点：' + d.deferred.reason).slice(0, 60);
     tr.requested = d.recordRequested;                     // 夜间规则改发、会话又强制了别的模型时，记录里"要的是哪个"写强制的那个
     if (goClass.strippedPrefix) tr.requested = String(clientModelRaw).trim().slice(0, 60);   // 保留原请求名用于审计
     tr.night = d.night;                                   // 1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM（页面"调用"tab 的说明里写）
@@ -1637,7 +1657,7 @@ async function handle(clientReq, clientRes, rawBody) {
       decision.crossModel = true;
     }
     levels[0].checked = true;
-    if (isMsg && live && !sentOnce && !forceEffort && levels[0].targets[0].wireModel !== requestedRaw) {   // 要改 model 而请求体还在收：只换第一块，后面的上传照旧边收边发（强制思考级别要改整份 JSON，不能走这条流式快路径）
+    if (isMsg && live && !sentOnce && !desiredEffort && levels[0].targets[0].wireModel !== requestedRaw) {   // 要改 model 而请求体还在收：只换第一块，后面的上传照旧边收边发（强制思考级别要改整份 JSON，不能走这条流式快路径）
       const first = live.cs[0];
       if (first && MODEL_HEAD.test(first.subarray(0, 256).toString('utf8'))) {
         swappedFirst = swapModel(first, levels[0].targets[0].wireModel); origFirst = first;
@@ -1991,7 +2011,7 @@ async function handle(clientReq, clientRes, rawBody) {
           }
         }
         let preWarmCancelled = false;
-        if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes, session: modelSession }) && !forceEffort && u.t.wireModel === clientModelRaw) {
+        if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes, session: modelSession }) && !desiredEffort && u.t.wireModel === clientModelRaw) {
           const preBuf = body instanceof Buffer ? body : (wholeBuf || (!live && Buffer.isBuffer(rawBody) ? rawBody : null));
           if (preBuf && preBuf.length) {
             knownBytes = preBuf.length;
@@ -2026,15 +2046,16 @@ async function handle(clientReq, clientRes, rawBody) {
         u.done = true; ui++; continue;
       }   // 排队的这段时间里可能过了夜间截止
       keyIdx = resync();                                    // 排队 / 等请求体的这段时间里 key 池可能热加载过：按稳定 ID 到当前池里重新找这把 key
-      if (pooled && key && (keyIdx < 0 || (!probing && !pool.usable(keyIdx, model, Date.now())))) {   // 排队期间它被删掉 / 停用了，或者别的请求把它熔断了：不再用它发，重新选（回探本来就用熔断中的 key，只看它还在不在；2026-12-17e）
+      if (pooled && key && (keyIdx < 0 || !pool.isKeyActive(pool.KEYS[keyIdx], Date.now()) || (!probing && !pool.usable(keyIdx, model, Date.now())))) {   // 排队期间它被删掉 / 停用了 / 过了生效时段，或者别的请求把它熔断了：不再用它发，重新选（回探本来就用熔断中的 key，只看它还在不在；2026-12-17e）
         if (count && isGoUnit) { finish(); return buildGoReply({ status: 503, code: 'go-free-revoked' }); }
-        finish(); shunned.add(key.id); log(`key ${key.label} ${keyIdx < 0 ? '已经不在 key 池里' : '排队期间被熔断'}，不再用它发送，重新选 ${clientReq.url}`); continue;
+        const whyKey = keyIdx < 0 ? '已经不在 key 池里' : !pool.isKeyActive(pool.KEYS[keyIdx], Date.now()) ? '已不在生效时段' : '排队期间被熔断';
+        finish(); shunned.add(key.id); log(`key ${key.label} ${whyKey}，不再用它发送，重新选 ${clientReq.url}`); continue;
       }
       const sentAt = Date.now();
       tr.via = via; tr.key = key ? key.tag : ''; tr.group = key ? key.group : ''; tr.keyRaw = key?.key || ''; tr.relayGroup = key ? (pool.relayGroupOf(key, pool.indexOf(key.id)) || '') : ''; tr.caps = u.t.caps;   // 这次发往上游用的是哪个 key 和它在中转的分组（页面要显示；key 池随时可能热加载，所以记字符串；keyRaw 只在内存里用来结束时补查 keyInfo，绝不进 RECENT / 日志）
       if (!tr.sentAt) tr.sentAt = sentAt;
       if (count && isGoUnit) u.t.wireModel = u.t.countKeys.get(key.id).wireId;
-      const sendEffort = forceEffort ? (mapEffort(forceEffort, effortsForModel(model, providerId)) || forceEffort) : '';
+      const sendEffort = desiredEffort ? (mapEffort(desiredEffort, effortsForModel(model, providerId)) || desiredEffort) : '';
       if (sendEffort) tr.appliedEffort = sendEffort;
       const bodyKey = sendEffort ? u.t.wireModel + '|effort=' + sendEffort : u.t.wireModel;
       if (body !== null && bodyFor !== bodyKey) body = null;   // 换到另一种写法（或换了思考级别）了：请求体重新准备（whole() 给的始终是没改过的原文）
@@ -2991,8 +3012,9 @@ function poolGroups(dest, now, kc) {
   for (const r of RECENT) if (r.group && r.upstream === dest.name) count.set(r.group, (count.get(r.group) || 0) + 1);      // 最近记录里每个组各几条
   for (const g of Object.keys(GROUP_WEIGHTS)) groups.set(g, { group: g, keys: [] });          // 先按配置里的顺序列出有权重的组
   pool.keysOpenNow(now).forEach((k, i) => {
-    const p = part.get(i), active = k.state === 'active';
-    if (p && p.size && active) k.state = '暂不用于 ' + [...p].map(([m, u]) => `${m}（${Math.max(1, Math.ceil((u - now) / 60e3))} 分钟）`).join('、');
+    const p = part.get(i), schedOff = k.scheduledActive === false, active = !schedOff && k.state === 'active';
+    if (schedOff) k.state = '未在生效时段（权重 0）';
+    else if (p && p.size && active) k.state = '暂不用于 ' + [...p].map(([m, u]) => `${m}（${Math.max(1, Math.ceil((u - now) / 60e3))} 分钟）`).join('、');
     else if (!active) k.state = k.state.replace(/^cooling (\d+)min$/, '所有模型暂停 $1 分钟');
     else k.state = '可用';
     k.usable = active && !(p && p.size);
@@ -3008,7 +3030,7 @@ function poolGroups(dest, now, kc) {
 }
 function nightInfo() {                                    // JSON 顶上的 night / 健康检查里的 night / 设置里的 night：夜间规则此刻的样子
   const n = SNAP.night;
-  return { enabled: n.on, from: n.hm[0], to: n.hm[1], active: n.on && nightActive(), model: registry.target(n.model, n.providers[0])?.wireModel || n.model, upstream: n.providers[0] || '',   // upstream 空 = 没有夜里能用的 provider，规则不生效
+  return { enabled: n.on, from: n.hm[0], to: n.hm[1], days: n.days || [...ALL_DAYS], active: n.on && nightActive(), model: registry.target(n.model, n.providers[0])?.wireModel || n.model, upstream: n.providers[0] || '',   // upstream 空 = 没有夜里能用的 provider，规则不生效
     graceSeconds: n.graceMs / 1000, policy: SNAP.policy };   // graceSeconds = 宽限（窗口开始后既有会话还能在原绑定上完成当前这一轮的时间）；policy = 跨模型切换的策略
 }
 const noteMap = d => {                                    // 页面要显示的会话备注：{ 会话摘要: 文字 }（最近记录里和"会话"tab 里出现过的会话）
@@ -3105,6 +3127,7 @@ async function refreshQuotas(dest) {
   try {
     for (let i = 0; i < pool.KEYS.length; i++) {
       if (poolOf(dest.name) !== pool) break;
+      if (!pool.isKeyActive(pool.KEYS[i], Date.now())) continue;
       if (i > 0) await transport.sleep(1000);
       await refreshGoQuota(dest, pool.KEYS[i]);
     }
@@ -3214,7 +3237,8 @@ function settingsPaneHtml() {
 <section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="width:100%" autocomplete="off" spellcheck="false">
 <p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
 <section class="ds"><h4>夜间规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4>
-<p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于会话分流和强制模型。</p>
+<p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于时段切模型和强制模型。</p>
+<div class="fline"><div id="s_night_days" class="wd-bar" role="group" aria-label="夜间规则生效周几"></div></div>
 <div class="fline"><label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></div></section>
 </section>
 <section class="set-card"><h3 id="set_api">New API</h3>
@@ -3222,9 +3246,11 @@ function settingsPaneHtml() {
 <section class="ds"><h4>New API 并发限流</h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">压榨模式：实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流，低剩余重试只走基准槽；开启「并发触顶时溢出走兜底」后，动态上限触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底（进行中的热对话保留原模型），切过去后空闲满阈值且原模型未触顶时再自动切回；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。保存即热生效。</p></section>
 <section class="ds"><h4>模型兜底<span class="dim">热加载 · 按顺序兜底</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">多级兜底用逗号分隔（如 kimi-k3.2-flash → glm-5.4），与下方高级 JSON 实时同步，保存立即热生效。</p></section>
 <section class="ds"><h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4><div id="s_groups" class="grp"></div><span class="dim">权重留空按 1 计算，填 0 暂停该组。保存只更新分组权重。</span></section>
+<section class="ds"><h4>Key 生效时间<span class="dim">全部上游（new-api / opencode 等）· 未生效等效权重 0</span></h4><div id="s_key_scheds" class="ksl"></div><span class="dim">北京时间，含结束分钟，支持跨天。不勾选「限时」表示全天生效；保存立即热生效，不暴露完整 key。</span></section>
 </section>
 <section class="set-card"><h3 id="set_common">通用</h3>
-<section class="ds"><h4>会话</h4><div class="fline"><label class="chk"><input id="s_route" type="checkbox">按时段分流（高峰窗口内的新会话走 GLM）</label><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label></div><div class="fline"><label class="fld">Flash 会话空闲 <input id="s_idle" type="number" min="0" max="1440" step="1"> 分钟后可转 GLM</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
+<section class="ds"><h4>按时段切换模型<span class="dim">周几 + 时间段 · 统一安全点/超时强切/立即切</span><button type="button" id="s_sw_add" class="dbtn ghost mini">+ 添加时段规则</button></h4><div id="s_sw_list" class="swl"></div><p class="dim">替代原「高峰窗口走 GLM」。新会话直接切目标模型；已有会话按策略（超时强切：最大等待内到安全点切、超时立马切；仅安全点切；立即强制切）并可指定目标思考级别。北京时间，支持跨天。</p></section>
+<section class="ds"><h4>会话与策略</h4><div class="fline"><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
 <section class="ds"><h4>页面</h4><div class="fline"><label class="fld">自动刷新间隔 <input id="s_refresh" type="number" min="3" max="300" step="1"> 秒</label><span class="dim">3 ~ 300 秒</span></div></section>
 </section>
 <section class="set-card"><h3 id="set_more">高级</h3>
@@ -3316,7 +3342,11 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   }).join('');
   const peakNow = peakHours(d.now), glmOut = modelExhausted(GLM, d.now);
   const forcedN = [...sessions.values()].filter(e => e.force && e.stats).length;   // 强制了模型的会话数（"会话"tab 里设的，2026-12-16f）
-  const routePill = SNAP.routerOn ? `<span class="rt-pill rt-route" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型；GLM 额度耗尽时按兜底链走；高峰期结束后已经转到 GLM 的会话继续用 GLM。分流的条件成立时排在「会话」tab 的强制模型前面，其余时候强制优先"><span class="sk">会话分流</span><span class="sv">${peakNow ? '高峰窗口' : '非高峰'} · 新会话 → <b>${peakNow ? 'GLM' : 'Flash'}</b>${peakNow && glmOut ? '（GLM 全池限额）' : ''}${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></span>` : '';
+  const schedList = Array.isArray(SNAP.scheduleSwitches) ? SNAP.scheduleSwitches : [];
+  const schedActiveN = schedList.filter(r => r.enabled && inScheduledWindow(legacyWindow(r.from, r.to), r.days, d.now)).length;
+  const routePill = schedList.length
+    ? `<span class="rt-pill rt-route${schedActiveN ? ' on' : ''}" title="${esc('通用时段切换规则：' + schedList.map(r => `${r.enabled ? '' : '[停] '}${r.from_models.join(',')} → ${r.to_model}${r.effort ? ' (' + r.effort + ')' : ''} [${daysLabel(r.days)}${r.from}-${r.to}]`).join('；'))}"><span class="sk">时段切模</span><span class="sv">生效 <b>${schedActiveN}/${schedList.length}</b>${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></span>`
+    : (SNAP.routerOn ? `<span class="rt-pill rt-route" title="北京时间（UTC+8）周一至周五 09:00–12:00、14:00–18:00 · 高峰窗口内新会话走 GLM；Flash 会话空闲满 ${SNAP.idleMinutes} 分钟、并且上一轮已经结束（安全点）才转 GLM，工具循环中不跨模型；GLM 额度耗尽时按兜底链走；高峰期结束后已经转到 GLM 的会话继续用 GLM。分流的条件成立时排在「会话」tab 的强制模型前面，其余时候强制优先"><span class="sk">会话分流</span><span class="sv">${peakNow ? '高峰窗口' : '非高峰'} · 新会话 → <b>${peakNow ? 'GLM' : 'Flash'}</b>${peakNow && glmOut ? '（GLM 全池限额）' : ''}${forcedN ? ` · 强制 <b>${forcedN}</b>` : ''}</span></span>` : '');
   const nightActiveNow = SNAP.night.on && nightActive(d.now);
   const nightPill = SNAP.night.providers.length ? `<span class="rt-pill rt-night${nightActiveNow ? ' on' : ''}" title="夜间规则（北京时间）：生效时段内不调用 New API —— 新会话和到了安全点的请求改发夜间 provider 的 ${esc(SNAP.night.model)}；窗口开始前就绑在 New API 上的会话有 ${Math.round(SNAP.night.graceMs / 1000)} 秒宽限；优先于会话分流和「强制模型」。在「设置」tab 里能改开关和时段"><span class="sk">夜间规则</span><span class="sv">${!SNAP.night.on ? '关' : (nightActiveNow ? '<b>生效中</b>' : '未到时段') + ` · ${esc(nightLabel())} · New API 的请求改发 <b>${esc(d.night.model)}</b>`}</span></span>` : '';
   const gfPill = gfTop ? `<button type="button" class="rt-pill rt-gf" data-gf-state="${esc(gfTop.state)}" data-gf-leader="${esc(gfTop.leader || '')}" title="点击展开 Go 免费模型候选表">免费池 <span class="gfs ${esc(gfTop.state)}">${esc(gfStLbl)}</span><b>${gfTop.eligibleCount}/${gfTop.discoveredCount}</b></button>` : '';
@@ -3907,10 +3937,125 @@ const PAGE_JS = String.raw`<script>
       say('请先修正路由配置中的 JSON 格式', 'bad');
     }
   }
+  function makeWdBar(days) {
+    var order = [1, 2, 3, 4, 5, 6, 0], names = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 0: '日' };
+    var active = {};
+    var arr = Array.isArray(days) && days.length ? days : order;
+    for (var i = 0; i < arr.length; i++) active[arr[i]] = 1;
+    var wrap = document.createElement('div'); wrap.className = 'wd-bar';
+    for (var j = 0; j < order.length; j++) {
+      var d = order[j], btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'wd-btn' + (active[d] ? ' on' : '');
+      btn.setAttribute('data-d', String(d)); btn.setAttribute('aria-pressed', active[d] ? 'true' : 'false');
+      btn.textContent = names[d];
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+  function readWdBar(bar) {
+    if (!bar) return [1, 2, 3, 4, 5, 6, 0];
+    var btns = bar.querySelectorAll('.wd-btn.on'), out = [];
+    for (var i = 0; i < btns.length; i++) out.push(Number(btns[i].getAttribute('data-d')));
+    return out;
+  }
+  function fillKeySchedules(list) {
+    var box = el('s_key_scheds'); if (!box) return;
+    box.innerHTML = '';
+    if (!Array.isArray(list) || !list.length) {
+      var empty = document.createElement('div'); empty.className = 'dim'; empty.textContent = '暂无可配置的 key';
+      box.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i], sc = item.schedule || { enabled: false, days: [1, 2, 3, 4, 5, 6, 0], from: '00:00', to: '23:59' };
+      var row = document.createElement('div'); row.className = 'ks-row' + (item.active ? '' : ' off');
+      row.setAttribute('data-ref', item.keyRef);
+      var top = document.createElement('div'); top.className = 'ks-top';
+      var up = document.createElement('span'); up.className = 'provider' + (item.upstream === 'new-api' ? '' : ' alt'); up.textContent = item.upstreamLabel || item.upstream;
+      var gr = document.createElement('span'); gr.className = 'ks-g'; gr.textContent = item.group + (item.note ? ' · ' + item.note : '');
+      var kl = document.createElement('span'); kl.className = 'ks-lbl'; kl.textContent = item.label + (item.account ? ' · ' + item.account : '');
+      var st = document.createElement('span'); st.className = 'ks-st' + (item.active ? ' ok' : ' bad'); st.textContent = item.active ? '生效中' : '未生效 · 权重 0';
+      var chkLbl = document.createElement('label'); chkLbl.className = 'chk ks-en';
+      var chk = document.createElement('input'); chk.type = 'checkbox'; chk.className = 'ks-chk'; chk.checked = !!sc.enabled;
+      chkLbl.appendChild(chk); chkLbl.appendChild(document.createTextNode('限时'));
+      top.appendChild(up); top.appendChild(gr); top.appendChild(kl); top.appendChild(st); top.appendChild(chkLbl);
+      var ctrl = document.createElement('div'); ctrl.className = 'ks-ctrl';
+      var bar = makeWdBar(sc.days);
+      var tm = document.createElement('span'); tm.className = 'fld';
+      tm.appendChild(document.createTextNode('从 '));
+      var fi = document.createElement('input'); fi.type = 'time'; fi.step = 60; fi.className = 'ks-from'; fi.value = sc.from || '00:00';
+      var ti = document.createElement('input'); ti.type = 'time'; ti.step = 60; ti.className = 'ks-to'; ti.value = sc.to || '23:59';
+      tm.appendChild(fi); tm.appendChild(document.createTextNode(' 到 ')); tm.appendChild(ti);
+      ctrl.appendChild(bar); ctrl.appendChild(tm);
+      ctrl.classList.toggle('dis', !sc.enabled);
+      row.appendChild(top); row.appendChild(ctrl);
+      box.appendChild(row);
+    }
+  }
+  function syncSwRowUi(row) {
+    var mode = row.querySelector('.sw-mode').value;
+    var wait = row.querySelector('.sw-wait'), idle = row.querySelector('.sw-idle');
+    if (wait) wait.disabled = mode !== 'grace';
+    if (idle) idle.disabled = mode === 'immediate';
+  }
+  function makeSwRow(it, idx) {
+    var r = it || { id: '', enabled: true, from_models: ['deepseek-v4.1-flash'], to_model: 'glm-5.4', effort: '', days: [1, 2, 3, 4, 5], from: '09:00', to: '11:59', switch_mode: 'grace', idle_minutes: 0, max_wait_seconds: 300 };
+    var row = document.createElement('div'); row.className = 'sw-row' + (r.enabled === false ? ' off' : '');
+    if (r.id) row.setAttribute('data-id', r.id);
+    var l1 = document.createElement('div'); l1.className = 'sw-line';
+    var enLbl = document.createElement('label'); enLbl.className = 'chk';
+    var en = document.createElement('input'); en.type = 'checkbox'; en.className = 'sw-en'; en.checked = r.enabled !== false;
+    enLbl.appendChild(en); enLbl.appendChild(document.createTextNode('启用'));
+    var fm = document.createElement('input'); fm.type = 'text'; fm.className = 'sw-from-m'; fm.value = Array.isArray(r.from_models) ? r.from_models.join(', ') : (r.from_models || ''); fm.placeholder = '源模型（逗号分隔，* 全匹配）'; fm.setAttribute('list', 's_model_opts');
+    var ar = document.createElement('span'); ar.className = 'fb-ar'; ar.textContent = '→';
+    var tm = document.createElement('input'); tm.type = 'text'; tm.className = 'sw-to-m'; tm.value = r.to_model || ''; tm.placeholder = '目标模型'; tm.setAttribute('list', 's_model_opts');
+    var ef = document.createElement('select'); ef.className = 'sw-effort'; ef.setAttribute('aria-label', '目标思考级别');
+    [['', '思考跟随'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']].forEach(function (pair) {
+      var o = document.createElement('option'); o.value = pair[0]; o.textContent = pair[1]; if ((r.effort || '') === pair[0]) o.selected = true; ef.appendChild(o);
+    });
+    var del = document.createElement('button'); del.type = 'button'; del.className = 'dbtn ghost mini sw-del'; del.textContent = '删除';
+    l1.appendChild(enLbl); l1.appendChild(fm); l1.appendChild(ar); l1.appendChild(tm); l1.appendChild(ef); l1.appendChild(del);
+    var l2 = document.createElement('div'); l2.className = 'sw-line';
+    var bar = makeWdBar(r.days);
+    var tWrap = document.createElement('span'); tWrap.className = 'fld';
+    var fi = document.createElement('input'); fi.type = 'time'; fi.step = 60; fi.className = 'sw-from'; fi.value = r.from || '09:00';
+    var ti = document.createElement('input'); ti.type = 'time'; ti.step = 60; ti.className = 'sw-to'; ti.value = r.to || '11:59';
+    tWrap.appendChild(document.createTextNode('从 ')); tWrap.appendChild(fi); tWrap.appendChild(document.createTextNode(' 到 ')); tWrap.appendChild(ti);
+    l2.appendChild(bar); l2.appendChild(tWrap);
+    var l3 = document.createElement('div'); l3.className = 'sw-line';
+    var mLbl = document.createElement('label'); mLbl.className = 'fld'; mLbl.appendChild(document.createTextNode('策略 '));
+    var ms = document.createElement('select'); ms.className = 'sw-mode';
+    [['grace', '超时强切（推荐）'], ['safe', '仅安全点切'], ['immediate', '立即强制切']].forEach(function (pair) {
+      var o = document.createElement('option'); o.value = pair[0]; o.textContent = pair[1]; if ((r.switch_mode || 'grace') === pair[0]) o.selected = true; ms.appendChild(o);
+    });
+    mLbl.appendChild(ms);
+    var wLbl = document.createElement('label'); wLbl.className = 'fld';
+    var wi = document.createElement('input'); wi.type = 'number'; wi.min = 0; wi.max = 3600; wi.step = 1; wi.className = 'sw-wait'; wi.value = r.max_wait_seconds != null ? r.max_wait_seconds : 300;
+    wLbl.appendChild(document.createTextNode('最大等待 ')); wLbl.appendChild(wi); wLbl.appendChild(document.createTextNode(' 秒'));
+    var iLbl = document.createElement('label'); iLbl.className = 'fld';
+    var ii = document.createElement('input'); ii.type = 'number'; ii.min = 0; ii.max = 1440; ii.step = 1; ii.className = 'sw-idle'; ii.value = r.idle_minutes != null ? r.idle_minutes : 0;
+    iLbl.appendChild(document.createTextNode('旧会话空闲 ')); iLbl.appendChild(ii); iLbl.appendChild(document.createTextNode(' 分'));
+    l3.appendChild(mLbl); l3.appendChild(wLbl); l3.appendChild(iLbl);
+    row.appendChild(l1); row.appendChild(l2); row.appendChild(l3);
+    syncSwRowUi(row);
+    return row;
+  }
+  function fillScheduleSwitches(list) {
+    var box = el('s_sw_list'); if (!box) return;
+    box.innerHTML = '';
+    if (!Array.isArray(list) || !list.length) {
+      var empty = document.createElement('div'); empty.className = 'dim'; empty.textContent = '暂无时段切模型规则（点击右上角“+ 添加时段规则”）';
+      box.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < list.length; i++) box.appendChild(makeSwRow(list[i], i));
+  }
   function fill(s) {                                    // 设置对话框：按代理给的那一份（GET ?settings=1 的内容）填表
     set = s;
     el('s_refresh').value = s.refreshS; el('s_night').checked = !!s.night.enabled; el('s_from').value = s.night.from; el('s_to').value = s.night.to;
-    el('s_route').checked = !!s.session.routing; el('s_force').checked = !!s.session.force; el('s_idle').value = s.session.idleMinutes;
+    var ndBox = el('s_night_days');
+    if (ndBox) { ndBox.innerHTML = ''; ndBox.appendChild(makeWdBar(s.night.days)); }
+    el('s_force').checked = !!s.session.force;
     el('s_pick').value = s.pool.pick; el('s_hold').value = s.pool.holdSeconds; el('s_policy').value = s.policy || 'aggressive';
     el('s_conc_mode').value = (s.concurrent && s.concurrent.mode) || 'adaptive';
     el('s_conc_boost').value = s.concurrent && s.concurrent.boost != null ? s.concurrent.boost : 2;
@@ -3919,6 +4064,8 @@ const PAGE_JS = String.raw`<script>
     el('s_conc_idle').value = s.concurrent && s.concurrent.overflowIdleMinutes != null ? s.concurrent.overflowIdleMinutes : 5;
     syncConcUi();
     el('s_groups').innerHTML = s.groupsHtml || '';      // "各分组的负载"：代理那边拼好的几行（组徽章 · 几把 key · 权重输入框 · 占比）
+    fillKeySchedules(s.keySchedules);
+    fillScheduleSwitches(s.scheduleSwitches);
     el('s_json').value = JSON.stringify(s.routing, null, 2);
     var opts = el('s_model_opts');
     if (opts) {
@@ -3974,6 +4121,27 @@ const PAGE_JS = String.raw`<script>
     }
   }
   pane.addEventListener('click', function (e) {
+    var wdBtn = e.target.closest('.wd-btn');
+    if (wdBtn) {
+      var bar = wdBtn.closest('.wd-bar'), onNow = wdBtn.classList.contains('on');
+      if (onNow && bar && bar.querySelectorAll('.wd-btn.on').length <= 1) { say('至少要保留一天', 'bad'); return; }
+      wdBtn.classList.toggle('on', !onNow);
+      wdBtn.setAttribute('aria-pressed', !onNow ? 'true' : 'false');
+      return;
+    }
+    if (e.target.closest('#s_sw_add')) {
+      var swBox = el('s_sw_list'); if (!swBox) return;
+      if (!swBox.querySelector('.sw-row')) swBox.innerHTML = '';
+      var swRow = makeSwRow(null, swBox.querySelectorAll('.sw-row').length); swBox.appendChild(swRow);
+      var sfm = swRow.querySelector('.sw-from-m'); if (sfm) sfm.focus();
+      return;
+    }
+    var swDel = e.target.closest('.sw-del');
+    if (swDel) {
+      var sr = swDel.closest('.sw-row'); if (sr) sr.remove();
+      if (el('s_sw_list') && !el('s_sw_list').querySelector('.sw-row')) fillScheduleSwitches([]);
+      return;
+    }
     var navBtn = e.target.closest('.set-nav button[data-section]');
     if (navBtn) { var sec = el(navBtn.getAttribute('data-section')); if (sec) sec.scrollIntoView({ block: 'start' }); return; }
     if (e.target.closest('#s_fb_add')) {
@@ -4002,6 +4170,9 @@ const PAGE_JS = String.raw`<script>
     var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
     if (t.id === 's_free' || t.id === 's_delta' || t.id === 's_interval' || t.id === 's_proxy_models') { editFree(t); return; }
     if (t.id === 's_conc_mode' || t.id === 's_conc_overflow') { syncConcUi(); return; }
+    if (t.classList.contains('ks-chk')) { var kRow = t.closest('.ks-row'); if (kRow) kRow.querySelector('.ks-ctrl').classList.toggle('dis', !t.checked); return; }
+    if (t.classList.contains('sw-mode')) { var sRow = t.closest('.sw-row'); if (sRow) syncSwRowUi(sRow); return; }
+    if (t.classList.contains('sw-en')) { var sRow2 = t.closest('.sw-row'); if (sRow2) sRow2.classList.toggle('off', !t.checked); return; }
     if (t.closest('.fb-src,.fb-dst')) syncFallbacksToJson();
   });
   pane.addEventListener('input', function (e) {
@@ -4023,7 +4194,25 @@ const PAGE_JS = String.raw`<script>
   });
   function saveSet() {
     if (!el('dsave') || el('dsave').disabled) return;
-    var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [], body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59' }, session: { routing: el('s_route').checked, force: el('s_force').checked, idleMinutes: Number(el('s_idle').value) }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value };
+    var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [];
+    var ndInner = el('s_night_days') ? el('s_night_days').querySelector('.wd-bar') : null;
+    var keySchedules = {}, ksRows = el('s_key_scheds') ? el('s_key_scheds').querySelectorAll('.ks-row') : [];
+    for (var ki = 0; ki < ksRows.length; ki++) {
+      var kr = ksRows[ki], ref = kr.getAttribute('data-ref'), ken = kr.querySelector('.ks-chk').checked;
+      if (!ref || !ken) continue;
+      keySchedules[ref] = { enabled: true, days: readWdBar(kr.querySelector('.wd-bar')), from: kr.querySelector('.ks-from').value || '00:00', to: kr.querySelector('.ks-to').value || '23:59' };
+    }
+    var scheduleSwitches = [], usedSwIds = {}, swRows = el('s_sw_list') ? el('s_sw_list').querySelectorAll('.sw-row') : [];
+    for (var ui = 0; ui < swRows.length; ui++) { var uid = swRows[ui].getAttribute('data-id'); if (uid) usedSwIds[uid] = 1; }
+    var swSeq = 1;
+    for (var wi = 0; wi < swRows.length; wi++) {
+      var wr = swRows[wi], fms = (wr.querySelector('.sw-from-m').value || '').split(/[,，\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+      var tms = (wr.querySelector('.sw-to-m').value || '').trim();
+      var sid = wr.getAttribute('data-id');
+      if (!sid) { while (usedSwIds['sw-' + swSeq]) swSeq++; sid = 'sw-' + swSeq; usedSwIds[sid] = 1; }
+      scheduleSwitches.push({ id: sid, enabled: wr.querySelector('.sw-en').checked, from_models: fms, to_model: tms, effort: wr.querySelector('.sw-effort').value || '', days: readWdBar(wr.querySelector('.wd-bar')), from: wr.querySelector('.sw-from').value || '09:00', to: wr.querySelector('.sw-to').value || '11:59', switch_mode: wr.querySelector('.sw-mode').value || 'grace', idle_minutes: Number(wr.querySelector('.sw-idle').value || 0), max_wait_seconds: Number(wr.querySelector('.sw-wait').value || 300) });
+    }
+    var body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59', days: readWdBar(ndInner) }, session: { force: el('s_force').checked }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value, keySchedules: keySchedules, scheduleSwitches: scheduleSwitches };
     for (var gi = 0; gi < ins.length; gi++) gw[ins[gi].getAttribute('data-g')] = ins[gi].value === '' ? null : Number(ins[gi].value);   // 各分组的权重：0 = 暂停该组；留空发 null（= 不单设，按 1 算）
     body.groups = { weights: gw };
     say('');
@@ -4275,6 +4464,18 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .fbl{display:grid;gap:6px;margin:4px 0 6px;min-width:0;max-width:100%}
 .fbr{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1.25fr) auto;align-items:center;gap:6px;min-width:0;max-width:100%}
 .fbr input{min-width:0;width:100%}.fb-ar{color:var(--dim);font-weight:600}
+.wd-bar{display:inline-flex;gap:3px;flex-wrap:wrap;align-items:center}
+.wd-btn{padding:1px 7px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--dim);font:inherit;font-size:11px;line-height:18px;cursor:pointer}
+.wd-btn:hover{border-color:var(--dim);color:var(--fg)}.wd-btn.on{background:#183538;border-color:var(--accent);color:var(--accent);font-weight:600}
+.ksl,.swl{display:grid;gap:6px;margin:4px 0 6px}
+.ks-row,.sw-row{display:grid;gap:5px;padding:6px 9px;background:var(--card2);border:1px solid var(--line);border-radius:7px}
+.ks-row.off,.sw-row.off{opacity:.72;border-style:dashed}
+.ks-top,.ks-ctrl,.sw-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
+.ks-ctrl.dis{opacity:.42;pointer-events:none}
+.ks-g,.ks-lbl{font-size:11px;color:var(--dim)}.ks-st{font-size:11px;margin-left:auto}.ks-st.ok{color:var(--accent)}.ks-st.bad{color:var(--er)}
+.ks-en{margin-left:6px;font-size:11px}
+.sw-from-m,.sw-to-m{flex:1 1 130px;min-width:110px}
+.sw-effort,.sw-mode{font-size:11px}
 .tj{display:block;width:100%;height:200px;margin-top:6px;padding:7px 9px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical;tab-size:2}
 .tj:focus{outline:none;border-color:var(--accent)}
 .df{position:sticky;bottom:0;z-index:4;display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line2);border-radius:9px;background:rgba(21,30,44,.96);backdrop-filter:blur(6px)}
@@ -4460,20 +4661,42 @@ function serveJsonPost(req, res, limit, handler) {       // 查询页面上的�
 const ROUTING_KEYS = ['fallbacks', 'fallback_error_pattern', 'fallback_cooldown_ms', 'fallback_probe_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'model_upstreams', 'model_providers',
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'routing_rules', 'model_capabilities', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'go_free'];   // "路由配置"里能改的配置项（白名单）。口令的哈希、key 池 / 令牌文件的路径、日志路径、监听端口这些不在里面；key_pick / key_hold_seconds / 夜间开关和时段也不在（它们是表单上的控件，一项只留一个入口）
 const restartNeeded = () => false;                      // 2026-12-24e 起所有设置项（含 model_upstreams / model_providers）都支持热加载
+function keySchedulesList(now = Date.now()) {
+  const out = [];
+  for (const d of upstreams) {
+    const pool = d.pool;
+    if (!pool) continue;
+    for (const k of pool.KEYS) {
+      const sc = pool.keyScheduleOf(k);
+      out.push({
+        keyRef: d.name + ':' + k.id,
+        upstream: d.name,
+        upstreamLabel: upstreamName(d.name),
+        group: k.group,
+        note: pool.GROUP_NOTES[k.group] || '',
+        label: k.label,
+        account: k.account || '',
+        active: pool.isKeyActive(k, now),
+        schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : { enabled: false, days: [...ALL_DAYS], from: '00:00', to: '23:59' },
+      });
+    }
+  }
+  return out;
+}
 function settingsInfo() {                                 // 设置对话框里的那一份数据（GET ?settings=1；保存以后回的也是这一份）：前几块取内存里正在用的值，"路由配置"取配置文件里现在写的
   let c = {};
   try { c = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch { /* 文件正被替换、或者写坏了：路由那一块先按空的显示，保存的时候会再读一次 */ }
   c = isObj(c) ? c : {};
   const routing = {};
   for (const k of ROUTING_KEYS) if (hasOwn(c, k)) routing[k] = c[k];
-  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
+  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), scheduleSwitches: SNAP.scheduleSwitches || [], routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
 }
 // New API 各分组的负载 = key 池文件（keys.json）里的 group_weights（组间分流比例）。对话框里按组填；保存时只改写文件里的这一项，key 本身不碰、也永远不会出现在接口和页面里
 function groupInfo() { return primary.pool.groupsInfo(); }   // key 池里现在有哪些组：各几把 key、组间权重（没配的按 1 算）、按权重占总流量多少。顺序同"分组负载"tab：先列配了权重的，再列其余的
 function groupHtml() {                                    // 对话框里"各分组的负载"那一块的 HTML（在代理这边拼：组名、备注都转义过；页面脚本只管放进去、再把输入框的值收上来）
   const { list, disabled } = groupInfo();
   if (!list.length) return '<span class="dim">key 池里还没有分组</span>';
-  return list.map(g => `<div class="gr${g.weight === 0 ? ' offg' : ''}"><span class="g" style="background:${groupColor(g.group)}">${esc(g.group)}</span><span class="dim" title="${esc(g.note ? '备注：' + g.note : '这个组里的 key 数')}">${g.keys ? g.keys + ' 把 key' : '没有 key'}${g.note ? ' · ' + esc(g.note) : ''}</span><label class="fld">权重 <input class="gw" data-g="${esc(g.group)}" type="number" min="0" max="1000" step="1" value="${g.weight === null ? '' : g.weight}" placeholder="1" aria-label="组 ${esc(g.group)} 的权重"></label><span class="gsh">${g.weight === 0 ? '0% · 暂停' : g.share + '%'}</span></div>`).join('') + (disabled.length ? `<div class="dim">已停用的组：${disabled.map(esc).join('、')}（在 key 池文件的 disabled_groups 里，这里的设置改不了它）</div>` : '');
+  return list.map(g => `<div class="gr${g.weight === 0 || g.scheduledOff ? ' offg' : ''}"><span class="g" style="background:${groupColor(g.group)}">${esc(g.group)}</span><span class="dim" title="${esc(g.note ? '备注：' + g.note : '这个组里的 key 数')}">${g.keys ? (g.activeKeys !== undefined && g.activeKeys < g.keys ? `${g.activeKeys}/${g.keys} 把生效` : g.keys + ' 把 key') : '没有 key'}${g.note ? ' · ' + esc(g.note) : ''}</span><label class="fld">权重 <input class="gw" data-g="${esc(g.group)}" type="number" min="0" max="1000" step="1" value="${g.weight === null ? '' : g.weight}" placeholder="1" aria-label="组 ${esc(g.group)} 的权重"></label><span class="gsh">${g.weight === 0 ? '0% · 暂停' : g.scheduledOff ? '0% · 未在时段' : g.share + '%'}</span></div>`).join('') + (disabled.length ? `<div class="dim">已停用的组：${disabled.map(esc).join('、')}（在 key 池文件的 disabled_groups 里，这里的设置改不了它）</div>` : '');
 }
 async function saveGroupWeights(weights) {                // 把组间权重写回 key 池文件的 group_weights：别的一个字节不动（key、allow、停用的组、注释…），写之前先读回来核对。写完直接换进正在用的池子里（不重新加载）。返回真改了的组名
   const file = primary.spec.key_pool_file;
@@ -4509,10 +4732,23 @@ async function saveSettingsNow(p) {
   };
   if (p.refreshS !== undefined) { if (!Number.isInteger(p.refreshS) || p.refreshS < 3 || p.refreshS > 300) throw Error('刷新间隔（refreshS）要是 3 ~ 300 之间的整数（秒）'); put('recent_refresh_s', p.refreshS); }
   if (p.night !== undefined) {
-    if (!isObj(p.night)) throw Error('night 要是一个对象：{ "enabled": true, "from": "23:00", "to": "08:59", "graceSeconds": 300 }');
+    if (!isObj(p.night)) throw Error('night 要是一个对象：{ "enabled": true, "from": "23:00", "to": "08:59", "days": [1,2,3,4,5,6,0], "graceSeconds": 300 }');
     if (p.night.enabled !== undefined) { if (typeof p.night.enabled !== 'boolean') throw Error('夜间规则的开关（night.enabled）要是 true 或 false'); put('night_opencode_enabled', p.night.enabled); }
     for (const k of ['from', 'to']) if (p.night[k] !== undefined) { const v = String(p.night[k]).trim(); if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v)) throw Error('时间（night.' + k + '）要写成 HH:MM，如 23:00'); put('night_opencode_' + k, v); }
+    if (p.night.days !== undefined) {
+      const ds = normalizeDays(p.night.days, 'night.days');
+      put('night_opencode_days', ds.length === 7 ? null : ds);
+    }
     if (p.night.graceSeconds !== undefined) { if (!Number.isInteger(p.night.graceSeconds) || p.night.graceSeconds < 0 || p.night.graceSeconds > 600) throw Error('夜间宽限（night.graceSeconds）要是 0 ~ 600 之间的整数（秒）'); put('night_switch_grace_seconds', p.night.graceSeconds); }
+  }
+  if (p.keySchedules !== undefined) {
+    const validated = validateKeySchedules(p.keySchedules), cleaned = {};
+    for (const [k, v] of Object.entries(validated)) if (v.enabled) cleaned[k] = v;
+    put('key_schedules', Object.keys(cleaned).length ? cleaned : null);
+  }
+  if (p.scheduleSwitches !== undefined) {
+    const validated = validateScheduleSwitches(p.scheduleSwitches);
+    put('schedule_switches', validated.length ? validated : null);
   }
   if (p.session !== undefined) {
     if (!isObj(p.session)) throw Error('session 要是一个对象：{ "routing": true, "force": true, "idleMinutes": 10 }');
