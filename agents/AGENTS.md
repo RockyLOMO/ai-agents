@@ -10,15 +10,20 @@ Follow explicit user instructions, then project stack and style.
 - **Design.** Use classes or idiomatic equivalents for entities and stateful behavior, pure functions for calculations. One job per class/function. Review functions over 40 lines for mixed responsibilities. Prefer composition, strategies or dependency injection to nested branches. Keep caller policy out of shared code.
 - **Catalog.** Use existing docs or create `docs/ARCHITECTURE.md` on first shared addition, reuse or change. Fill gaps on reuse. Document additions, extensions, moves and removals in the same change. Index by purpose/keywords. Include use cases, source path + symbol, contract, limits, extension points, real callers and tests. Link existing details, fix stale entries/links and skip unchanged entries.
 - **Review** actual reuse, dependency direction and docs against the diff. Avoid copying code for new callers or editing one rule in multiple places. For architecture changes report reuse, extensions, additions, catalog location and reasons for remaining duplication.
-- **Java high-performance mode** for thread pools, concurrent scheduling, network I/O and protocols. Balance latency, throughput and memory. Drop redundant locals, keeping those preventing recomputation, clarifying ownership or ensuring thread safety. Minimize hot-path allocations, copies, lock contention, context switches and blocking. Check queue bounds, rejection, task duration, backpressure, timeouts, connection lifecycle and direct buffer off-heap use/leaks. Measure throughput, P99 and queue depth.
+
+## On demand
+
+Before acting, read and follow each applicable guide in `~/.agents/guides/`. Skip unrelated guides. Reuse unchanged guides still in context. If a guide is unreadable, report it and pause only the affected step.
+
+- Java thread pools, concurrent scheduling, network I/O or protocols → `java-perf.md`
+- Tool installs or PATH/env changes → `tools.md`
+- Add, edit, remove or sync shared skills → `skills.md`
 
 ## Commands & tools
 
 - Prefer `fastsh` with explicit `cwd`. For complex pipes/redirection, TTY, nested escaping or missing `fastsh`, choose any shell. Use its syntax and exact binary names (`curl.exe`). Save complex SQL and multiline scripts to task temp before execution.
 - Use `rg` for text, `rg --files` or `fd` for files, hidden/ignored only as needed. Log verbose builds, tests and searches to task temp before filtering or paging. Preserve targeted reads, diffs, reviews, exact errors and structured data verbatim (`compact=false`, no truncation if supported).
-- Reuse PATH tools and installs (including Scoop). Check entrypoints/versions as needed. Keep existing paths. Prefer portable user installs. Confirm system directory writes first. Temporary tools use only task temp or session PATH.
-- Use `D:\home\` with `.app\` for long-term apps, CLIs and venvs, `.envKeys\` for keys. Persist env only for the user. Extend user PATH only for global use. Prefer Scoop shims, deduplicate and verify entrypoints.
-- Edit shared skills only in `D:\projs\ai-agents\agents\skills\` then run `D:\projs\ai-agents\agents\sync.bat`. User skills must match the master unless clients allow extras. Master controls entire matching directories. Preserve built-ins and client metadata.
+- Reuse installed tools first. Confirm before writing to system directories.
 
 ## Files & continuity
 
