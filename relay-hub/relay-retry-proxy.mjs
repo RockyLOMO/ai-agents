@@ -324,7 +324,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-27a';
+const BUILD = '2026-12-27b';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -575,7 +575,7 @@ const modelRouter = new ModelRouter({ registry: null });
 const providerRouter = new ProviderRouter({ registry: null, getSnapshot: () => SNAP });
 let goFreePool = null;
 const GO_EFFORT_TTL_MS = 60 * 60e3, GO_EFFORT_RETRY_MS = 5 * 60e3;
-const goEffortCache = { map: new Map(), at: 0, nextTry: 0, busy: false };
+const goEffortCache = { map: new Map(), models: [], at: 0, nextTry: 0, busy: false };
 const nestedFreeStatusFn = b => goFreePool?.nestedFreeStatus(b);
 let SNAP = null;                                          // 此刻生效的配置快照（不可变；热加载整份替换，进行中的请求继续用它开始时那一份）
 let HOT = null;                                           // key 池每一步都要用的几个参数（指向当前快照里的值）
@@ -3136,7 +3136,7 @@ const pickCaps = c => ({ context_window: c.context_window, max_output_tokens: c.
 const goEndpoint = () => upstreams.find(d => d.name === 'opencode' && d.url.origin === 'https://opencode.ai') || null;
 const windows = { rolling: '5 小时', weekly: '本周', monthly: '本月' };
 async function refreshGoEfforts(dest) {
-  if (SNAP.goFree?.enabled || goEffortCache.busy || Date.now() < goEffortCache.nextTry) return;
+  if ((SNAP.goFree?.enabled && goEffortCache.models.length > 0) || goEffortCache.busy || Date.now() < goEffortCache.nextTry) return;
   const pool = poolOf(dest.name), k = pool?.KEYS?.[0];
   if (!k) return;
   goEffortCache.busy = true;
@@ -3154,6 +3154,7 @@ async function refreshGoEfforts(dest) {
     const parsed = parseCatalog(res.text);
     if (!parsed.ok) throw Error(parsed.error || 'bad catalog');
     goEffortCache.map = extractCatalogEfforts(parsed.data);
+    goEffortCache.models = [...new Set((Array.isArray(parsed.data) ? parsed.data : []).map(x => String(x?.id || '').trim()).filter(Boolean))];
     goEffortCache.at = Date.now();
     goEffortCache.nextTry = goEffortCache.at + GO_EFFORT_TTL_MS;
   } catch {
@@ -3277,7 +3278,7 @@ function settingsPaneHtml() {
 <section class="ds"><h4>New API 组内选 key 策略</h4><div class="fline"><label class="fld">策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label></div><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
 </section>
 <section class="set-card set-pane" data-tab="route" hidden>
-<section class="ds"><h4>模型兜底<span class="dim">统一格式：上游 + 模型 → 上游 + 模型 + 思考</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">留空上游表示自动匹配默认上游；与「通用与高级」JSON 的 <code>fallbacks</code>（<code>模型[@上游][#思考]</code>）实时同步。</p></section>
+<section class="ds"><h4>模型兜底<span class="dim">统一格式：上游 + 模型 → 上游 + 模型 + 思考</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><p class="dim">模型下拉自动从 New API / OpenCode 接口获取；选到仅单上游支持的模型时自动切换上游。与「通用与高级」JSON 的 <code>fallbacks</code>（<code>模型[@上游][#思考]</code>）实时同步。</p></section>
 <section class="ds"><h4>按时段切换模型（含夜间规则）<span class="dim">支持多时间段、思考级别、禁访源上游与停用草稿</span><button type="button" id="s_sw_night_tpl" class="dbtn ghost mini">+ 夜间切模模板</button><button type="button" id="s_sw_add" class="dbtn ghost mini">+ 添加时段规则</button></h4><div id="s_sw_list" class="swl"></div><p class="dim">统一处理所有定时切模型（原夜间规则即「new-api + * → opencode + deepseek-v4.1-flash」并勾选禁访源上游）。北京时间，含结束分钟，支持跨天。</p></section>
 <section class="ds"><h4>会话与跨模型策略</h4><div class="fline"><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
 </section>
@@ -3967,12 +3968,100 @@ const PAGE_JS = String.raw`<script>
     }
     return sel;
   }
+  function providersForModelJs(model) {
+    var m = String(model || '').trim().toLowerCase(), map = (set && set.modelsByProvider) || {}, out = [];
+    if (!m || m === '*') return out;
+    var keys = Object.keys(map);
+    for (var i = 0; i < keys.length; i++) {
+      var list = map[keys[i]] || [];
+      for (var j = 0; j < list.length; j++) {
+        if (String(list[j]).toLowerCase() === m) { out.push(keys[i]); break; }
+      }
+    }
+    return out;
+  }
+  function populateModelSelect(sel, provId, currentVal, opts) {
+    var o = opts || {}, allowWild = !!o.allowWildcard, allowFree = !!o.allowGoFree;
+    var map = (set && set.modelsByProvider) || {};
+    var provs = (set && set.providers) || [{ id: 'new-api', label: 'New API' }, { id: 'opencode', label: 'OpenCode' }];
+    var labelOf = function (id) { for (var k = 0; k < provs.length; k++) if (provs[k].id === id) return provs[k].label || id; return id; };
+    var cur = String(currentVal || '').trim(), curLc = cur.toLowerCase(), matched = '';
+    sel.innerHTML = '';
+    var ph = document.createElement('option'); ph.value = ''; ph.textContent = '选择模型…'; sel.appendChild(ph);
+    if (allowWild) {
+      var w = document.createElement('option'); w.value = '*'; w.textContent = '*（全部模型）';
+      if (cur === '*') matched = '*';
+      sel.appendChild(w);
+    }
+    var addOpt = function (parent, val) {
+      var op = document.createElement('option'); op.value = val; op.textContent = val;
+      if (!matched && cur && val.toLowerCase() === curLc) matched = val;
+      parent.appendChild(op);
+    };
+    if (provId) {
+      var list = map[provId] || [];
+      for (var i = 0; i < list.length; i++) {
+        if (!allowFree && list[i] === 'go-free') continue;
+        addOpt(sel, list[i]);
+      }
+    } else {
+      var seenAll = {};
+      for (var pi = 0; pi < provs.length; pi++) {
+        var pid = provs[pi].id, plist = map[pid] || [], grp = null;
+        for (var j = 0; j < plist.length; j++) {
+          var id = plist[j];
+          if (!allowFree && id === 'go-free') continue;
+          if (!grp) { grp = document.createElement('optgroup'); grp.label = labelOf(pid); sel.appendChild(grp); }
+          addOpt(grp, id);
+          seenAll[id.toLowerCase()] = 1;
+        }
+      }
+      var extraKeys = Object.keys(map);
+      for (var ei = 0; ei < extraKeys.length; ei++) {
+        var epid = extraKeys[ei];
+        if (provs.some(function (x) { return x.id === epid; })) continue;
+        var elist = map[epid] || [], egrp = null;
+        for (var ej = 0; ej < elist.length; ej++) {
+          var eid = elist[ej];
+          if (!allowFree && eid === 'go-free') continue;
+          if (!egrp) { egrp = document.createElement('optgroup'); egrp.label = epid; sel.appendChild(egrp); }
+          addOpt(egrp, eid);
+        }
+      }
+    }
+    if (cur && !matched) {
+      var cust = document.createElement('option'); cust.value = cur; cust.textContent = cur;
+      sel.appendChild(cust);
+      matched = cur;
+    }
+    sel.value = matched;
+  }
+  function makeModelSelect(cls, provId, val, opts) {
+    var sel = document.createElement('select'); sel.className = 'm-sel ' + cls;
+    sel.setAttribute('aria-label', (opts && opts.label) || '模型');
+    populateModelSelect(sel, provId, val, opts);
+    return sel;
+  }
+  function linkModelPair(provSel, modelSel, sourceIsProv, opts) {
+    if (!provSel || !modelSel) return;
+    if (sourceIsProv) {
+      populateModelSelect(modelSel, provSel.value || '', modelSel.value || '', opts);
+      return;
+    }
+    var m = modelSel.value || '';
+    if (m && m !== '*' && !provSel.value) {
+      var provs = providersForModelJs(m);
+      if (provs.length === 1) {
+        provSel.value = provs[0];
+        populateModelSelect(modelSel, provs[0], m, opts);
+      }
+    }
+  }
   function makeFbDstChip(rawRef) {
     var ref = parseRefJs(rawRef);
-    var chip = document.createElement('span'); chip.className = 'fb-chip';
+    var chip = document.createElement('span'); chip.className = 'm-chip fb-chip';
     chip.appendChild(makeProvSelect('fb-dst-p', ref.provider, true, '自动'));
-    var mi = document.createElement('input'); mi.type = 'text'; mi.className = 'fb-dst-m'; mi.value = ref.model; mi.placeholder = '目标模型'; mi.setAttribute('list', 's_model_opts'); mi.autocomplete = 'off'; mi.spellcheck = false;
-    chip.appendChild(mi);
+    chip.appendChild(makeModelSelect('fb-dst-m', ref.provider, ref.model, { allowWildcard: false, allowGoFree: true, label: '兜底目标模型' }));
     chip.appendChild(makeEffortSelect('fb-dst-e', ref.effort, '兜底目标思考级别'));
     var rm = document.createElement('button'); rm.type = 'button'; rm.className = 'fb-chip-del'; rm.title = '移除该级'; rm.textContent = '×';
     chip.appendChild(rm);
@@ -3980,19 +4069,21 @@ const PAGE_JS = String.raw`<script>
   }
   function makeFbRow(src, dstList) {
     var sRef = parseRefJs(src);
-    var row = document.createElement('div'); row.className = 'fbr2';
-    var left = document.createElement('div'); left.className = 'fb-side';
-    left.appendChild(makeProvSelect('fb-src-p', sRef.provider, true));
-    var si = document.createElement('input'); si.type = 'text'; si.className = 'fb-src-m'; si.value = sRef.model; si.placeholder = '源模型'; si.setAttribute('list', 's_model_opts'); si.autocomplete = 'off'; si.spellcheck = false;
-    left.appendChild(si);
+    var row = document.createElement('div'); row.className = 'fbr2 m-card';
+    var flow = document.createElement('div'); flow.className = 'm-flow';
+    var left = document.createElement('div'); left.className = 'm-chip fb-side';
+    left.appendChild(makeProvSelect('fb-src-p', sRef.provider, true, '自动'));
+    left.appendChild(makeModelSelect('fb-src-m', sRef.provider, sRef.model, { allowWildcard: false, allowGoFree: true, label: '兜底源模型' }));
     var ar = document.createElement('span'); ar.className = 'fb-ar'; ar.textContent = '→';
     var right = document.createElement('div'); right.className = 'fb-targets';
     var arr = Array.isArray(dstList) && dstList.length ? dstList : [''];
     for (var i = 0; i < arr.length; i++) right.appendChild(makeFbDstChip(arr[i]));
+    var acts = document.createElement('div'); acts.className = 'm-acts';
     var addT = document.createElement('button'); addT.type = 'button'; addT.className = 'dbtn ghost mini fb-dst-add'; addT.textContent = '+ 级';
-    right.appendChild(addT);
     var del = document.createElement('button'); del.type = 'button'; del.className = 'dbtn ghost mini fb-del'; del.textContent = '删除';
-    row.appendChild(left); row.appendChild(ar); row.appendChild(right); row.appendChild(del);
+    acts.appendChild(addT); acts.appendChild(del);
+    flow.appendChild(left); flow.appendChild(ar); flow.appendChild(right); flow.appendChild(acts);
+    row.appendChild(flow);
     return row;
   }
   function fillFallbacks(fb) {
@@ -4228,20 +4319,25 @@ const PAGE_JS = String.raw`<script>
   function makeSwRow(it, idx) {
     var r = it || { id: '', enabled: true, from_provider: '', from_models: ['deepseek-v4.1-flash'], to_provider: '', to_model: 'glm-5.4', effort: '', restrict_source: false, windows: [{ days: [1, 2, 3, 4, 5], from: '09:00', to: '11:59' }], switch_mode: 'grace', idle_minutes: 0, max_wait_seconds: 300 };
     var wins = Array.isArray(r.windows) && r.windows.length ? r.windows : [{ days: r.days || [1, 2, 3, 4, 5], from: r.from || '09:00', to: r.to || '11:59' }];
-    var row = document.createElement('div'); row.className = 'sw-row' + (r.enabled === false ? ' off' : '');
+    var fromVal = Array.isArray(r.from_models) ? r.from_models.join(', ') : (r.from_models || '');
+    var row = document.createElement('div'); row.className = 'sw-row m-card' + (r.enabled === false ? ' off' : '');
     if (r.id) row.setAttribute('data-id', r.id);
-    var l1 = document.createElement('div'); l1.className = 'sw-line';
-    var enLbl = document.createElement('label'); enLbl.className = 'chk';
+    var l1 = document.createElement('div'); l1.className = 'm-flow';
+    var enLbl = document.createElement('label'); enLbl.className = 'chk sw-en-lbl';
     var en = document.createElement('input'); en.type = 'checkbox'; en.className = 'sw-en'; en.checked = r.enabled !== false;
     enLbl.appendChild(en); enLbl.appendChild(document.createTextNode('启用'));
-    var fp = makeProvSelect('sw-from-p', r.from_provider || '', true, '任意上游');
-    var fm = document.createElement('input'); fm.type = 'text'; fm.className = 'sw-from-m'; fm.value = Array.isArray(r.from_models) ? r.from_models.join(', ') : (r.from_models || ''); fm.placeholder = '源模型（逗号分隔，* 全匹配）'; fm.setAttribute('list', 's_model_opts');
+    var left = document.createElement('div'); left.className = 'm-chip sw-from-chip';
+    left.appendChild(makeProvSelect('sw-from-p', r.from_provider || '', true, '任意上游'));
+    left.appendChild(makeModelSelect('sw-from-m', r.from_provider || '', fromVal, { allowWildcard: true, allowGoFree: false, label: '切换源模型' }));
     var ar = document.createElement('span'); ar.className = 'fb-ar'; ar.textContent = '→';
-    var tp = makeProvSelect('sw-to-p', r.to_provider || '', true, '自动上游');
-    var tm = document.createElement('input'); tm.type = 'text'; tm.className = 'sw-to-m'; tm.value = r.to_model || ''; tm.placeholder = '目标模型'; tm.setAttribute('list', 's_model_opts');
-    var ef = makeEffortSelect('sw-effort', r.effort || '', '目标思考级别');
+    var right = document.createElement('div'); right.className = 'm-chip sw-to-chip';
+    right.appendChild(makeProvSelect('sw-to-p', r.to_provider || '', true, '自动'));
+    right.appendChild(makeModelSelect('sw-to-m', r.to_provider || '', r.to_model || '', { allowWildcard: false, allowGoFree: false, label: '切换目标模型' }));
+    right.appendChild(makeEffortSelect('sw-effort', r.effort || '', '目标思考级别'));
+    var acts = document.createElement('div'); acts.className = 'm-acts';
     var del = document.createElement('button'); del.type = 'button'; del.className = 'dbtn ghost mini sw-del'; del.textContent = '删除';
-    l1.appendChild(enLbl); l1.appendChild(fp); l1.appendChild(fm); l1.appendChild(ar); l1.appendChild(tp); l1.appendChild(tm); l1.appendChild(ef); l1.appendChild(del);
+    acts.appendChild(del);
+    l1.appendChild(enLbl); l1.appendChild(left); l1.appendChild(ar); l1.appendChild(right); l1.appendChild(acts);
     var l2 = makeWinList(wins);
     var l3 = document.createElement('div'); l3.className = 'sw-line';
     var mLbl = document.createElement('label'); mLbl.className = 'fld'; mLbl.appendChild(document.createTextNode('策略 '));
@@ -4295,17 +4391,6 @@ const PAGE_JS = String.raw`<script>
     fillResources(s.resources);
     fillScheduleSwitches(s.scheduleSwitches);
     el('s_json').value = JSON.stringify(s.routing, null, 2);
-    var opts = el('s_model_opts');
-    if (opts) {
-      opts.innerHTML = '';
-      var seenOpt = {}, baseModels = ['kimi-k3.2-flash', 'glm-5.4', 'MiniMax-M3.1-Flash', 'glm-5.3-flash', 'deepseek-v4.1-flash'].concat(Object.keys((s.routing && s.routing.fallbacks) || {}).map(function (x) { return parseRefJs(x).model; }));
-      for (var oi = 0; oi < baseModels.length; oi++) {
-        var om = baseModels[oi];
-        if (!om || seenOpt[om]) continue;
-        seenOpt[om] = 1;
-        var optEl = document.createElement('option'); optEl.value = om; opts.appendChild(optEl);
-      }
-    }
     fillFallbacks(s.routing && s.routing.fallbacks);
     fillFree(s.routing.go_free);
     applySetTab(setTab);
@@ -4433,8 +4518,8 @@ const PAGE_JS = String.raw`<script>
     }
     var addDst = e.target.closest('.fb-dst-add');
     if (addDst) {
-      var tWrap = addDst.closest('.fb-targets');
-      if (tWrap) { var chip = makeFbDstChip(''); tWrap.insertBefore(chip, addDst); var mi = chip.querySelector('.fb-dst-m'); if (mi) mi.focus(); }
+      var fbr = addDst.closest('.fbr2'), tWrap = fbr && fbr.querySelector('.fb-targets');
+      if (tWrap) { var chip = makeFbDstChip(''); tWrap.appendChild(chip); var ms = chip.querySelector('.fb-dst-m'); if (ms) ms.focus(); }
       return;
     }
     var delChip = e.target.closest('.fb-chip-del');
@@ -4467,12 +4552,35 @@ const PAGE_JS = String.raw`<script>
     if (t.classList.contains('rc-chk')) { var rSc = t.closest('.rc-sched'); if (rSc) rSc.classList.toggle('draft', !t.checked); return; }
     if (t.classList.contains('sw-mode')) { var sRow = t.closest('.sw-row'); if (sRow) syncSwRowUi(sRow); return; }
     if (t.classList.contains('sw-en')) { var sRow2 = t.closest('.sw-row'); if (sRow2) sRow2.classList.toggle('off', !t.checked); return; }
-    if (t.closest('.fb-src-p,.fb-src-m,.fb-dst-p,.fb-dst-m,.fb-dst-e')) syncFallbacksToJson();
+    if (t.classList.contains('fb-src-p')) {
+      var fsr = t.closest('.fb-side'); linkModelPair(t, fsr && fsr.querySelector('.fb-src-m'), true, { allowWildcard: false, allowGoFree: true, label: '兜底源模型' }); syncFallbacksToJson(); return;
+    }
+    if (t.classList.contains('fb-src-m')) {
+      var fsr2 = t.closest('.fb-side'); linkModelPair(fsr2 && fsr2.querySelector('.fb-src-p'), t, false, { allowWildcard: false, allowGoFree: true, label: '兜底源模型' }); syncFallbacksToJson(); return;
+    }
+    if (t.classList.contains('fb-dst-p')) {
+      var fdr = t.closest('.fb-chip'); linkModelPair(t, fdr && fdr.querySelector('.fb-dst-m'), true, { allowWildcard: false, allowGoFree: true, label: '兜底目标模型' }); syncFallbacksToJson(); return;
+    }
+    if (t.classList.contains('fb-dst-m')) {
+      var fdr2 = t.closest('.fb-chip'); linkModelPair(fdr2 && fdr2.querySelector('.fb-dst-p'), t, false, { allowWildcard: false, allowGoFree: true, label: '兜底目标模型' }); syncFallbacksToJson(); return;
+    }
+    if (t.classList.contains('fb-dst-e')) { syncFallbacksToJson(); return; }
+    if (t.classList.contains('sw-from-p')) {
+      var sfr = t.closest('.sw-from-chip'); linkModelPair(t, sfr && sfr.querySelector('.sw-from-m'), true, { allowWildcard: true, allowGoFree: false, label: '切换源模型' }); return;
+    }
+    if (t.classList.contains('sw-from-m')) {
+      var sfr2 = t.closest('.sw-from-chip'); linkModelPair(sfr2 && sfr2.querySelector('.sw-from-p'), t, false, { allowWildcard: true, allowGoFree: false, label: '切换源模型' }); return;
+    }
+    if (t.classList.contains('sw-to-p')) {
+      var str = t.closest('.sw-to-chip'); linkModelPair(t, str && str.querySelector('.sw-to-m'), true, { allowWildcard: false, allowGoFree: false, label: '切换目标模型' }); return;
+    }
+    if (t.classList.contains('sw-to-m')) {
+      var str2 = t.closest('.sw-to-chip'); linkModelPair(str2 && str2.querySelector('.sw-to-p'), t, false, { allowWildcard: false, allowGoFree: false, label: '切换目标模型' }); return;
+    }
   });
   pane.addEventListener('input', function (e) {
     var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
     if (t.classList.contains('res-gw')) { liveShares(t.closest('.res-up')); return; }
-    if (t.closest('.fb-src-m,.fb-dst-m')) { syncFallbacksToJson(); return; }
     if (t.id === 's_json' && !syncingFb && set) {
       try {
         var draft = JSON.parse(t.value);
@@ -4791,25 +4899,25 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .win-add{justify-self:start}
 .res-uw,.res-gw,.res-kw{width:56px}
 .gsh{color:var(--dim);min-width:56px;text-align:right;font-size:11px}
-.fbl{display:grid;gap:7px;margin:4px 0 6px;min-width:0;max-width:100%}
-.fbr2{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:7px;padding:7px 10px;background:var(--card2);border:1px solid var(--line);border-radius:8px}
-.fb-side{display:inline-flex;align-items:center;gap:4px}
-.fb-targets{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
-.fb-chip{display:inline-flex;align-items:center;gap:3px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:2px 5px}
-.fb-chip select,.fb-side select{font-size:11px;padding:2px 4px}
-.fb-src-m,.fb-dst-m{width:132px}
-.fb-chip-del{background:none;border:0;color:var(--dim);cursor:pointer;padding:0 3px;font-size:13px;line-height:1}.fb-chip-del:hover{color:var(--er)}
-.fb-ar{color:var(--dim);font-weight:600}
+.fbl,.swl{display:grid;gap:8px;margin:4px 0 6px;min-width:0;max-width:100%}
+.m-card{display:grid;gap:7px;padding:8px 11px;background:var(--card2);border:1px solid var(--line);border-radius:9px}
+.m-flow{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}
+.m-chip{display:inline-flex;align-items:center;gap:4px;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:3px 5px}
+.m-chip select{font-size:11px;padding:2px 5px;border-color:transparent;background:var(--card2)}
+.m-chip select:hover,.m-chip select:focus{border-color:var(--accent)}
+.m-sel{min-width:185px;max-width:240px}
+.fb-targets{display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px}
+.m-acts{margin-left:auto;display:inline-flex;align-items:center;gap:5px;flex:none}
+.fb-chip-del{background:none;border:0;color:var(--dim);cursor:pointer;padding:0 4px;font-size:13px;line-height:1}.fb-chip-del:hover{color:var(--er)}
+.fb-ar{color:var(--dim);font-weight:600;padding:0 2px}
 .wd-bar{display:inline-flex;gap:3px;flex-wrap:wrap;align-items:center}
 .wd-btn{padding:1px 7px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--dim);font:inherit;font-size:11px;line-height:18px;cursor:pointer;transition:background .1s,color .1s,border-color .1s}
 .wd-btn:hover{border-color:var(--dim);color:var(--fg)}.wd-btn.on{background:#15363a;border-color:var(--accent);color:var(--accent);font-weight:600}
-.swl{display:grid;gap:8px;margin:4px 0 6px}
-.sw-row{display:grid;gap:7px;padding:8px 11px;background:var(--card2);border:1px solid var(--line);border-radius:9px}
 .sw-row.off{opacity:.72;border-style:dashed}
+.sw-en-lbl{font-size:11px;margin-right:2px}
 .ks-ctrl,.sw-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 9px}
 .ks-g,.ks-lbl{font-size:11px;color:var(--dim)}.ks-st{font-size:11px;margin-left:auto;padding:1px 8px;border-radius:999px}.ks-st.ok{color:var(--accent);background:rgba(45,212,191,.1)}.ks-st.bad{color:var(--er);background:rgba(248,113,113,.1)}
-.sw-from-m,.sw-to-m{flex:1 1 130px;min-width:110px}
-.sw-from-p,.sw-to-p,.sw-effort,.sw-mode{font-size:11px}
+.sw-mode{font-size:11px}
 .sw-rs-lbl{font-size:11px;color:#cbd5e1}
 .tj{display:block;width:100%;height:200px;margin-top:6px;padding:7px 9px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;font:12px/1.5 ui-monospace,Consolas,monospace;resize:vertical;tab-size:2}
 .tj:focus{outline:none;border-color:var(--accent)}
@@ -5065,7 +5173,39 @@ function resourcesTree(now = Date.now()) {
   }
   return out;
 }
+function providerModelsMap() {
+  const pref = ['deepseek-v4.1-flash', GO_FREE_ALIAS, 'kimi-k3.2-flash', 'glm-5.4', 'minimax-m3.1-flash', 'glm-5.3-flash', 'kimi-k3'];
+  const rank = m => { const i = pref.indexOf(canon(m)); return i < 0 ? 99 : i; };
+  const out = {};
+  for (const d of upstreams) {
+    const seen = new Set(), list = [];
+    const add = raw => {
+      const s = String(raw || '').trim(), c = canon(s);
+      if (!s || !c || isRetiredModel(s) || c === GO_CHAT_ALIAS || seen.has(c)) return;
+      seen.add(c); list.push(s);
+    };
+    if (d === primary) {
+      if (Array.isArray(SNAP.PRIMARY_MODELS)) SNAP.PRIMARY_MODELS.forEach(add);
+      for (const k of d.pool?.keysOpenNow() || []) for (const m of k.models || []) add(m);
+      for (const m of Object.keys(CAPABILITIES)) if (CAPABILITIES[m]?.[PRIMARY]) add(m);
+    } else {
+      for (const m of d.spec?.models || []) add(m);
+      for (const k of d.pool?.keysOpenNow() || []) for (const m of k.models || []) add(m);
+      if (d.name === GO_PROVIDER) {
+        for (const m of goEffortCache.models || []) add(m);
+        for (const row of goFreePool?.snapshot?.discovered || []) if (row?.id) add(row.id);
+        if (SNAP.goFree?.enabled) add(GO_FREE_ALIAS);
+        for (const m of Object.keys(CAPABILITIES)) if (CAPABILITIES[m]?.[GO_PROVIDER]) add(m);
+      }
+    }
+    list.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    out[d.name] = list;
+  }
+  return out;
+}
 function settingsInfo() {                                 // 设置对话框里的那一份数据（GET ?settings=1；保存以后回的也是这一份）：前几块取内存里正在用的值，"路由配置"取配置文件里现在写的
+  if (!keyInfo.size) scheduleKeyInfo();
+  const go = goEndpoint(); if (go) void refreshGoEfforts(go);
   let c = {};
   try { c = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch { /* 文件正被替换、或者写坏了：路由那一块先按空的显示，保存的时候会再读一次 */ }
   c = isObj(c) ? c : {};
@@ -5087,7 +5227,7 @@ function settingsInfo() {                                 // 设置对话框里�
         idle_minutes: 0,
         max_wait_seconds: SNAP.night.forceAfterSeconds,
       }] : []);
-  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), resources: resourcesTree(), providers: upstreams.map(d => ({ id: d.name, label: upstreamName(d.name) })), scheduleSwitches: swView, routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
+  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), resources: resourcesTree(), providers: upstreams.map(d => ({ id: d.name, label: upstreamName(d.name) })), modelsByProvider: providerModelsMap(), scheduleSwitches: swView, routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
 }
 // New API 各分组的负载 = key 池文件（keys.json）里的 group_weights（组间分流比例）。对话框里按组填；保存时只改写文件里的这一项，key 本身不碰、也永远不会出现在接口和页面里
 function groupInfo() { return primary.pool.groupsInfo(); }   // key 池里现在有哪些组：各几把 key、组间权重（没配的按 1 算）、按权重占总流量多少。顺序同"分组负载"tab：先列配了权重的，再列其余的
