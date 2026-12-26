@@ -1,36 +1,34 @@
-# AGENTS General Principles
+# AGENTS
+
+Follow explicit user instructions, then project stack and style.
 
 ## Design & reuse
 
-- **Search first.** Before features, fixes or new classes, functions or utilities, check project memory as below and read the shared capability catalog. Search by behavior and symbol in `src/common/`, `src/core/` or equivalents and relevant modules. Trace definitions, callers, data flow and tests. Verify against code even if the catalog has no match.
-- **Reuse → configure → extend in place → extract → create only if missing.** Keep one source per rule, algorithm, contract and state. Share the same rule at its second use, migrate affected callers and fix common root causes. If code only looks similar, reassess at the third occurrence. No copy-and-edit, parallel implementations, bypasses or pointless wrappers. Remove superseded code once unused.
-- **Third-party libraries.** Reuse existing dependencies first. If a mature library would save development time or avoid rebuilding common functionality, recommend it. Briefly explain the benefit and cost, then get user approval before adding a new dependency.
-- **Single responsibility.** Encapsulate business entities and stateful behavior in classes or idiomatic equivalents. Use pure functions for calculations. Give each class and function one job. Review functions over 40 lines for separable duties. Prefer composition, strategies and dependency injection to growing conditionals. Keep shared mechanisms independent of caller-specific policy.
-- **Maintain the catalog.** Use existing project docs or create `docs/ARCHITECTURE.md` on first addition, reuse or change of a shared capability. Fill gaps on reuse. Update entries alongside additions, extensions, moves and removals. Index by purpose and keywords. Include use cases, source path + symbol, contract and limits, extension points, representative real callers and tests. Link existing detail. Fix stale entries and links. Leave unchanged entries alone.
-- **Review the diff.** Check actual reuse, dependency direction and catalog accuracy. Would another caller copy code or a rule change need multiple edits? Resolve avoidable duplication. Cover old and new behavior under the verification rules. For architecture changes report reuse, extensions, additions, catalog location and reasons for remaining duplication.
+- **Before coding** (features, fixes, classes, functions, tools), read the shared capability catalog. For nontrivial changes read the memory index (if present) before searching. Even if undocumented, trace definitions, callers, data flow and tests by behavior and symbol in `src/common/`, `src/core/` or equivalents and relevant modules.
+- **Reuse → configure → extend in place → extract → create only if missing.** Keep one source per rule, algorithm, contract and state. Share identical rules on second use. Reassess superficial similarity on third occurrence. Fix shared causes, migrate affected callers and remove unused predecessors. No copy-and-edit, parallel implementations, bypasses or hollow wrappers.
+- **Libraries.** Reuse dependencies first. Recommend mature libraries that save time or avoid reimplementation. Explain tradeoffs and get user approval before adding dependencies.
+- **Design.** Use classes or idiomatic equivalents for entities and stateful behavior, pure functions for calculations. One job per class/function. Review functions over 40 lines for mixed responsibilities. Prefer composition, strategies or dependency injection to nested branches. Keep caller policy out of shared code.
+- **Catalog.** Use existing docs or create `docs/ARCHITECTURE.md` on first shared addition, reuse or change. Fill gaps on reuse. Document additions, extensions, moves and removals in the same change. Index by purpose/keywords. Include use cases, source path + symbol, contract, limits, extension points, real callers and tests. Link existing details, fix stale entries/links and skip unchanged entries.
+- **Review** actual reuse, dependency direction and docs against the diff. Avoid copying code for new callers or editing one rule in multiple places. For architecture changes report reuse, extensions, additions, catalog location and reasons for remaining duplication.
+- **Java high-performance mode** for thread pools, concurrent scheduling, network I/O and protocols. Balance latency, throughput and memory. Drop redundant locals, keeping those preventing recomputation, clarifying ownership or ensuring thread safety. Minimize hot-path allocations, copies, lock contention, context switches and blocking. Check queue bounds, rejection, task duration, backpressure, timeouts, connection lifecycle and direct buffer off-heap use/leaks. Measure throughput, P99 and queue depth.
 
-## Development
+## Commands & tools
 
-- Explicit user instructions first. Follow project stack and style. Use High-Performance Mode for Java thread pools, concurrent scheduling, network I/O or protocols. Balance latency, throughput and memory. Drop redundant intermediates. Keep locals that prevent recomputation or clarify ownership or ensure concurrency safety. Minimize hot-path allocations, copies, lock contention, context switches and blocking. Check queue bounds, rejection, task duration, backpressure, timeouts and connection lifecycle. Measure throughput, P99 and queue depth. Audit direct buffers for off-heap usage and leaks.
+- Prefer `fastsh` with explicit `cwd`. For complex pipes/redirection, TTY, nested escaping or missing `fastsh`, choose any shell. Use its syntax and exact binary names (`curl.exe`). Save complex SQL and multiline scripts to task temp before execution.
+- Use `rg` for text, `rg --files` or `fd` for files, hidden/ignored only as needed. Log verbose builds, tests and searches to task temp before filtering or paging. Preserve targeted reads, diffs, reviews, exact errors and structured data verbatim (`compact=false`, no truncation if supported).
+- Reuse PATH tools and installs (including Scoop). Check entrypoints/versions as needed. Keep existing paths. Prefer portable user installs. Confirm system directory writes first. Temporary tools use only task temp or session PATH.
+- Use `D:\home\` with `.app\` for long-term apps, CLIs and venvs, `.envKeys\` for keys. Persist env only for the user. Extend user PATH only for global use. Prefer Scoop shims, deduplicate and verify entrypoints.
+- Edit shared skills only in `D:\projs\ai-agents\agents\skills\` then run `D:\projs\ai-agents\agents\sync.bat`. User skills must match the master unless clients allow extras. Master controls entire matching directories. Preserve built-ins and client metadata.
 
-## Commands & files
+## Files & continuity
 
-- Prefer `fastsh` with explicit `cwd`. Use a shell of your choice for complex pipes/redirection, TTY, nested escaping or missing `fastsh`. Match its syntax and use exact binary names (`curl.exe`). Save complex SQL and multiline scripts to task temp files first.
-- Keep targeted reads, diffs, reviews, exact errors and structured data verbatim (`compact=false`, no truncation if supported). Log verbose builds, suites and broad searches to task temp first, then filter with `rg` or page. Search text with `rg`, files with `rg --files` or `fd`. Include hidden/ignored files only as needed.
-- Edit shared skills only in `D:\projs\ai-agents\agents\skills\` then run `D:\projs\ai-agents\agents\sync.bat`. Match user skill sets to master unless client rules allow extras. Master owns entire matching directories. Preserve built-ins and client metadata.
-- Anchor memory and handoffs at initial cwd despite directory changes. Domains are project folder names in multi-project workspaces, stable modules/business areas otherwise. For other work use Git root or cwd outside Git.
-- Keep playbooks, verification scripts and rationale in `.ai-agents/<domain>/`. Use stable project terms (e.g. `.ai-agents/dns/timeout-troubleshooting.md`), dates only for time series. On first entry create `.ai-agents/README.md` with one use case and link per topic. Link existing assets in place. For nontrivial changes read any existing index before searching the repo. Update same-topic files.
-- Skip progress docs for simple edits. At multi-stage milestones, design sign-off or before switching sessions, read and update `.ai-agents/<domain>/handoff.md` for each affected domain, preserving other tasks. Record only goal, constraints and why, changed files, next steps and blockers.
-- Drafts, probes, temp SQL, raw logs and installer temp files go in `%TEMP%\ai\YYYYMMDD\<task>\` (same layout under OS temp elsewhere). Promote durable findings to `.ai-agents/` and index them.
-
-## Tools
-
-- Reuse PATH tools and existing installs (including Scoop). Verify entrypoints and versions as needed. Prefer portable user installs. Confirm before writing to system directories. Temporary tools use only task temp or session PATH.
-- Keep existing paths. Under `D:\home\` use `.app\` for permanent apps, CLIs and venvs, `.envKeys\` for key files. Persist env only at user level. Append user PATH only for global use. Prefer Scoop shims, deduplicate and verify entrypoints.
+- Work from the Git root, or cwd outside Git. Keep memory and handoffs in `.ai-agents/<domain>/` under the initial cwd. Use project folder names in multi-project workspaces, stable module or business names otherwise.
+- Organize playbooks, verification scripts and rationale by stable project topic (e.g. `.ai-agents/dns/timeout-troubleshooting.md`). Date only time series. Update existing topics. Create `.ai-agents/README.md` on first entry, one use case and link per topic. Link existing assets in place.
+- Skip progress docs for simple edits. At multi-stage milestones, design sign-off or before switching sessions, read and update each affected domain's `.ai-agents/<domain>/handoff.md`. Preserve other tasks. Record only goal, constraints and rationale, changed files, next steps and blockers.
+- Task temp = `%TEMP%\ai\YYYYMMDD\<task>\` (same layout under OS temp elsewhere) for drafts, probes, temp SQL, raw logs and installer temp files. Move durable findings to `.ai-agents/` and index them.
 
 ## Verification & safety
 
-- For code changed here, edit/run only relevant tests and compile/build affected targets before delivery. Report results and gaps.
-- Ask for explicit user approval before full test suites or project-wide checks. Mark skipped checks unverified. If a merge, release or other action requires a check, report any missing result and wait for the check to pass.
-- You may run `git commit` locally after each development stage. Pushes and destructive operations (`reset --hard`, `clean -fd`, force pushes, rewriting published history) require explicit user instructions.
-- Explain impact and confirm before deleting or force-overwriting data, destructive DB operations and remote, CI, release, permission or production config changes. Own task temp cleanup is allowed. Verify absolute paths and ownership before recursive deletion.
+- Before delivery edit/run only relevant tests covering old and new behavior. Compile/build affected targets. Report results and mark omissions unverified. Full suites and project-wide checks require explicit user approval. Report missing checks and wait for required ones to pass before merging, releasing or taking other gated actions.
+- Local `git commit` allowed after each stage. Pushes and destructive operations (`reset --hard`, `clean -fd`, force pushes, rewriting pushed history) require explicit user instructions.
+- Explain impact and confirm before deleting or force-overwriting data, destructive DB operations or changes to remotes, CI, releases, permissions or production config. Own task temp cleanup is allowed. Verify absolute paths and ownership before recursive deletion.
