@@ -71,7 +71,7 @@ class ClaudeOffloadTests(unittest.TestCase):
 
     def test_verify_refs_flags_missing_files_and_oob_lines(self):
         sample = 'ok src/app.py:2-4, missing src/fake.py:10, oob src/app.py:99'
-        annotated, verified, issues = d.verify_refs(sample, self.root)
+        (annotated,), verified, issues = d.verify_refs(sample)
         self.assertEqual(verified, 1)
         self.assertEqual(len(issues), 2)
         self.assertIn('src/app.py:2-4', annotated)
@@ -79,10 +79,22 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertIn('src/fake.py:10 [UNVERIFIED_REF]', annotated)
         self.assertIn('src/app.py:99 [UNVERIFIED_REF]', annotated)
 
+    def test_references_follow_input_path_rules(self):
+        (self.root / '.git').mkdir()
+        (self.root / '.git' / 'hidden.py').write_text('hidden')
+        _, valid, issues = d.verify_refs('.git/hidden.py:1 src/app.py:3-1', 'src/app.py:0')
+        self.assertEqual((valid, len(issues)), (0, 3))
+
+    def test_private_key_markers_block_queries_and_redact_briefs(self):
+        key = '-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----'
+        with self.assertRaises(ValueError):
+            d.execute(argparse.Namespace(query=key), w.config())
+        self.assertNotIn('example', w.redact(key))
+
     def test_delegate_marks_hallucinated_refs_and_saves_status(self):
         cfg = w.config()
         fake_resp = json.dumps({
-            'brief': 'Check src/app.py:2 and src/ghost.py:7',
+            'brief': 'Check src/app.py:2, src/app.py:1-3 and src/ghost.py:7',
             'artifact': '# Report\n- Valid: src/app.py:1-3\n- Fake: src/ghost.py:7\n',
         })
         args = argparse.Namespace(
@@ -99,13 +111,15 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = buf.getvalue()
         self.assertIn('MODEL: sonnet EFFORT: high', out)
-        self.assertIn('UNVERIFIED_REFS: 1', out)
+        self.assertIn('VERIFIED_REFS: 2 UNVERIFIED_REFS: 1', out)
         self.assertIn('src/ghost.py:7 [UNVERIFIED_REF]', out)
 
         run_dir = w.run_path('test-delegate-grounding')
         st = w.read_status(run_dir)
         self.assertEqual(st['model'], 'sonnet')
         self.assertEqual(st['effort'], 'high')
+        self.assertEqual(st['verifiedRefCount'], 2)
+        self.assertIn('src/ghost.py:7 [UNVERIFIED_REF]', (run_dir / 'artifact.md').read_text(encoding='utf-8'))
         self.assertEqual(len(st['unverifiedRefs']), 1)
         self.assertEqual(st['unverifiedRefs'][0]['ref'], 'src/ghost.py:7')
 

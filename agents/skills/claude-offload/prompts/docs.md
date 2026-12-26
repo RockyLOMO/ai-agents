@@ -1,1 +1,0 @@
-Draft documents and handoffs from verified material only. Mark missing interfaces, parameters, test results and paths UNKNOWN. Summarize changes, evidence and open questions in brief. Return the complete draft in artifact, never a patch.

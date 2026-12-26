@@ -1,14 +1,13 @@
 # claude-offload
 
-Use the [examples](SKILL.md) from the project root. [workflow.json](workflow.json) defaults to `sonnet` at high effort. The local Claude CLI determines the underlying model and cost. There is no automatic escalation.
+[Usage](SKILL.md) · [Defaults](workflow.json). Claude CLI resolves `sonnet` (high effort) and pricing. No automatic escalation.
 
-| Command | Default | Optional control |
-|---|---|---|
-| `delegate` | All roles get Read, Grep and Glob. The provider may receive retrieved project content. | None. |
-| `delegate --role docs` | Save a draft in the run directory. Never update the project. | `--target` supplies context for a full draft. |
-| `run` | Execute locally. Only FAIL sends redacted excerpts for a tool-free summary. Python owns the result. The child receives `OFFLOAD_RUN_ID` and `OFFLOAD_RUN_DIR`. | `--no-analyze` skips the model. `--long` changes the timeout from 120 to 1800 seconds. |
-| `status` | Use the printed RUN_ID from the same project. | `--full` expands status or the run report. |
+- `delegate` accepts repeated `--input` files. Only `docs` accepts `--target` as context for a complete draft. It never overwrites the target.
+- `run` sets `OFFLOAD_RUN_ID` and `OFFLOAD_RUN_DIR` for the child. `--long` raises the timeout from 120 to 1800 seconds. Automatic failure analysis has no tools.
+- `status` takes the printed `RUN_ID` in the same project. Add `--full` to `run` or `status` for details.
 
-Do not pass secrets. Explicit inputs reject symlinks, protected paths and detected secrets. Log filtering covers common credentials, private key blocks and ANSI sequences. Files read by the CLI do not pass through this filter.
+Explicit inputs reject symlinks, protected paths and detected secrets. Log filtering covers common credentials, private key blocks and ANSI escapes. CLI reads bypass this filter.
 
-Check `status.json` for invalid path or line references. Valid locations alone cannot prove a claim. Results live in `%TEMP%\ai\YYYYMMDD\claude-offload-<hash>\runs\<runId>\`. Test from this directory with `python -m unittest discover -s tests -v`.
+Results live in `%TEMP%\ai\YYYYMMDD\claude-offload-<hash>\runs\<runId>\`. Check facts, unknowns and up to five priority locations. `status.json` counts distinct valid references across brief and draft and lists invalid ones. A valid location alone cannot prove a claim.
+
+Both commands use `scripts/workflow.py` for run locking and status. `scripts/delegate.py` defines roles and checks references. Test here with `python -m unittest discover -s tests -v`.

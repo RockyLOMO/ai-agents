@@ -1,1 +1,0 @@
-Deduplicate failures and distinguish compilation errors, assertions, environment issues and timeouts. For each independent failure quote the first real exception with source or log lines. Never invent frames or turn a nonzero exit or failure into PASS.

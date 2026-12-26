@@ -1,1 +1,0 @@
-Trace definitions, symbols, callers and tests using only files you read. Cite actual paths, exact lines and short excerpts. Never infer behavior from names. Explain gaps or ambiguity. Give the smallest useful line ranges for follow-up.

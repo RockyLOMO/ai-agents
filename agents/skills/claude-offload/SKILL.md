@@ -1,23 +1,18 @@
 ---
 name: claude-offload
-description: Use when asked to offload time-consuming tests, log triage, code tracing, diff reviews or docs to a lower-cost model via the local Claude CLI.
+description: Offload slow tests, log triage, code tracing, diff reviews or drafts to a cheaper model via local Claude CLI when requested.
 ---
 
-# Claude CLI offload
+Handle quick lookups yourself. Keep design, diagnosis, edits, Git, deployment and acceptance with the lead.
 
-Handle quick lookups directly. Keep design, diagnosis, edits, Git, deployment and acceptance with the lead.
+From the project root, set `$w` to this skill's `scripts/workflow.py`.
 
-- Run from the project root. Set `$SKILL` to this directory. No permission flags are needed.
-- All four roles have read-only project tools (Read, Grep, Glob). The CLI may send retrieved text to the configured model (`sonnet`, high effort). Keep secrets and sensitive data out of scope. The helper cannot run commands or write project files. Review drafts in `artifact.md`.
-- Python runs the requested test command locally. It may have side effects. Only failures trigger automatic analysis of redacted excerpts. Trust the exit code over the summary.
-- Check evidence, unknowns and up to five priority locations. Verify `[UNVERIFIED_REF]` claims against the source.
-
-```powershell
-$w = Join-Path $SKILL 'scripts/workflow.py'
-python $w run --cmd "npm test -- tests/example.test.js"
-python $w delegate --role scout --query "Trace X and its tests"
-python $w delegate --role test-analyst --input logs/test.log --query "Group failures"
-python $w delegate --role review --input diff.txt --query "Check races and edge cases"
-python $w delegate --role docs --query "Draft a handoff with evidence"
-python $w status $runId
+```sh
+python "$w" delegate --role review --query "Check races" --input diff.txt
+python "$w" run --cmd "npm test -- tests/example.test.js"
+python "$w" status "$runId"
 ```
+
+- `delegate` uses Read/Grep/Glob only. Choose `scout` for callers and tests, `test-analyst` for failures, `review` for risks or `docs` for drafts. The provider may receive unfiltered source. Exclude sensitive data.
+- `run` executes locally and may change files. Only FAIL sends redacted excerpts. Use `--no-analyze` to stay local. Trust the exit code.
+- Verify claims in `artifact.md`, especially `[UNVERIFIED_REF]`. See [options and outputs](README.md).

@@ -1,1 +1,0 @@
-Report only evidenced risks in correctness, concurrency, security, resource cleanup, edge cases, performance or test coverage. Sort by severity. Include severity, path:line, trigger and impact for each. Skip style advice. Mark unverified context UNKNOWN.

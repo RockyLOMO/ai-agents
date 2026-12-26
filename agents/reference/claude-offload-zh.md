@@ -1,37 +1,28 @@
 # claude-offload 中文速查
 
-仅供查阅，不同步到客户端。[英文规则](../skills/claude-offload/SKILL.md) · [默认配置](../skills/claude-offload/workflow.json)
+仅供查阅，不同步到客户端。[英文入口](../skills/claude-offload/SKILL.md) · [默认配置](../skills/claude-offload/workflow.json)
 
-直接说「用 claude-offload 排查这批失败日志，列出首个异常和依据」。不用加授权参数。
+直接说「用 claude-offload 合并这批重复失败，列出首个异常和依据」。简单查询自己做，方案、根因判断、改动、Git、部署和验收由主模型负责。
 
-| 任务 | 默认行为 |
+| 委派角色 | 交付内容 |
 |---|---|
-| `scout` | 追踪定义、调用链和测试，列出最小阅读范围。 |
-| `test-analyst` | 合并重复失败，区分编译、断言、环境和超时，引用原始异常。 |
-| `review` | 按严重性列出有代码依据的风险、位置、触发条件和影响。 |
-| `docs` | 生成完整草稿，保存在运行目录的 `artifact.md`。主模型复核并写入项目。 |
-| `run` | Python 在本地执行指定测试。只有失败时才自动发送脱敏摘录，模型只分析日志，不能改判。 |
+| `scout` | 定义、调用链、测试和最小阅读范围 |
+| `test-analyst` | 按编译、断言、环境、超时归类去重，引用首个异常 |
+| `review` | 按严重性列出风险、位置、触发条件和影响 |
+| `docs` | 完整草稿，主模型复核后写入项目 |
 
-四个委派角色都能通过 Read、Grep、Glob 读取和搜索项目文件，不能写项目或执行命令。由本地 Claude CLI 调用 `sonnet`，默认 `high`，实际模型与费用取决于本机映射。读到的源码可能发给模型服务，不经过脚本的日志脱敏。勿开放含敏感数据的项目。测试命令本身可能写文件。
+四个角色默认只读，可用 Read、Grep、Glob，不执行命令。Claude CLI 默认调用 `sonnet`（high），实际模型和费用取决于本机映射。源码可能未经脱敏发给模型服务，避开敏感数据。
 
-## 常用命令
+在项目根目录执行，`$w` 指向技能目录下的 `scripts/workflow.py`，`$runId` 用当前项目返回的 RUN_ID。
 
-在项目根目录执行，`$SKILL` 指向技能目录，`$runId` 使用命令返回的 RUN_ID。
-
-```powershell
-$w = Join-Path $SKILL 'scripts/workflow.py'
-python $w run --cmd "npm test -- tests/example.test.js"
-python $w delegate --role scout --query "定位 X 的定义、调用链和测试"
-python $w delegate --role test-analyst --input logs/test.log --query "合并重复失败，找首个异常"
-python $w delegate --role review --input diff.txt --query "初审并发和边界风险"
-python $w delegate --role docs --query "按已确认事实整理交接草稿"
-python $w status $runId
+```sh
+python "$w" delegate --role review --query "检查并发风险" --input diff.txt
+python "$w" run --cmd "npm test -- tests/example.test.js"
+python "$w" status "$runId"
 ```
 
-## 仅在需要时使用
+- `--input` 可重复。仅 `docs` 可用 `--target` 提供上下文，原文件不变。
+- `run` 由 Python 本地执行，命令可能写文件。只有 FAIL 自动发送脱敏摘录，模型无工具权限，结果以退出码为准。加 `--no-analyze` 可完全留在本地。
+- `--long` 将超时从 120 秒延至 1800 秒。`run` 和 `status` 加 `--full` 可看详情。
 
-- 测试失败时如需跳过模型分析，用 `--no-analyze`。
-- `--long` 将测试超时从 120 秒延长到 1800 秒，`--full` 展开报告或状态。两项均与权限无关。
-- `delegate --role docs --target` 只提供目标上下文，不写入项目。方案、根因判断、项目改动、Git、部署和验收由主模型负责。
-
-查看 `status.json` 中的无效引用。简报包含事实依据、未知项和最多 5 处必读位置，标记 `[UNVERIFIED_REF]` 的结论须核实。产物在 `%TEMP%\ai\YYYYMMDD\claude-offload-<hash>\runs\<runId>\`，仅查询当前项目的 claude-offload 记录。
+简报列出事实、未知项和最多 5 处必读位置。对照 `artifact.md` 复核结论，尤其是 `[UNVERIFIED_REF]`。`status.json` 记录去重后的有效引用数和无效明细。产物在 `%TEMP%\ai\YYYYMMDD\claude-offload-<hash>\runs\<runId>\`。
