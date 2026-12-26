@@ -43,21 +43,21 @@ def evidence_path(raw):
     return p
 
 
-def read_inputs(paths, limit):
+def read_inputs(paths):
     chunks = []
     total = 0
     for raw in dict.fromkeys(paths):
         p = evidence_path(raw)
         with p.open('rb') as f:
-            data = f.read(limit + 1)
-        if len(data) > limit or b'\x00' in data:
+            data = f.read(w.INPUT_BYTES + 1)
+        if len(data) > w.INPUT_BYTES or b'\x00' in data:
             raise ValueError('input too large or binary; provide selected text evidence')
         text = data.decode('utf-8-sig').replace('\r\n', '\n')
         if w.redact(text) != text:
             raise ValueError('potential secret/control characters detected; prepare sanitized input explicitly')
         chunk = json.dumps({'path': raw, 'text': text}, ensure_ascii=False)
         total += len(chunk.encode()) + 1
-        if total > limit:
+        if total > w.INPUT_BYTES:
             raise ValueError('combined inputs exceed configured limit')
         chunks.append(chunk)
     return '\n'.join(chunks)
@@ -105,32 +105,28 @@ def build_prompt(task):
     )
 
 
-def execute(a, cfg):
+def parse_result(text):
+    # Accept the same JSON object bare or inside a Markdown fence.
+    start = text.find('{')
+    if start >= 0:
+        obj, _ = json.JSONDecoder(strict=False).raw_decode(text, start)
+        if all(isinstance(obj.get(k), str) and obj[k].strip() for k in ('brief', 'artifact')):
+            return obj['artifact'].replace('\r\n', '\n'), w.redact(obj['brief'])
+    raise ValueError('invalid delegate output schema')
+
+
+def execute(a):
     if not a.task.strip():
         raise ValueError('empty delegation task')
     if len(a.task.encode()) > 8192 or w.redact(a.task) != a.task:
         raise ValueError('task too long or contains potential secret')
-    cc = cfg['claude']
-    inputs = read_inputs(a.input, cc['maxInputBytes'])
-    with w.run_activity(a.run_id, 'delegate', model=cc['model'], effort=cc['effort']) as (run, st):
-        def progress(meta):
-            w.remember(st, meta)
-            w.save_status(run, st)
-
+    inputs = read_inputs(a.input)
+    with w.run_activity('delegate', a.effort) as (run, st):
         try:
-            st['claudeCalls'] = 1
-            w.save_status(run, st)
-            result, why, meta = w.helper(cc, build_prompt(a.task), inputs, delegation=True, on_progress=progress)
-            progress(meta)
+            result, why = w.helper(run, st, build_prompt(a.task), inputs, delegation=True)
             if not result:
                 raise ValueError('Claude unavailable: ' + why)
-
-            data = w.parse_model_json(result)
-            if not isinstance(data, dict) or not isinstance(data.get('brief'), str) or not isinstance(data.get('artifact'), str) or not data['artifact'].strip():
-                raise ValueError('invalid delegate output schema')
-
-            artifact = data['artifact'].replace('\r\n', '\n')
-            brief_raw = w.redact(data['brief'])
+            artifact, brief_raw = parse_result(result)
             if w.redact(artifact) != artifact:
                 raise ValueError('potential secret or unsafe output')
 
@@ -142,7 +138,7 @@ def execute(a, cfg):
                 brief_checked = warn + '\n' + brief_checked
                 artifact = '> [!WARNING]\n> ' + warn + '\n\n' + artifact
 
-            brief = w.bounded(brief_checked, cc['maxBriefBytes'], 16)
+            brief = w.bounded(brief_checked, w.BRIEF_BYTES, 16)
             w.atomic(run / 'artifact.md', artifact.rstrip() + '\n')
 
             st.update(
@@ -157,12 +153,12 @@ def execute(a, cfg):
             )
             w.save_status(run, st)
             out = (
-                f'STATUS: PASS\nMODEL: {cc["model"]} EFFORT: {cc["effort"]}\n'
+                f'STATUS: PASS\nMODEL: {w.MODEL} EFFORT: {a.effort}\n'
                 f'VERIFIED_REFS: {st["verifiedRefCount"]} UNVERIFIED_REFS: {len(issues)}\n'
                 f'ARTIFACT: {run / "artifact.md"}'
             )
             out += '\n' + brief
-            print(w.bounded(out, cc['maxBriefBytes'] + 512), flush=True)
+            print(w.bounded(out, w.BRIEF_BYTES + 512), flush=True)
             return 0
         except (OSError, ValueError, TypeError, KeyError) as e:
             st.update(status='ERROR', phase='done', exitCode=125, finishedAt=w.now(), detail=w.bounded(w.redact(str(e)), 240))
