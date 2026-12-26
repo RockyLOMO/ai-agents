@@ -8,7 +8,7 @@ description: Use when asked to offload time-consuming tests, log triage, code tr
 Handle quick lookups directly. Keep design, diagnosis, edits, Git, deployment and acceptance with the lead.
 
 - Run from the project root. Set `$SKILL` to this directory. No permission flags are needed.
-- All four roles can read and search project files by default. The CLI may send retrieved text to the configured model (`sonnet`, high effort). Keep secrets and sensitive data out of scope. The helper cannot run commands or write project files. Review drafts in `artifact.md`.
+- All four roles have read-only project tools (Read, Grep, Glob). The CLI may send retrieved text to the configured model (`sonnet`, high effort). Keep secrets and sensitive data out of scope. The helper cannot run commands or write project files. Review drafts in `artifact.md`.
 - Python runs the requested test command locally. It may have side effects. Only failures trigger automatic analysis of redacted excerpts. Trust the exit code over the summary.
 - Check evidence, unknowns and up to five priority locations. Verify `[UNVERIFIED_REF]` claims against the source.
 

@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -40,13 +40,15 @@ class ClaudeOffloadTests(unittest.TestCase):
         w.DAILY_STATE = self.orig_daily
         self.tmp.cleanup()
 
-    def test_rename_uses_new_path_and_preserves_old_ids(self):
-        day = w.date.today().strftime('%Y%m%d')
-        old = w.DAILY_STATE / day / w.workspace_key(self.root, w.LEGACY_NAME) / 'runs' / 'prior'
-        old.mkdir(parents=True)
-        self.assertEqual(w.run_path('prior'), old)
+    def test_run_ids_are_scoped_to_the_current_workspace(self):
+        prior = w.daily_runs('20200101') / 'prior'
+        prior.mkdir(parents=True)
+        self.assertEqual(w.run_path('prior'), prior)
         with self.assertRaises(FileExistsError):
             w.create_run('prior')
+        other = w.DAILY_STATE / '20200101' / 'unrelated' / 'runs' / 'other'
+        other.mkdir(parents=True)
+        self.assertIsNone(w.find_run('other'))
         fresh = w.create_run('new')
         self.assertTrue(fresh.parent.parent.name.startswith('claude-offload-'))
         self.assertEqual(w.run_path('new'), fresh)
@@ -56,7 +58,7 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertEqual(cfg['claude']['model'], 'sonnet')
         self.assertEqual(cfg['claude']['effort'], 'high')
 
-        args_read = w.build_claude_args(['claude'], cfg['claude'], 'hello', repo_read=True)
+        args_read = w.build_claude_args(['claude'], cfg['claude'], 'hello', delegation=True)
         self.assertIn('--model', args_read)
         self.assertEqual(args_read[args_read.index('--model') + 1], 'sonnet')
         self.assertEqual(args_read[args_read.index('--effort') + 1], 'high')
@@ -64,7 +66,7 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertEqual(args_read[args_read.index('--tools') + 1], 'Read,Grep,Glob')
         self.assertEqual(args_read[args_read.index('--disallowedTools') + 1], 'Edit,Write,NotebookEdit')
 
-        args_no_read = w.build_claude_args(['claude'], cfg['claude'], 'hello', repo_read=False)
+        args_no_read = w.build_claude_args(['claude'], cfg['claude'], 'hello', delegation=False)
         self.assertEqual(args_no_read[args_no_read.index('--tools') + 1], '')
 
     def test_verify_refs_flags_missing_files_and_oob_lines(self):
@@ -87,7 +89,6 @@ class ClaudeOffloadTests(unittest.TestCase):
             role='scout',
             query='locate app',
             input=[],
-            repo_read=True,
             target=None,
             run_id='test-delegate-grounding',
         )
@@ -108,7 +109,7 @@ class ClaudeOffloadTests(unittest.TestCase):
         self.assertEqual(len(st['unverifiedRefs']), 1)
         self.assertEqual(st['unverifiedRefs'][0]['ref'], 'src/ghost.py:7')
 
-    def test_delegate_defaults_read_repo_but_never_write_targets(self):
+    def test_all_roles_read_repo_but_never_write_targets(self):
         response = json.dumps({'brief': 'summary', 'artifact': '# Draft'})
         doc = self.root / 'docs' / 'guide.md'
         doc.write_text('original', encoding='utf-8')
@@ -119,19 +120,17 @@ class ClaudeOffloadTests(unittest.TestCase):
             with self.subTest(role=role), mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()):
                 with mock.patch.object(w, 'helper', return_value=(response, 'ok', {'cwd': str(self.root)})) as helper:
                     self.assertEqual(w.main(), 0)
-                self.assertTrue(helper.call_args.kwargs['repo_read'])
+                self.assertTrue(helper.call_args.kwargs['delegation'])
                 run = w.run_path(role)
-                self.assertFalse(w.read_status(run)['applied'])
                 self.assertEqual((run / 'artifact.md').read_text(encoding='utf-8'), '# Draft\n')
         self.assertEqual(doc.read_text(encoding='utf-8'), 'original')
 
-    def test_removed_apply_is_rejected_before_model_call(self):
-        argv = ['workflow.py', 'delegate', '--role', 'docs', '--query', 'draft', '--target', 'docs/a.md', '--apply']
-        with mock.patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()), mock.patch.object(w, 'helper') as helper:
-            with self.assertRaises(SystemExit):
-                w.main()
-            helper.assert_not_called()
-        self.assertFalse((self.root / 'docs' / 'a.md').exists())
+    def test_delegate_accepts_only_current_task_options(self):
+        parser = argparse.ArgumentParser()
+        subcommands = parser.add_subparsers()
+        d.add_args(subcommands)
+        options = subcommands.choices['delegate']._option_string_actions
+        self.assertEqual(set(options), {'-h', '--help', '--role', '--query', '--input', '--target', '--run-id'})
 
     def test_delegate_blocks_illegal_paths_and_secrets(self):
         for name in ('AGENTS.md', 'docs/plans/foo.md', '../escape.md', '.git/config'):
@@ -152,7 +151,7 @@ class ClaudeOffloadTests(unittest.TestCase):
                     self.assertEqual(w.main(), code)
                 self.assertEqual(helper.call_count, calls)
                 if calls:
-                    self.assertFalse(helper.call_args.kwargs['repo_read'])
+                    self.assertFalse(helper.call_args.kwargs['delegation'])
                     self.assertNotIn('password=example', helper.call_args.args[2])
                     self.assertIn('[REDACTED]', helper.call_args.args[2])
 

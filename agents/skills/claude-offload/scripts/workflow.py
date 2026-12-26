@@ -28,12 +28,11 @@ WINDOWS = os.name == 'nt'
 
 
 NAME = 'claude-offload'
-LEGACY_NAME = 'agent-quota-saver'
 
 
-def workspace_key(root, name=NAME):
+def workspace_key(root):
     fingerprint = hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()[:24]
-    return f'{name}-{fingerprint}'
+    return f'{NAME}-{fingerprint}'
 
 
 WORKSPACE_KEY = workspace_key(ROOT)
@@ -144,13 +143,9 @@ def run_roots():
     today = date.today().strftime('%Y%m%d')
     yield checked_state_path(daily_runs(today))
     if DAILY_STATE.exists():
-        # Keep status lookup and duplicate-ID checks working after the rename.
-        legacy = workspace_key(ROOT, LEGACY_NAME)
         for day in checked_state_path(DAILY_STATE).glob('[0-9]' * 8):
-            for key in (WORKSPACE_KEY, legacy):
-                if key == WORKSPACE_KEY and day.name == today:
-                    continue
-                path = day / key / 'runs'
+            if day.name != today:
+                path = daily_runs(day.name)
                 if path.exists():
                     yield checked_state_path(path)
 
@@ -438,7 +433,7 @@ def claude_made_progress(message):
     return kind == 'system' and message.get('subtype') == 'init'
 
 
-def build_claude_args(cmd, cfg, prompt, repo_read=False):
+def build_claude_args(cmd, cfg, prompt, *, delegation):
     return cmd + [
         '--strict-mcp-config',
         '--disable-slash-commands',
@@ -446,7 +441,7 @@ def build_claude_args(cmd, cfg, prompt, repo_read=False):
         '--no-session-persistence',
         '--model', cfg['model'],
         '--effort', cfg['effort'],
-        '--tools', 'Read,Grep,Glob' if repo_read else '',
+        '--tools', 'Read,Grep,Glob' if delegation else '',
         '--disallowedTools', 'Edit,Write,NotebookEdit',
         '--output-format', 'stream-json',
         '--verbose',
@@ -455,8 +450,8 @@ def build_claude_args(cmd, cfg, prompt, repo_read=False):
     ]
 
 
-def helper(cfg, prompt, data=None, repo_read=False, artifact=False, on_progress=None):
-    """Invoke local Claude CLI with sonnet + high effort and no write tools."""
+def helper(cfg, prompt, data=None, *, delegation, on_progress=None):
+    """Delegates inspect the project. Automatic failure summaries use log excerpts only."""
     cwd = str(ROOT)
     if not cfg['enabled']:
         return None, 'disabled', {'cwd': cwd}
@@ -464,10 +459,10 @@ def helper(cfg, prompt, data=None, repo_read=False, artifact=False, on_progress=
     if not cmd:
         return None, 'CLI unavailable', {'cwd': cwd}
     meta = {'cwd': cwd}
-    limit = min(cfg['maxArtifactBytes'] if artifact else 16384, 524288 if artifact else 65536)
+    limit = min(cfg['maxArtifactBytes'] if delegation else 16384, 524288 if delegation else 65536)
     wire_limit = limit * 6 + 16384
     idle_timeout = cfg['timeoutSeconds']
-    args = build_claude_args(cmd, cfg, prompt, repo_read=repo_read)
+    args = build_claude_args(cmd, cfg, prompt, delegation=delegation)
     response = None
     startup_output = bytearray()
     err_buf = bytearray()
@@ -567,7 +562,7 @@ def helper(cfg, prompt, data=None, repo_read=False, artifact=False, on_progress=
                 return None, why, meta
             if len(result.encode('utf-8', 'replace')) > limit:
                 return None, 'output limit', meta
-            result = result.strip() if artifact else bounded(redact(result).strip(), limit, 20)
+            result = result.strip() if delegation else bounded(redact(result).strip(), limit, 20)
             return (result, 'ok', meta) if result else (None, 'empty output', meta)
         except OSError:
             return None, 'CLI launch failed', meta
@@ -623,7 +618,7 @@ def execute(a, cfg):
                 raise ValueError('empty command')
             with log.open('wb') as f:
                 env = os.environ.copy()
-                env.update(QUOTA_RUN_ID=rid, QUOTA_RUN_DIR=str(run))
+                env.update(OFFLOAD_RUN_ID=rid, OFFLOAD_RUN_DIR=str(run))
                 p = popen(command(a.cmd, a.shell), stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, cwd=str(ROOT), env=env)
                 st['childPid'] = p.pid
                 save()
@@ -671,7 +666,7 @@ def execute(a, cfg):
                         'Never reclassify a failure as PASS or invent files or line numbers. '
                         'In at most 20 lines, give the first real exception, deduplicated failing tests and original log lines (L<n>).'
                     )
-                    summary, helper_status, meta = helper(ccfg, prompt, '\n'.join(context), repo_read=False)
+                    summary, helper_status, meta = helper(ccfg, prompt, '\n'.join(context), delegation=False)
                     remember(st, meta)
                 elif status == 'FAIL' and not a.analyze:
                     helper_status = 'disabled for this run'
@@ -722,10 +717,10 @@ def execute(a, cfg):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest='action', required=True)
 
-    r = subs.add_parser('run')
+    r = subs.add_parser('run', allow_abbrev=False)
     commands = r.add_mutually_exclusive_group(required=True)
     commands.add_argument('--cmd')
     commands.add_argument('--cmd-b64')
@@ -733,12 +728,11 @@ def main():
     r.add_argument('--long', action='store_true')
     r.add_argument('--timeout', type=int)
     r.add_argument('--run-id')
-    r.add_argument('--analyze', action='store_true', default=True, help=argparse.SUPPRESS)
     r.add_argument('--no-analyze', action='store_false', dest='analyze',
                    help='run locally without sending redacted failures to Claude')
     r.add_argument('--full', action='store_true')
 
-    s = subs.add_parser('status')
+    s = subs.add_parser('status', allow_abbrev=False)
     s.add_argument('run_id')
     s.add_argument('--full', action='store_true')
 
@@ -753,7 +747,7 @@ def main():
             keys = (
                 'runId', 'runDir', 'status', 'phase', 'nextAction', 'runnerAlive',
                 'exitCode', 'testExitCode', 'durationSeconds', 'role', 'model', 'effort',
-                'artifact', 'applied', 'target', 'repoRead', 'claudeCalls', 'verifiedRefCount', 'unverifiedRefs',
+                'artifact', 'target', 'claudeCalls', 'verifiedRefCount', 'unverifiedRefs',
                 'detail', 'cwd', 'claudeResultSubtype', 'claudeTurns', 'claudeExitCode',
             )
             print(json.dumps(st if a.full else {k: st[k] for k in keys if k in st}, ensure_ascii=False, indent=2 if a.full else None))
