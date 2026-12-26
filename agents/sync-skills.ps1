@@ -92,3 +92,25 @@ if ($ClientPath -ne '.claude\skills') {
         Move-ToArchive $local.FullName
     }
 }
+
+# Claude keeps local extras. Archive only an exact old master copy (LF or CRLF).
+if ($ClientPath -eq '.claude\skills' -and 'claude-offload' -in $master.Name -and 'agent-quota-saver' -notin $master.Name) {
+    $old = Join-Path $target 'agent-quota-saver'
+    if (Test-Path -LiteralPath $old -PathType Container) {
+        Assert-PlainDirectory $old
+        if (Get-ChildItem -LiteralPath $old -Recurse -Force -Attributes ReparsePoint) {
+            Write-Warning "Preserved linked skill: $old"
+        } else {
+            [string[]]$entries = @(Get-SkillManifest $old)
+            [Array]::Sort($entries, [StringComparer]::Ordinal)
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($entries -join [char]10))
+            $digest = [Convert]::ToBase64String($sha.ComputeHash($bytes))
+            # Get-SkillManifest for agents/skills/agent-quota-saver at 1e4c8a5.
+            if ($digest -cin @('vzP1GFENQkxwMtXUrzG1r5GjuZwRZpiEzi6ezjnO8X0=', '+KYiXBKkV068wQkcEEx9L6dwB2v9QuEk/meSzS3qcEs=')) {
+                Move-ToArchive $old
+            } else {
+                Write-Warning "Preserved non-matching local skill: $old"
+            }
+        }
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simplified, grounded helper runner using local Claude CLI (sonnet + high effort)."""
+"""claude-offload: local test runner and read-only Claude CLI helpers."""
 import argparse
 import base64
 from collections import deque
@@ -27,13 +27,17 @@ DAILY_STATE = TEMP / 'ai'
 WINDOWS = os.name == 'nt'
 
 
-def workspace_key(root):
+NAME = 'claude-offload'
+LEGACY_NAME = 'agent-quota-saver'
+
+
+def workspace_key(root, name=NAME):
     fingerprint = hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()[:24]
-    return 'agent-quota-saver-' + fingerprint
+    return f'{name}-{fingerprint}'
 
 
 WORKSPACE_KEY = workspace_key(ROOT)
-STATE = TEMP / 'agent-quota-saver' / WORKSPACE_KEY
+STATE = TEMP / NAME / WORKSPACE_KEY
 
 ERROR = re.compile(
     r'\b(?:error|exception|traceback|caused by|failed|failure|assertionerror|fatal|panic|timeout|segmentation fault)\b'
@@ -140,9 +144,13 @@ def run_roots():
     today = date.today().strftime('%Y%m%d')
     yield checked_state_path(daily_runs(today))
     if DAILY_STATE.exists():
+        # Keep status lookup and duplicate-ID checks working after the rename.
+        legacy = workspace_key(ROOT, LEGACY_NAME)
         for day in checked_state_path(DAILY_STATE).glob('[0-9]' * 8):
-            if day.name != today:
-                path = daily_runs(day.name)
+            for key in (WORKSPACE_KEY, legacy):
+                if key == WORKSPACE_KEY and day.name == today:
+                    continue
+                path = day / key / 'runs'
                 if path.exists():
                     yield checked_state_path(path)
 

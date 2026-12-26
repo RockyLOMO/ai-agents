@@ -17,7 +17,7 @@ import workflow as w
 import delegate as d
 
 
-class QuotaSaverTests(unittest.TestCase):
+class ClaudeOffloadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
@@ -29,13 +29,27 @@ class QuotaSaverTests(unittest.TestCase):
         self.orig_state = w.STATE
         w.ROOT = self.root
         w.WORKSPACE_KEY = w.workspace_key(self.root)
-        w.STATE = w.TEMP / 'agent-quota-saver' / w.WORKSPACE_KEY
+        self.orig_daily = w.DAILY_STATE
+        w.DAILY_STATE = self.root / 'temp' / 'ai'
+        w.STATE = self.root / 'temp' / w.NAME / w.WORKSPACE_KEY
 
     def tearDown(self):
         w.ROOT = self.orig_root
         w.WORKSPACE_KEY = self.orig_key
         w.STATE = self.orig_state
+        w.DAILY_STATE = self.orig_daily
         self.tmp.cleanup()
+
+    def test_rename_uses_new_path_and_preserves_old_ids(self):
+        day = w.date.today().strftime('%Y%m%d')
+        old = w.DAILY_STATE / day / w.workspace_key(self.root, w.LEGACY_NAME) / 'runs' / 'prior'
+        old.mkdir(parents=True)
+        self.assertEqual(w.run_path('prior'), old)
+        with self.assertRaises(FileExistsError):
+            w.create_run('prior')
+        fresh = w.create_run('new')
+        self.assertTrue(fresh.parent.parent.name.startswith('claude-offload-'))
+        self.assertEqual(w.run_path('new'), fresh)
 
     def test_config_and_claude_args_use_sonnet_high_without_write_tools(self):
         cfg = w.config()

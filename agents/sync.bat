@@ -19,7 +19,7 @@ if "%RULES_ONLY%"=="0" (
 )
 
 rem Both modes share one guide set. Check all sources before publishing any rules.
-set "GUIDES=java-perf.md tools.md skills.md"
+set "GUIDES=java-perf.md java-perf-zh.md tools.md tools-zh.md skills.md skills-zh.md"
 for %%G in (%GUIDES%) do (
     set "GUIDE=%%G"
     if not exist "%ROOT%guides\%%G" goto guideError
