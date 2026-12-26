@@ -311,8 +311,8 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCli, validateConfig, validateGoFreeConfig, validateKeySchedules, validateScheduleSwitches, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
-import { ALL_DAYS, normalizeDays, inScheduledWindow, canon, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
+import { parseCli, validateConfig, validateGoFreeConfig, validateUpstreamWeights, validateUpstreamSchedules, validateExtraGroupWeights, validateGroupSchedules, validateKeyWeights, validateKeySchedules, validateScheduleSwitches, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
+import { ALL_DAYS, normalizeDays, inScheduledWindow, canon, parseModelRef, formatModelRef, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
@@ -324,7 +324,7 @@ import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, is
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-25c';
+const BUILD = '2026-12-26a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -424,15 +424,15 @@ function checkModelUpstreams(c) {
     }
   }
   if (isObj(c.fallbacks)) for (const [src, chain] of Object.entries(c.fallbacks)) {
-    const srcC = canon(src);
-    if (srcC === GO_CHAT_ALIAS) throw Error('fallbacks.' + src + '：go-free-chat 只允许直接调用');
+    const srcRef = parseModelRef(src);
+    if (srcRef.model === GO_CHAT_ALIAS) throw Error('fallbacks.' + src + '：go-free-chat 只允许直接调用');
+    if (srcRef.provider && srcRef.provider !== PRIMARY && !Object.hasOwn(ups, srcRef.provider)) throw Error('fallbacks.' + src + '：没有配置叫 ' + srcRef.provider + ' 的上游');
     const targets = [chain].flat();
     for (const id of targets) {
-      const m = canon(id);
-      if (m !== GO_FREE_ALIAS && pinnedSet.has(m)) throw Error('fallbacks.' + src + '：不能把点名免费 ID ' + m + ' 作为兜底节点');
+      const ref = parseModelRef(id);
+      if (ref.model !== GO_FREE_ALIAS && pinnedSet.has(ref.model)) throw Error('fallbacks.' + src + '：不能把点名免费 ID ' + ref.model + ' 作为兜底节点');
+      if (ref.provider && ref.provider !== PRIMARY && !Object.hasOwn(ups, ref.provider)) throw Error('fallbacks.' + src + '：目标 ' + id + ' 引用了未配置的上游 ' + ref.provider);
     }
-    const cross = [src, ...targets.filter(id => canon(id) !== GO_FREE_ALIAS)].find(id => { const names = models.get(canon(id)); return names && !(mp[canon(id)] || []).includes(PRIMARY); });
-    if (cross) throw Error('兜底链跨了模型上游：链的起点或某一级的模型（' + src + ' → ' + cross + '）配了专用上游（model_upstreams），重启后会走专用上游，不能出现在兜底链上（也不能当链的起点）');
   }
   if (c.claude_session_routing && models.get(GLM) && !(mp[GLM] || []).includes(PRIMARY)) throw Error('glm-5.4 被配到了专用上游：会话分流要求它走主站（New API）。去掉 model_upstreams 里的 glm-5.4，或者关掉会话分流（claude_session_routing = false）');
 }
@@ -445,11 +445,10 @@ let GEN = 0;
 function compile(c, reg = registryFor(c)) {
   const n = validateConfig(c);
   const fb = Object.create(null);
-  for (const [k, v] of Object.entries(n.fallbacks)) fb[canon(k)] = v;
-  // 有效兜底链（2026-12-16f，"强制模型"用）：配置里给这个模型写了链的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分
-  // （glm-5.4 自己没写链，它在其他源模型的链 [glm-5.4, kimi-k3] 里 → 它的链是 [kimi-k3]）。只有强制的会话用它；其余请求的链还是只认配置里写的那几条。
+  for (const [k, v] of Object.entries(n.fallbacks)) { const r = parseModelRef(k); fb[formatModelRef(r.model, r.provider)] = v; }
+  // 有效兜底链（2026-12-16f，"强制模型"用）：支持 model@provider 键
   const chains = Object.create(null);
-  for (const chain of Object.values(fb)) chain.forEach((m, i) => { const k = canon(m); if (k === GO_FREE_ALIAS) return; if (!(k in chains)) chains[k] = chain.slice(i + 1); });
+  for (const chain of Object.values(fb)) chain.forEach((m, i) => { const ref = parseModelRef(m), k = formatModelRef(ref.model, ref.provider); if (ref.model === GO_FREE_ALIAS) return; if (!(k in chains)) chains[k] = chain.slice(i + 1); });
   Object.assign(chains, fb);
   if (n.go_free.proxy_models.length && typeof http.setGlobalProxyFromEnv !== 'function') throw Error('go_free.proxy_models 需要支持 proxyEnv 的 Node.js（安智使用 Node 24.22）');
   if (n.go_free.enabled) {
@@ -462,7 +461,7 @@ function compile(c, reg = registryFor(c)) {
   }
   for (const pid of n.go_free.pinned_ids) {
     const pc = canon(pid);
-    if (reg.known(pc) || Object.hasOwn(fb, pc) || Object.values(fb).some(ch => ch.some(x => canon(x) === pc))) {
+    if (reg.known(pc) || Object.hasOwn(fb, pc) || Object.values(fb).some(ch => ch.some(x => parseModelRef(x).model === pc))) {
       throw Error('go_free.pinned_ids：' + pid + ' 与静态路由或兜底链冲突');
     }
   }
@@ -485,11 +484,19 @@ function compile(c, reg = registryFor(c)) {
   // 夜间硬约束只从编译后的 night-limit 规则里读（2026-12-17e）：规则评估和发送前的准入复核（ProviderRouter.checkAdmission）用的是同一份时间窗 / provider / 截止
   const night = nightConstraint(rules, n.routing_rules, { window: nightWindow, days: n.night_opencode_days, providers: nightProviders, model: nightModel, graceMs: grace * 1000, forceAfterSeconds: grace, hm: [n.night_opencode_from, n.night_opencode_to] });
   if (n.night_opencode_enabled && !night.on && !nightProviders.length) n.warnings.push('夜间规则开着，但没有叫 ' + n.night_providers.join('、') + ' 的 provider，夜间规则不生效（night_providers 没写时默认找叫 opencode 的 model_upstreams；新加的 provider 要重启代理之后才认）');   // 没有显式写 night_providers、也没有这个 provider 的老配置：照旧不生效，但说一声
+  const compiledUpstreamSchedules = {};
+  for (const [p, sc] of Object.entries(n.upstream_schedules || {})) compiledUpstreamSchedules[p] = { ...sc, window: legacyWindow(sc.from, sc.to) };
   return {
     generation: ++GEN, raw: n, warnings: n.warnings,
     routerOn: n.claude_session_routing, forceOn: n.claude_session_force, idleMinutes: peakRule ? peakRule.switch.idleMinutes ?? 0 : n.claude_session_idle_minutes, policy: n.model_switch_policy,
     fallbacks: fb, chains, rules, PRIMARY_MODELS: n.primary_models || [], PRIMARY_MODEL_SET: new Set((n.primary_models || []).map(canon)),
     night,                                                   // { on, window, days, providers, model, graceMs, forceAfterSeconds, hm }：规则没启用时是旧字段那一份（给页面显示）+ on = false
+    upstreamWeights: n.upstream_weights || {},
+    upstreamSchedules: compiledUpstreamSchedules,
+    upstreamSchedulesRaw: n.upstream_schedules || {},
+    extraGroupWeights: n.extra_group_weights || {},
+    groupSchedules: n.group_schedules || {},
+    keyWeights: n.key_weights || {},
     keySchedules: n.key_schedules || {},
     scheduleSwitches: n.schedule_switches || [],
     REFRESH_S: n.recent_refresh_s, RECENT_MAX: n.recent_page_count, RECENT_USER: n.recent_page_user, RECENT_HASH: n.recent_page_pass_sha256,
@@ -604,7 +611,7 @@ function refreshPool(dest) {
     const stat = fs.statSync(file), version = stat.mtimeMs + '/' + stat.size;
     if (version === dest.version) return;
     const pool = newPool(dest).load(readPoolConfig(dest.spec), dest.pool || null);   // token_file（一行令牌）在 ConfigStore.readPoolConfig 里归一成只有一把 key 的池
-    if (SNAP?.keySchedules) pool.setKeySchedules(SNAP.keySchedules);
+    if (SNAP) applyResourceControlsToPool(dest.name, pool, SNAP);
     dest.pool = pool; pools.set(dest.name, pool); dest.version = version; dest.failed = false; dest.nextCheck = 0;
     log(dest.name + ' key 池已加载：' + pool.KEYS.length + ' 个 key，组权重 ' + JSON.stringify(pool.GROUP_WEIGHTS) + '；组备注 ' + JSON.stringify(pool.GROUP_NOTES) + '；备用凭证 ' + pool.allow.length + ' 个');
     if (dest === primary) scheduleKeyInfo();
@@ -682,9 +689,19 @@ function syncUpstreams(next, { first = false } = {}) {
   rebuildRedactor();
   if (goChanged) { goEffortCache.nextTry = 0; if (goFreePool) goFreePool.onKeysChange(); }
 }
-function syncKeySchedules(snap = SNAP) {
-  const ks = snap?.keySchedules || {};
-  for (const d of upstreams) if (d.pool) d.pool.setKeySchedules(ks);
+function applyResourceControlsToPool(name, pool, snap = SNAP) {
+  if (!pool || !snap) return;
+  pool.setResourceControls({
+    upstreamWeight: hasOwn(snap.upstreamWeights || {}, name) ? snap.upstreamWeights[name] : 1,
+    upstreamSchedule: snap.upstreamSchedulesRaw?.[name] || null,
+    extraGroupWeights: snap.extraGroupWeights || {},
+    groupSchedules: snap.groupSchedules || {},
+    keyWeights: snap.keyWeights || {},
+    keySchedules: snap.keySchedules || {},
+  });
+}
+function syncResourceControls(snap = SNAP) {
+  for (const d of upstreams) if (d.pool) applyResourceControlsToPool(d.name, d.pool, snap);
 }
 // 换上新的快照（整份替换），再按"实际改了什么"只失效受影响的那部分状态
 function applyConfig(next, reg, { first = false } = {}) {
@@ -692,7 +709,7 @@ function applyConfig(next, reg, { first = false } = {}) {
   registry = reg; modelRouter.registry = reg; providerRouter.registry = reg; SNAP = next;
   HOT = { KEY_PICK: next.KEY_PICK, KEY_HOLD_MS: next.KEY_HOLD_MS, PROBE_MS: next.PROBE_MS, KEY_PROBES: next.KEY_PROBES, KEY_PROBE_BUDGET_MS: next.KEY_PROBE_BUDGET_MS, FB_COOLDOWN_MS: next.FB_COOLDOWN_MS };
   syncUpstreams(next, { first });
-  syncKeySchedules(next);
+  syncResourceControls(next);
   if (next.CONC_MODE !== 'legacy') adaptive.setMode(next.CONC_MODE, { boost: next.CONC_BOOST });
   modelRouter.setSnapshot(next);
   transport.update({ limits: next.limits, gzip: { level: next.GZIP_LEVEL, minBytes: next.GZIP_MIN }, idleMs: IDLE_MS });
@@ -723,8 +740,8 @@ function invalidate(prev, next) {
   const touched = [];
   for (const n of new Set([...Object.keys(prev.fallbacks), ...Object.keys(next.fallbacks)])) {
     if (JSON.stringify(prev.fallbacks[n]) === JSON.stringify(next.fallbacks[n])) continue;
-    touched.push(canon(n));
-    for (const m of [...(prev.fallbacks[n] || []), ...(next.fallbacks[n] || [])]) touched.push(canon(m));
+    touched.push(parseModelRef(n).model);
+    for (const m of [...(prev.fallbacks[n] || []), ...(next.fallbacks[n] || [])]) touched.push(parseModelRef(m).model);
   }
   for (const p of pools.values()) p.reset(touched);
 }
@@ -3013,7 +3030,7 @@ function poolGroups(dest, now, kc) {
   for (const g of Object.keys(GROUP_WEIGHTS)) groups.set(g, { group: g, keys: [] });          // 先按配置里的顺序列出有权重的组
   pool.keysOpenNow(now).forEach((k, i) => {
     const p = part.get(i), schedOff = k.scheduledActive === false, active = !schedOff && k.state === 'active';
-    if (schedOff) k.state = '未在生效时段（权重 0）';
+    if (schedOff) k.state = k.state === 'paused (weight 0)' ? '已暂停（权重 0）' : k.state === 'inactive (upstream)' ? '上游未生效（权重 0）' : k.state === 'inactive (group)' ? '分组未生效（权重 0）' : '未在生效时段（权重 0）';
     else if (p && p.size && active) k.state = '暂不用于 ' + [...p].map(([m, u]) => `${m}（${Math.max(1, Math.ceil((u - now) / 60e3))} 分钟）`).join('、');
     else if (!active) k.state = k.state.replace(/^cooling (\d+)min$/, '所有模型暂停 $1 分钟');
     else k.state = '可用';
@@ -3228,33 +3245,29 @@ function usageChart(u, c) {                             // c = { series:[{ name,
 const tabOf = t => (t === 'recent' || t === 'groups' || t === 'sessions' || t === 'settings' ? t : 'usage');
 function settingsPaneHtml() {
   return `<div class="set-page">
-<div class="set-bar"><nav class="set-nav" aria-label="设置分组"><button type="button" data-section="set_go">OpenCode</button><button type="button" data-section="set_api">New API</button><button type="button" data-section="set_common">通用</button><button type="button" data-section="set_more">高级</button></nav><span class="set-tip">所有设置均支持热加载，保存即生效</span></div>
-<div class="set-grid">
-<section class="set-card"><h3 id="set_go">OpenCode</h3>
-<section class="ds free-opt"><label for="s_free"><span>OpenCode Go 免费池</span><input type="checkbox" role="switch" id="s_free" aria-describedby="free_desc"></label>
-<p id="free_desc" class="dim"><code>go-free</code> 用于编码和工具调用。<code>go-free-chat</code> 包含编码池，智谱 Flash 仅作聊天末选。</p></section>
+<div class="set-bar"><nav class="set-nav" role="tablist" aria-label="设置分组"><button type="button" role="tab" data-tab="res" class="on" aria-selected="true">上游与 Key</button><button type="button" role="tab" data-tab="route" aria-selected="false">模型切换与兜底</button><button type="button" role="tab" data-tab="go" aria-selected="false">OpenCode</button><button type="button" role="tab" data-tab="conc" aria-selected="false">New API 限流</button><button type="button" role="tab" data-tab="adv" aria-selected="false">通用与高级</button></nav><span class="set-tip">所有设置均支持热加载，保存即生效</span></div>
+<div class="set-panes">
+<section class="set-card set-pane" data-tab="res">
+<section class="ds"><h4>上游 · 分组 · Key 权重与生效时间<span class="dim">三层通用控制 · 不勾「限时」即全天生效 · 权重 0 或未在时段等效权重 0</span></h4><div id="s_resources" class="res-list"></div></section>
+<section class="ds"><h4>New API 组内选 key 策略</h4><div class="fline"><label class="fld">策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label></div><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
+</section>
+<section class="set-card set-pane" data-tab="route" hidden>
+<section class="ds"><h4>模型兜底<span class="dim">支持 上游 + 模型 → 上游 + 模型（多级顺序兜底）</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">留空上游表示按默认路由自动匹配。与「通用与高级」JSON 的 <code>fallbacks</code> 实时同步，保存立即热生效。</p></section>
+<section class="ds"><h4>按时段切换模型<span class="dim">周几 + 时间段 · 统一安全点 / 超时强切 / 立即切</span><button type="button" id="s_sw_add" class="dbtn ghost mini">+ 添加时段规则</button></h4><div id="s_sw_list" class="swl"></div><p class="dim">新会话直接切目标模型；已有会话按策略切换并可指定目标思考级别。北京时间，含结束分钟，支持跨天。</p></section>
+<section class="ds"><h4>夜间切模型规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4><p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于时段切模型和强制模型。</p><div class="fline"><div id="s_night_days" class="wd-bar" role="group" aria-label="夜间规则生效周几"></div></div><div class="fline"><label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></div></section>
+<section class="ds"><h4>会话与跨模型策略</h4><div class="fline"><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
+</section>
+<section class="set-card set-pane" data-tab="go" hidden>
+<section class="ds free-opt"><label for="s_free"><span>OpenCode Go 免费池</span><input type="checkbox" role="switch" id="s_free" aria-describedby="free_desc"></label><p id="free_desc" class="dim"><code>go-free</code> 用于编码和工具调用。<code>go-free-chat</code> 包含编码池，智谱 Flash 仅作聊天末选。</p></section>
 <section class="ds"><h4>免费目录同步</h4><div class="fline"><label class="fld">每 <input type="number" min="15" max="720" id="s_interval"> 分钟</label><label class="chk"><input id="s_delta" type="checkbox">仅探测新增或能力变化的模型</label></div><p class="dim">每次同步都检查价格与下架状态。手动同步可重试失败项。</p></section>
-<section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="width:100%" autocomplete="off" spellcheck="false">
-<p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
-<section class="ds"><h4>夜间规则 <label class="chk"><input id="s_night" type="checkbox">开启</label></h4>
-<p class="dim">时段内将 New API 请求转到 OpenCode 的 <b id="s_nm"></b>，优先于时段切模型和强制模型。</p>
-<div class="fline"><div id="s_night_days" class="wd-bar" role="group" aria-label="夜间规则生效周几"></div></div>
-<div class="fline"><label class="fld">从 <input id="s_from" type="time" step="60"> 到 <input id="s_to" type="time" step="60"></label><span class="dim">北京时间，含结束分钟，支持跨天。</span><span id="s_nstat" class="dim"></span></div></section>
+<section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="width:100%" autocomplete="off" spellcheck="false"><p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
 </section>
-<section class="set-card"><h3 id="set_api">New API</h3>
-<section class="ds"><h4>New API 分组里的 key</h4><div class="fline"><label class="fld">组内选 key 的策略 <select id="s_pick"><option value="session-sticky">会话粘住</option><option value="sticky">最小时长</option></select></label><label class="fld">最小时长 <input id="s_hold" type="number" min="1" max="86400" step="1"> 秒</label></div><p class="dim">会话粘住会沿用首次分配的 key。最小时长模式按组定时轮换，遇限流立即换 key。</p></section>
-<section class="ds"><h4>New API 并发限流</h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">压榨模式：实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流，低剩余重试只走基准槽；开启「并发触顶时溢出走兜底」后，动态上限触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底（进行中的热对话保留原模型），切过去后空闲满阈值且原模型未触顶时再自动切回；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。保存即热生效。</p></section>
-<section class="ds"><h4>模型兜底<span class="dim">热加载 · 按顺序兜底</span><button type="button" id="s_fb_add" class="dbtn ghost mini">+ 添加规则</button></h4><div id="s_fb_list" class="fbl"></div><datalist id="s_model_opts"></datalist><p class="dim">多级兜底用逗号分隔（如 kimi-k3.2-flash → glm-5.4），与下方高级 JSON 实时同步，保存立即热生效。</p></section>
-<section class="ds"><h4>New API 各分组的负载<span class="dim">组间权重 · 按比例分担</span></h4><div id="s_groups" class="grp"></div><span class="dim">权重留空按 1 计算，填 0 暂停该组。保存只更新分组权重。</span></section>
-<section class="ds"><h4>Key 生效时间<span class="dim">全部上游（new-api / opencode 等）· 未生效等效权重 0</span></h4><div id="s_key_scheds" class="ksl"></div><span class="dim">北京时间，含结束分钟，支持跨天。不勾选「限时」表示全天生效；保存立即热生效，不暴露完整 key。</span></section>
+<section class="set-card set-pane" data-tab="conc" hidden>
+<section class="ds"><h4>New API 并发限流<span class="dim">目前主要针对 Kimi 并发 403 限流</span></h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">针对 New API 的 Kimi 模型并发限制：压榨模式实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流；开启「并发触顶时溢出走兜底」后，触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。</p></section>
 </section>
-<section class="set-card"><h3 id="set_common">通用</h3>
-<section class="ds"><h4>按时段切换模型<span class="dim">周几 + 时间段 · 统一安全点/超时强切/立即切</span><button type="button" id="s_sw_add" class="dbtn ghost mini">+ 添加时段规则</button></h4><div id="s_sw_list" class="swl"></div><p class="dim">替代原「高峰窗口走 GLM」。新会话直接切目标模型；已有会话按策略（超时强切：最大等待内到安全点切、超时立马切；仅安全点切；立即强制切）并可指定目标思考级别。北京时间，支持跨天。</p></section>
-<section class="ds"><h4>会话与策略</h4><div class="fline"><label class="chk"><input id="s_force" type="checkbox">允许给会话强制模型</label><label class="fld">跨模型切换 <select id="s_policy"><option value="aggressive">aggressive（尽量切）</option><option value="compatible">compatible</option><option value="strict">strict</option></select></label></div></section>
+<section class="set-card set-pane" data-tab="adv" hidden>
 <section class="ds"><h4>页面</h4><div class="fline"><label class="fld">自动刷新间隔 <input id="s_refresh" type="number" min="3" max="300" step="1"> 秒</label><span class="dim">3 ~ 300 秒</span></div></section>
-</section>
-<section class="set-card"><h3 id="set_more">高级</h3>
-<section class="ds"><h4>路由配置（JSON）<button type="button" id="s_fmt" class="dbtn ghost mini">格式化</button></h4><p class="dim">兜底链、熔断、重试、换 key 的次数、模型上游（model_upstreams / model_providers）。只认这里列出来的项；某一项写成 null = 删掉它、回到默认值。保存时整份校验，不通过就不会写入，全部热加载生效。</p><textarea id="s_json" class="tj" spellcheck="false" aria-label="路由配置（JSON）"></textarea></section>
+<section class="ds"><h4>路由配置（JSON）<button type="button" id="s_fmt" class="dbtn ghost mini">格式化</button></h4><p class="dim">兜底链、熔断、重试、换 key 次数、模型上游（model_upstreams / model_providers）。只认这里列出来的项；某一项写成 null = 删掉它、回到默认值。保存时整份校验，不通过就不会写入。</p><textarea id="s_json" class="tj" spellcheck="false" aria-label="路由配置（JSON）"></textarea></section>
 </section>
 </div>
 <div class="df"><span id="s_msg" class="dmsg" aria-live="polite"></span><button type="button" class="dbtn ghost" id="dreset">还原</button><button type="button" class="dbtn" id="dsave">保存</button></div>
@@ -3882,21 +3895,66 @@ const PAGE_JS = String.raw`<script>
     });
     inp.addEventListener('blur', function () { setTimeout(function () { if (!inp.disabled) undo(); }, 150); });   // 点到别处：没在保存就收起（回车以后正在保存的不收，等刷新把这一格换掉）
   }
-  var syncingFb = false;
-  function syncConcUi() {
-    var mode = el('s_conc_mode').value, isLeg = mode === 'legacy', ov = el('s_conc_overflow');
-    el('s_conc_boost').disabled = mode !== 'adaptive';
-    el('s_conc_wait').disabled = isLeg;
-    ov.disabled = isLeg;
-    el('s_conc_idle').disabled = isLeg || !ov.checked;
+  var syncingFb = false, setTab = 'res';
+  function applySetTab(tab) {
+    setTab = tab || 'res';
+    var navs = pane.querySelectorAll('.set-nav button[data-tab]');
+    for (var i = 0; i < navs.length; i++) {
+      var on = navs[i].getAttribute('data-tab') === setTab;
+      navs[i].classList.toggle('on', on);
+      navs[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    var panes = pane.querySelectorAll('.set-pane[data-tab]');
+    for (var j = 0; j < panes.length; j++) {
+      panes[j].hidden = panes[j].getAttribute('data-tab') !== setTab;
+    }
   }
-  function makeFbRow(src, dst) {
-    var row = document.createElement('div'); row.className = 'fbr';
-    var si = document.createElement('input'); si.type = 'text'; si.className = 'fb-src'; si.value = src || ''; si.placeholder = '源模型（如 kimi-k3.2-flash）'; si.setAttribute('list', 's_model_opts'); si.setAttribute('aria-label', '兜底源模型'); si.autocomplete = 'off'; si.spellcheck = false;
+  function parseRefJs(s) {
+    var t = String(s || '').trim(), at = t.lastIndexOf('@');
+    if (at > 0 && at < t.length - 1) return { model: t.slice(0, at).trim(), provider: t.slice(at + 1).trim() };
+    return { model: t, provider: '' };
+  }
+  function formatRefJs(m, p) { return p ? m + '@' + p : m; }
+  function makeProvSelect(cls, val, allowAuto) {
+    var sel = document.createElement('select'); sel.className = cls;
+    if (allowAuto) {
+      var a = document.createElement('option'); a.value = ''; a.textContent = '自动'; sel.appendChild(a);
+    }
+    var list = (set && set.providers) || [{ id: 'new-api', label: 'New API' }, { id: 'opencode', label: 'OpenCode' }];
+    for (var i = 0; i < list.length; i++) {
+      var o = document.createElement('option'); o.value = list[i].id; o.textContent = list[i].label || list[i].id;
+      if (val === list[i].id) o.selected = true;
+      sel.appendChild(o);
+    }
+    if (val && !list.some(function (x) { return x.id === val; })) {
+      var extra = document.createElement('option'); extra.value = val; extra.textContent = val; extra.selected = true; sel.appendChild(extra);
+    }
+    return sel;
+  }
+  function makeFbDstChip(rawRef) {
+    var ref = parseRefJs(rawRef);
+    var chip = document.createElement('span'); chip.className = 'fb-chip';
+    chip.appendChild(makeProvSelect('fb-dst-p', ref.provider, true));
+    var mi = document.createElement('input'); mi.type = 'text'; mi.className = 'fb-dst-m'; mi.value = ref.model; mi.placeholder = '目标模型'; mi.setAttribute('list', 's_model_opts'); mi.autocomplete = 'off'; mi.spellcheck = false;
+    var rm = document.createElement('button'); rm.type = 'button'; rm.className = 'fb-chip-del'; rm.title = '移除该级'; rm.textContent = '×';
+    chip.appendChild(mi); chip.appendChild(rm);
+    return chip;
+  }
+  function makeFbRow(src, dstList) {
+    var sRef = parseRefJs(src);
+    var row = document.createElement('div'); row.className = 'fbr2';
+    var left = document.createElement('div'); left.className = 'fb-side';
+    left.appendChild(makeProvSelect('fb-src-p', sRef.provider, true));
+    var si = document.createElement('input'); si.type = 'text'; si.className = 'fb-src-m'; si.value = sRef.model; si.placeholder = '源模型'; si.setAttribute('list', 's_model_opts'); si.autocomplete = 'off'; si.spellcheck = false;
+    left.appendChild(si);
     var ar = document.createElement('span'); ar.className = 'fb-ar'; ar.textContent = '→';
-    var di = document.createElement('input'); di.type = 'text'; di.className = 'fb-dst'; di.value = dst || ''; di.placeholder = '兜底模型（逗号分隔）'; di.setAttribute('list', 's_model_opts'); di.setAttribute('aria-label', '兜底目标模型'); di.autocomplete = 'off'; di.spellcheck = false;
+    var right = document.createElement('div'); right.className = 'fb-targets';
+    var arr = Array.isArray(dstList) && dstList.length ? dstList : [''];
+    for (var i = 0; i < arr.length; i++) right.appendChild(makeFbDstChip(arr[i]));
+    var addT = document.createElement('button'); addT.type = 'button'; addT.className = 'dbtn ghost mini fb-dst-add'; addT.textContent = '+ 级';
+    right.appendChild(addT);
     var del = document.createElement('button'); del.type = 'button'; del.className = 'dbtn ghost mini fb-del'; del.textContent = '删除';
-    row.appendChild(si); row.appendChild(ar); row.appendChild(di); row.appendChild(del);
+    row.appendChild(left); row.appendChild(ar); row.appendChild(right); row.appendChild(del);
     return row;
   }
   function fillFallbacks(fb) {
@@ -3911,8 +3969,8 @@ const PAGE_JS = String.raw`<script>
     }
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i], v = src[k];
-      var dst = Array.isArray(v) ? v.join(', ') : (typeof v === 'string' ? v : '');
-      box.appendChild(makeFbRow(k, dst));
+      var dsts = Array.isArray(v) ? v : (typeof v === 'string' && v ? [v] : ['']);
+      box.appendChild(makeFbRow(k, dsts));
     }
   }
   function syncFallbacksToJson() {
@@ -3920,12 +3978,18 @@ const PAGE_JS = String.raw`<script>
     try {
       var draft = JSON.parse(editor.value);
       if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw Error();
-      var rows = box.querySelectorAll('.fbr'), nextFb = {};
+      var rows = box.querySelectorAll('.fbr2'), nextFb = {};
       for (var i = 0; i < rows.length; i++) {
-        var s = (rows[i].querySelector('.fb-src').value || '').trim();
-        var d = (rows[i].querySelector('.fb-dst').value || '').split(/[,，]+/).map(function (x) { return x.trim(); }).filter(Boolean);
-        if (!s) continue;
-        nextFb[s] = d;
+        var sp = rows[i].querySelector('.fb-src-p').value || '';
+        var sm = (rows[i].querySelector('.fb-src-m').value || '').trim();
+        if (!sm) continue;
+        var chips = rows[i].querySelectorAll('.fb-chip'), dsts = [];
+        for (var j = 0; j < chips.length; j++) {
+          var dp = chips[j].querySelector('.fb-dst-p').value || '';
+          var dm = (chips[j].querySelector('.fb-dst-m').value || '').trim();
+          if (dm) dsts.push(formatRefJs(dm, dp));
+        }
+        nextFb[formatRefJs(sm, sp)] = dsts;
       }
       draft.fallbacks = nextFb;
       syncingFb = true;
@@ -3935,6 +3999,89 @@ const PAGE_JS = String.raw`<script>
     } catch (e) {
       syncingFb = false;
       say('请先修正路由配置中的 JSON 格式', 'bad');
+    }
+  }
+  function makeSchedToggle(sc, kind, extraClass) {
+    var wrap = document.createElement('div'); wrap.className = 'rc-sched' + (extraClass ? ' ' + extraClass : '');
+    var lbl = document.createElement('label'); lbl.className = 'chk rc-en';
+    var chk = document.createElement('input'); chk.type = 'checkbox'; chk.className = 'rc-chk'; chk.setAttribute('data-kind', kind); chk.checked = !!(sc && sc.enabled);
+    lbl.appendChild(chk); lbl.appendChild(document.createTextNode('限时'));
+    var ctrl = document.createElement('div'); ctrl.className = 'ks-ctrl' + (chk.checked ? '' : ' dis');
+    ctrl.appendChild(makeWdBar(sc && sc.days));
+    var tm = document.createElement('span'); tm.className = 'fld';
+    var fi = document.createElement('input'); fi.type = 'time'; fi.step = 60; fi.className = 'rc-from'; fi.value = (sc && sc.from) || '00:00';
+    var ti = document.createElement('input'); ti.type = 'time'; ti.step = 60; ti.className = 'rc-to'; ti.value = (sc && sc.to) || '23:59';
+    tm.appendChild(document.createTextNode('从 ')); tm.appendChild(fi); tm.appendChild(document.createTextNode(' 到 ')); tm.appendChild(ti);
+    ctrl.appendChild(tm);
+    wrap.appendChild(lbl); wrap.appendChild(ctrl);
+    return wrap;
+  }
+  function readSchedToggle(elWrap) {
+    var chk = elWrap && elWrap.querySelector('.rc-chk');
+    if (!chk || !chk.checked) return null;
+    return { enabled: true, days: readWdBar(elWrap.querySelector('.wd-bar')), from: elWrap.querySelector('.rc-from').value || '00:00', to: elWrap.querySelector('.rc-to').value || '23:59' };
+  }
+  function fillResources(tree) {
+    var box = el('s_resources'); if (!box) return;
+    box.innerHTML = '';
+    if (!Array.isArray(tree) || !tree.length) {
+      var empty = document.createElement('div'); empty.className = 'dim'; empty.textContent = '暂无上游资源';
+      box.appendChild(empty);
+      return;
+    }
+    for (var ui = 0; ui < tree.length; ui++) {
+      var u = tree[ui];
+      var card = document.createElement('div'); card.className = 'res-up' + (u.active ? '' : ' off');
+      card.setAttribute('data-up', u.upstream); card.setAttribute('data-primary', u.isPrimary && u.hasPoolFile ? '1' : '0');
+      var uh = document.createElement('div'); uh.className = 'res-up-h';
+      var ub = document.createElement('span'); ub.className = 'provider' + (u.isPrimary ? '' : ' alt'); ub.textContent = u.label || u.upstream;
+      var ust = document.createElement('span'); ust.className = 'ks-st' + (u.active ? ' ok' : ' bad'); ust.textContent = u.active ? '生效中' : (u.weight === 0 ? '已暂停 · 权重 0' : '未在时段 · 权重 0');
+      var uwL = document.createElement('label'); uwL.className = 'fld'; uwL.appendChild(document.createTextNode('上游权重 '));
+      var uw = document.createElement('input'); uw.type = 'number'; uw.min = 0; uw.max = 1000; uw.step = 1; uw.className = 'res-uw'; uw.placeholder = '1'; uw.value = u.weight === null || u.weight === undefined ? '' : u.weight;
+      uwL.appendChild(uw);
+      uh.appendChild(ub); uh.appendChild(ust); uh.appendChild(uwL);
+      uh.appendChild(makeSchedToggle(u.schedule, 'up', 'res-up-sc'));
+      card.appendChild(uh);
+
+      var gBox = document.createElement('div'); gBox.className = 'res-groups';
+      var groups = u.groups || [];
+      for (var gi = 0; gi < groups.length; gi++) {
+        var g = groups[gi];
+        var gWrap = document.createElement('div'); gWrap.className = 'res-g' + (g.active ? '' : ' off');
+        gWrap.setAttribute('data-g', g.group);
+        var gh = document.createElement('div'); gh.className = 'res-g-h';
+        var gb = document.createElement('span'); gb.className = 'g'; gb.style.background = g.color || '#334155'; gb.textContent = g.group;
+        var gn = document.createElement('span'); gn.className = 'dim'; gn.textContent = (g.totalKeys ? g.activeKeys + '/' + g.totalKeys + ' 把生效' : '无 key') + (g.note ? ' · ' + g.note : '');
+        var gwL = document.createElement('label'); gwL.className = 'fld'; gwL.appendChild(document.createTextNode('组权重 '));
+        var gw = document.createElement('input'); gw.type = 'number'; gw.min = 0; gw.max = 1000; gw.step = 1; gw.className = 'res-gw'; gw.placeholder = '1'; gw.value = g.weight === null || g.weight === undefined ? '' : g.weight;
+        gwL.appendChild(gw);
+        var gsh = document.createElement('span'); gsh.className = 'gsh'; gsh.textContent = g.weight === 0 ? '0% · 暂停' : !g.active ? '0% · 未在时段' : g.share + '%';
+        gh.appendChild(gb); gh.appendChild(gn); gh.appendChild(gwL); gh.appendChild(gsh);
+        gh.appendChild(makeSchedToggle(g.schedule, 'grp', 'res-g-sc'));
+        gWrap.appendChild(gh);
+
+        var keys = g.keys || [];
+        if (keys.length) {
+          var kBox = document.createElement('div'); kBox.className = 'res-keys';
+          for (var ki = 0; ki < keys.length; ki++) {
+            var k = keys[ki];
+            var kr = document.createElement('div'); kr.className = 'res-k' + (k.active ? '' : ' off');
+            kr.setAttribute('data-ref', k.keyRef);
+            var kl = document.createElement('span'); kl.className = 'ks-lbl'; kl.textContent = k.label + (k.account ? ' · ' + k.account : '') + (k.relayGroup ? ' · ' + k.relayGroup : '');
+            var kst = document.createElement('span'); kst.className = 'ks-st' + (k.active ? ' ok' : ' bad'); kst.textContent = k.active ? '生效' : (k.weightOverride === 0 ? '权重 0' : '未生效');
+            var kwL = document.createElement('label'); kwL.className = 'fld'; kwL.appendChild(document.createTextNode('权重 '));
+            var kw = document.createElement('input'); kw.type = 'number'; kw.min = 0; kw.max = 1000; kw.step = 1; kw.className = 'res-kw'; kw.placeholder = k.poolWeight > 0 ? String(k.poolWeight) : '默认'; kw.value = k.weightOverride === null || k.weightOverride === undefined ? '' : k.weightOverride;
+            kwL.appendChild(kw);
+            kr.appendChild(kl); kr.appendChild(kst); kr.appendChild(kwL);
+            kr.appendChild(makeSchedToggle(k.schedule, 'key', 'res-k-sc'));
+            kBox.appendChild(kr);
+          }
+          gWrap.appendChild(kBox);
+        }
+        gBox.appendChild(gWrap);
+      }
+      card.appendChild(gBox);
+      box.appendChild(card);
     }
   }
   function makeWdBar(days) {
@@ -4050,6 +4197,13 @@ const PAGE_JS = String.raw`<script>
     }
     for (var i = 0; i < list.length; i++) box.appendChild(makeSwRow(list[i], i));
   }
+  function syncConcUi() {
+    var mode = el('s_conc_mode').value, isLeg = mode === 'legacy', ov = el('s_conc_overflow');
+    el('s_conc_boost').disabled = mode !== 'adaptive';
+    el('s_conc_wait').disabled = isLeg;
+    ov.disabled = isLeg;
+    el('s_conc_idle').disabled = isLeg || !ov.checked;
+  }
   function fill(s) {                                    // 设置对话框：按代理给的那一份（GET ?settings=1 的内容）填表
     set = s;
     el('s_refresh').value = s.refreshS; el('s_night').checked = !!s.night.enabled; el('s_from').value = s.night.from; el('s_to').value = s.night.to;
@@ -4063,14 +4217,13 @@ const PAGE_JS = String.raw`<script>
     el('s_conc_overflow').checked = !!(s.concurrent && s.concurrent.overflowFallback);
     el('s_conc_idle').value = s.concurrent && s.concurrent.overflowIdleMinutes != null ? s.concurrent.overflowIdleMinutes : 5;
     syncConcUi();
-    el('s_groups').innerHTML = s.groupsHtml || '';      // "各分组的负载"：代理那边拼好的几行（组徽章 · 几把 key · 权重输入框 · 占比）
-    fillKeySchedules(s.keySchedules);
+    fillResources(s.resources);
     fillScheduleSwitches(s.scheduleSwitches);
     el('s_json').value = JSON.stringify(s.routing, null, 2);
     var opts = el('s_model_opts');
     if (opts) {
       opts.innerHTML = '';
-      var seenOpt = {}, baseModels = ['kimi-k3.2-flash', 'glm-5.4', 'MiniMax-M3.1-Flash', 'glm-5.3-flash'].concat(Object.keys((s.routing && s.routing.fallbacks) || {}));
+      var seenOpt = {}, baseModels = ['kimi-k3.2-flash', 'glm-5.4', 'MiniMax-M3.1-Flash', 'glm-5.3-flash', 'deepseek-v4.1-flash'].concat(Object.keys((s.routing && s.routing.fallbacks) || {}).map(function (x) { return parseRefJs(x).model; }));
       for (var oi = 0; oi < baseModels.length; oi++) {
         var om = baseModels[oi];
         if (!om || seenOpt[om]) continue;
@@ -4082,6 +4235,7 @@ const PAGE_JS = String.raw`<script>
     fillFree(s.routing.go_free);
     el('s_nm').textContent = s.night.upstream ? s.night.model : '（没有配置名为 opencode 的模型上游，这条规则不生效）';
     el('s_nstat').textContent = !s.night.enabled || !s.night.upstream ? '' : s.night.active ? '现在就在生效时段内' : '现在不在生效时段内';
+    applySetTab(setTab);
     say(s.cli && s.cli.length ? '这几项被启动参数覆盖着，页面上改不了：' + s.cli.join('、') : '', '');
   }
   function loadSettings() {
@@ -4142,19 +4296,33 @@ const PAGE_JS = String.raw`<script>
       if (el('s_sw_list') && !el('s_sw_list').querySelector('.sw-row')) fillScheduleSwitches([]);
       return;
     }
-    var navBtn = e.target.closest('.set-nav button[data-section]');
-    if (navBtn) { var sec = el(navBtn.getAttribute('data-section')); if (sec) sec.scrollIntoView({ block: 'start' }); return; }
+    var navBtn = e.target.closest('.set-nav button[data-tab]');
+    if (navBtn) { applySetTab(navBtn.getAttribute('data-tab')); return; }
     if (e.target.closest('#s_fb_add')) {
       var box = el('s_fb_list'); if (!box) return;
-      if (!box.querySelector('.fbr')) box.innerHTML = '';
-      var row = makeFbRow('', ''); box.appendChild(row);
-      var si = row.querySelector('.fb-src'); if (si) si.focus();
+      if (!box.querySelector('.fbr2')) box.innerHTML = '';
+      var row = makeFbRow('', ['']); box.appendChild(row);
+      var si = row.querySelector('.fb-src-m'); if (si) si.focus();
+      return;
+    }
+    var addDst = e.target.closest('.fb-dst-add');
+    if (addDst) {
+      var tWrap = addDst.closest('.fb-targets');
+      if (tWrap) { var chip = makeFbDstChip(''); tWrap.insertBefore(chip, addDst); var mi = chip.querySelector('.fb-dst-m'); if (mi) mi.focus(); }
+      return;
+    }
+    var delChip = e.target.closest('.fb-chip-del');
+    if (delChip) {
+      var ch = delChip.closest('.fb-chip'), tw = delChip.closest('.fb-targets');
+      if (ch && tw && tw.querySelectorAll('.fb-chip').length > 1) ch.remove();
+      else if (ch) ch.querySelector('.fb-dst-m').value = '';
+      syncFallbacksToJson();
       return;
     }
     var del = e.target.closest('.fb-del');
     if (del) {
-      var r = del.closest('.fbr'); if (r) r.remove();
-      if (el('s_fb_list') && !el('s_fb_list').querySelector('.fbr')) fillFallbacks({});
+      var r = del.closest('.fbr2'); if (r) r.remove();
+      if (el('s_fb_list') && !el('s_fb_list').querySelector('.fbr2')) fillFallbacks({});
       syncFallbacksToJson();
       return;
     }
@@ -4170,15 +4338,15 @@ const PAGE_JS = String.raw`<script>
     var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
     if (t.id === 's_free' || t.id === 's_delta' || t.id === 's_interval' || t.id === 's_proxy_models') { editFree(t); return; }
     if (t.id === 's_conc_mode' || t.id === 's_conc_overflow') { syncConcUi(); return; }
-    if (t.classList.contains('ks-chk')) { var kRow = t.closest('.ks-row'); if (kRow) kRow.querySelector('.ks-ctrl').classList.toggle('dis', !t.checked); return; }
+    if (t.classList.contains('rc-chk')) { var rSc = t.closest('.rc-sched'); if (rSc) rSc.querySelector('.ks-ctrl').classList.toggle('dis', !t.checked); return; }
     if (t.classList.contains('sw-mode')) { var sRow = t.closest('.sw-row'); if (sRow) syncSwRowUi(sRow); return; }
     if (t.classList.contains('sw-en')) { var sRow2 = t.closest('.sw-row'); if (sRow2) sRow2.classList.toggle('off', !t.checked); return; }
-    if (t.closest('.fb-src,.fb-dst')) syncFallbacksToJson();
+    if (t.closest('.fb-src-p,.fb-src-m,.fb-dst-p,.fb-dst-m')) syncFallbacksToJson();
   });
   pane.addEventListener('input', function (e) {
     var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
-    if (t.closest('#s_groups input.gw')) { liveShares(); return; }
-    if (t.closest('.fb-src,.fb-dst')) { syncFallbacksToJson(); return; }
+    if (t.classList.contains('res-gw')) { liveShares(t.closest('.res-up')); return; }
+    if (t.closest('.fb-src-m,.fb-dst-m')) { syncFallbacksToJson(); return; }
     if (t.id === 's_json' && !syncingFb && set) {
       try {
         var draft = JSON.parse(t.value);
@@ -4194,16 +4362,33 @@ const PAGE_JS = String.raw`<script>
   });
   function saveSet() {
     if (!el('dsave') || el('dsave').disabled) return;
-    var routing, gw = {}, ins = el('s_groups') ? el('s_groups').querySelectorAll('input.gw') : [];
-    var ndInner = el('s_night_days') ? el('s_night_days').querySelector('.wd-bar') : null;
-    var keySchedules = {}, ksRows = el('s_key_scheds') ? el('s_key_scheds').querySelectorAll('.ks-row') : [];
-    for (var ki = 0; ki < ksRows.length; ki++) {
-      var kr = ksRows[ki], ref = kr.getAttribute('data-ref'), ken = kr.querySelector('.ks-chk').checked;
-      if (!ref || !ken) continue;
-      keySchedules[ref] = { enabled: true, days: readWdBar(kr.querySelector('.wd-bar')), from: kr.querySelector('.ks-from').value || '00:00', to: kr.querySelector('.ks-to').value || '23:59' };
+    var routing, ndInner = el('s_night_days') ? el('s_night_days').querySelector('.wd-bar') : null;
+    var resources = { upstreamWeights: {}, upstreamSchedules: {}, groupWeights: {}, extraGroupWeights: {}, groupSchedules: {}, keyWeights: {}, keySchedules: {} };
+    var upCards = el('s_resources') ? el('s_resources').querySelectorAll('.res-up') : [];
+    for (var ui = 0; ui < upCards.length; ui++) {
+      var card = upCards[ui], upId = card.getAttribute('data-up'), isPri = card.getAttribute('data-primary') === '1';
+      var uwRaw = card.querySelector('.res-uw').value.trim();
+      resources.upstreamWeights[upId] = uwRaw === '' ? null : Number(uwRaw);
+      var uSc = readSchedToggle(card.querySelector('.res-up-sc'));
+      if (uSc) resources.upstreamSchedules[upId] = uSc;
+      var gRows = card.querySelectorAll('.res-g');
+      for (var gi = 0; gi < gRows.length; gi++) {
+        var gr = gRows[gi], gId = gr.getAttribute('data-g'), gwRaw = gr.querySelector('.res-gw').value.trim();
+        if (isPri) resources.groupWeights[gId] = gwRaw === '' ? null : Number(gwRaw);
+        else if (gwRaw !== '') resources.extraGroupWeights[upId + ':' + gId] = Number(gwRaw);
+        var gSc = readSchedToggle(gr.querySelector('.res-g-sc'));
+        if (gSc) resources.groupSchedules[upId + ':' + gId] = gSc;
+        var kRows = gr.querySelectorAll('.res-k');
+        for (var ki = 0; ki < kRows.length; ki++) {
+          var kr = kRows[ki], ref = kr.getAttribute('data-ref'), kwRaw = kr.querySelector('.res-kw').value.trim();
+          if (ref && kwRaw !== '') resources.keyWeights[ref] = Number(kwRaw);
+          var kSc = readSchedToggle(kr.querySelector('.res-k-sc'));
+          if (ref && kSc) resources.keySchedules[ref] = kSc;
+        }
+      }
     }
     var scheduleSwitches = [], usedSwIds = {}, swRows = el('s_sw_list') ? el('s_sw_list').querySelectorAll('.sw-row') : [];
-    for (var ui = 0; ui < swRows.length; ui++) { var uid = swRows[ui].getAttribute('data-id'); if (uid) usedSwIds[uid] = 1; }
+    for (var ui2 = 0; ui2 < swRows.length; ui2++) { var uid = swRows[ui2].getAttribute('data-id'); if (uid) usedSwIds[uid] = 1; }
     var swSeq = 1;
     for (var wi = 0; wi < swRows.length; wi++) {
       var wr = swRows[wi], fms = (wr.querySelector('.sw-from-m').value || '').split(/[,，\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
@@ -4212,30 +4397,28 @@ const PAGE_JS = String.raw`<script>
       if (!sid) { while (usedSwIds['sw-' + swSeq]) swSeq++; sid = 'sw-' + swSeq; usedSwIds[sid] = 1; }
       scheduleSwitches.push({ id: sid, enabled: wr.querySelector('.sw-en').checked, from_models: fms, to_model: tms, effort: wr.querySelector('.sw-effort').value || '', days: readWdBar(wr.querySelector('.wd-bar')), from: wr.querySelector('.sw-from').value || '09:00', to: wr.querySelector('.sw-to').value || '11:59', switch_mode: wr.querySelector('.sw-mode').value || 'grace', idle_minutes: Number(wr.querySelector('.sw-idle').value || 0), max_wait_seconds: Number(wr.querySelector('.sw-wait').value || 300) });
     }
-    var body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59', days: readWdBar(ndInner) }, session: { force: el('s_force').checked }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value, keySchedules: keySchedules, scheduleSwitches: scheduleSwitches };
-    for (var gi = 0; gi < ins.length; gi++) gw[ins[gi].getAttribute('data-g')] = ins[gi].value === '' ? null : Number(ins[gi].value);   // 各分组的权重：0 = 暂停该组；留空发 null（= 不单设，按 1 算）
-    body.groups = { weights: gw };
+    var body = { refreshS: Number(el('s_refresh').value), night: { enabled: el('s_night').checked, from: el('s_from').value || '23:00', to: el('s_to').value || '08:59', days: readWdBar(ndInner) }, session: { force: el('s_force').checked }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value, resources: resources, scheduleSwitches: scheduleSwitches };
     say('');
-    try { routing = JSON.parse(el('s_json').value); } catch (e) { say('没有保存：路由配置不是合法的 JSON：' + e.message, 'bad'); el('s_json').focus(); return; }
-    if (!routing || typeof routing !== 'object' || Array.isArray(routing)) { say('路由配置要是一个 JSON 对象（{ … }）', 'bad'); el('s_json').focus(); return; }
+    try { routing = JSON.parse(el('s_json').value); } catch (e) { say('没有保存：路由配置不是合法的 JSON：' + e.message, 'bad'); applySetTab('adv'); el('s_json').focus(); return; }
+    if (!routing || typeof routing !== 'object' || Array.isArray(routing)) { say('路由配置要是一个 JSON 对象（{ … }）', 'bad'); applySetTab('adv'); el('s_json').focus(); return; }
     body.routing = routing;
     el('dsave').disabled = true;
     post('?settings=1', body)
       .then(function (j) { var re = j.restart && j.restart.length; el('dsave').disabled = false; fill(j.settings); say(j.changed && j.changed.length ? '已保存：' + j.changed.join('、') + (re ? '（' + j.restart.join('、') + ' 要重启代理才生效）' : '') : '没有要改的', re ? '' : 'ok'); load(); })
       .catch(function (e) { el('dsave').disabled = false; say('没有保存：' + e.message, 'bad'); });
   }
-  function liveShares() {
-    var box = el('s_groups'); if (!box) return;
-    var rows = box.querySelectorAll('.gr'), tot = 0, effs = [];
+  function liveShares(upCard) {
+    var box = upCard || el('s_resources'); if (!box) return;
+    var rows = box.querySelectorAll('.res-g'), tot = 0, effs = [];
     for (var i = 0; i < rows.length; i++) {
-      var inp = rows[i].querySelector('input.gw'), raw = inp ? inp.value.trim() : '', v = raw === '' ? 1 : Number(raw);
+      var inp = rows[i].querySelector('.res-gw'), raw = inp ? inp.value.trim() : '', v = raw === '' ? 1 : Number(raw);
       var eff = Number.isFinite(v) && v >= 0 ? v : 0;
       effs.push({ row: rows[i], eff: eff, zero: raw !== '' && eff === 0 }); tot += eff;
     }
     for (var k = 0; k < effs.length; k++) {
       var sh = tot ? Math.round(1000 * effs[k].eff / tot) / 10 : 0, sp = effs[k].row.querySelector('.gsh');
       if (sp) sp.textContent = effs[k].zero ? '0% · 暂停' : sh + '%';
-      effs[k].row.classList.toggle('offg', effs[k].zero);
+      effs[k].row.classList.toggle('off', effs[k].zero);
     }
   }
   if (bref) bref.addEventListener('click', function () { pane.classList.add('loading'); load(); toast('已刷新'); });
@@ -4444,10 +4627,12 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .set-nav{display:flex;gap:4px;flex:0 1 auto}
 .set-nav button{padding:4px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card2);color:var(--fg);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
 .set-nav button:hover,.set-nav button:focus-visible{color:var(--accent);border-color:var(--accent);background:#183538}
+.set-nav button.on{background:#183538;border-color:var(--accent);color:var(--accent);font-weight:600}
 .set-tip{color:var(--dim);font-size:11px;margin-left:auto}
-.set-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start}
+.set-panes{display:block;min-width:0}
+.set-pane[hidden]{display:none}
 .set-card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-width:0}
-.set-card h3{font-size:13px;color:var(--accent);margin:0 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line);scroll-margin-top:46px}
+.set-card h3{font-size:13px;color:var(--accent);margin:0 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line)}
 .set-page .ds{padding:8px 0;border-bottom:1px solid var(--line);min-width:0}.set-page .ds:last-child{border-bottom:0;padding-bottom:2px}
 .set-page h4{margin:0 0 5px;font-size:12px;font-weight:600;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
 .set-page p{margin:3px 0 4px;line-height:1.45}
@@ -4457,21 +4642,34 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .set-page input[type=number]{width:68px;text-align:right}.set-page input[type=time]{padding:2px 5px}
 .set-page input:focus,.set-page select:focus{outline:none;border-color:var(--accent)}.set-page input[type=checkbox]{accent-color:var(--accent);margin:0 4px 0 0;padding:0;width:14px;height:14px;flex:none}
 .chk{display:inline-flex;align-items:center;font-weight:400;color:var(--fg);cursor:pointer}
-.grp{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:6px 8px;margin:4px 0 6px}
-.grp .gr{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;padding:5px 8px;background:var(--card2);border:1px solid var(--line);border-radius:7px;white-space:nowrap}
-.grp .gr .dim{overflow:hidden;text-overflow:ellipsis;min-width:0}
-.grp .gr.offg{opacity:.72;border-style:dashed}.grp .gr .fld{margin:0}.grp .gr .gw{width:56px}.gsh{color:var(--dim);min-width:44px;text-align:right;font-size:11px}
+.res-list{display:grid;gap:8px;margin-top:4px}
+.res-up{border:1px solid var(--line2);border-radius:8px;background:var(--card2);padding:7px 10px;display:grid;gap:6px}
+.res-up.off,.res-g.off,.res-k.off{opacity:.72;border-style:dashed}
+.res-up-h,.res-g-h,.res-k{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
+.res-groups{display:grid;gap:6px;padding-left:10px;border-left:2px solid var(--line)}
+.res-g{border:1px solid var(--line);border-radius:7px;background:var(--bg);padding:6px 8px;display:grid;gap:5px}
+.res-keys{display:grid;gap:4px;padding-left:10px;border-left:2px solid var(--line)}
+.res-k{padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card2)}
+.rc-sched{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px 8px}
+.rc-sched .ks-ctrl.dis{display:none}
+.res-uw,.res-gw,.res-kw{width:56px}
+.gsh{color:var(--dim);min-width:52px;text-align:right;font-size:11px}
 .fbl{display:grid;gap:6px;margin:4px 0 6px;min-width:0;max-width:100%}
-.fbr{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1.25fr) auto;align-items:center;gap:6px;min-width:0;max-width:100%}
-.fbr input{min-width:0;width:100%}.fb-ar{color:var(--dim);font-weight:600}
+.fbr2{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:6px;padding:6px 8px;background:var(--card2);border:1px solid var(--line);border-radius:7px}
+.fb-side{display:inline-flex;align-items:center;gap:4px}
+.fb-targets{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.fb-chip{display:inline-flex;align-items:center;gap:3px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:2px 4px}
+.fb-chip select,.fb-side select{font-size:11px;padding:2px 4px}
+.fb-src-m,.fb-dst-m{width:140px}
+.fb-chip-del{background:none;border:0;color:var(--dim);cursor:pointer;padding:0 3px;font-size:13px;line-height:1}.fb-chip-del:hover{color:var(--er)}
+.fb-ar{color:var(--dim);font-weight:600}
 .wd-bar{display:inline-flex;gap:3px;flex-wrap:wrap;align-items:center}
 .wd-btn{padding:1px 7px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--dim);font:inherit;font-size:11px;line-height:18px;cursor:pointer}
 .wd-btn:hover{border-color:var(--dim);color:var(--fg)}.wd-btn.on{background:#183538;border-color:var(--accent);color:var(--accent);font-weight:600}
-.ksl,.swl{display:grid;gap:6px;margin:4px 0 6px}
-.ks-row,.sw-row{display:grid;gap:5px;padding:6px 9px;background:var(--card2);border:1px solid var(--line);border-radius:7px}
-.ks-row.off,.sw-row.off{opacity:.72;border-style:dashed}
-.ks-top,.ks-ctrl,.sw-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
-.ks-ctrl.dis{opacity:.42;pointer-events:none}
+.swl{display:grid;gap:6px;margin:4px 0 6px}
+.sw-row{display:grid;gap:5px;padding:6px 9px;background:var(--card2);border:1px solid var(--line);border-radius:7px}
+.sw-row.off{opacity:.72;border-style:dashed}
+.ks-ctrl,.sw-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
 .ks-g,.ks-lbl{font-size:11px;color:var(--dim)}.ks-st{font-size:11px;margin-left:auto}.ks-st.ok{color:var(--accent)}.ks-st.bad{color:var(--er)}
 .ks-en{margin-left:6px;font-size:11px}
 .sw-from-m,.sw-to-m{flex:1 1 130px;min-width:110px}
@@ -4683,13 +4881,63 @@ function keySchedulesList(now = Date.now()) {
   }
   return out;
 }
+function resourcesTree(now = Date.now()) {
+  const out = [];
+  for (const d of upstreams) {
+    const pool = d.pool;
+    if (!pool) continue;
+    const uSc = pool.UPSTREAM_SCHEDULE;
+    const gList = pool.groupsInfo(now).list;
+    const groups = gList.map(g => {
+      const gSc = pool.groupScheduleOf(g.group);
+      const keys = pool.KEYS.map((k, i) => {
+        if (k.group !== g.group) return null;
+        const sc = pool.keyScheduleOf(k);
+        return {
+          keyRef: d.name + ':' + k.id,
+          id: k.id,
+          label: k.label,
+          account: k.account || '',
+          relayGroup: pool.relayGroupOf(k, i) || '',
+          poolWeight: k.weight,
+          weightOverride: pool.KEY_WEIGHTS.has(k.id) ? pool.KEY_WEIGHTS.get(k.id) : null,
+          active: pool.isKeyActive(k, now),
+          schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : null,
+        };
+      }).filter(Boolean);
+      return {
+        group: g.group,
+        note: g.note || '',
+        color: groupColor(scoped(d.name, g.group)),
+        weight: g.weight,
+        share: g.share,
+        active: g.active && !(g.keys > 0 && g.activeKeys === 0),
+        activeKeys: g.activeKeys,
+        totalKeys: g.keys,
+        schedule: gSc ? { enabled: gSc.enabled, days: gSc.days, from: gSc.from, to: gSc.to } : null,
+        keys,
+      };
+    });
+    out.push({
+      upstream: d.name,
+      label: upstreamName(d.name),
+      isPrimary: d === primary,
+      hasPoolFile: !!d.spec?.key_pool_file,
+      weight: hasOwn(SNAP.upstreamWeights || {}, d.name) ? SNAP.upstreamWeights[d.name] : null,
+      active: pool.isUpstreamActive(now),
+      schedule: uSc ? { enabled: uSc.enabled, days: uSc.days, from: uSc.from, to: uSc.to } : null,
+      groups,
+    });
+  }
+  return out;
+}
 function settingsInfo() {                                 // 设置对话框里的那一份数据（GET ?settings=1；保存以后回的也是这一份）：前几块取内存里正在用的值，"路由配置"取配置文件里现在写的
   let c = {};
   try { c = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch { /* 文件正被替换、或者写坏了：路由那一块先按空的显示，保存的时候会再读一次 */ }
   c = isObj(c) ? c : {};
   const routing = {};
   for (const k of ROUTING_KEYS) if (hasOwn(c, k)) routing[k] = c[k];
-  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), scheduleSwitches: SNAP.scheduleSwitches || [], routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
+  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), resources: resourcesTree(), providers: upstreams.map(d => ({ id: d.name, label: upstreamName(d.name) })), scheduleSwitches: SNAP.scheduleSwitches || [], routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
 }
 // New API 各分组的负载 = key 池文件（keys.json）里的 group_weights（组间分流比例）。对话框里按组填；保存时只改写文件里的这一项，key 本身不碰、也永远不会出现在接口和页面里
 function groupInfo() { return primary.pool.groupsInfo(); }   // key 池里现在有哪些组：各几把 key、组间权重（没配的按 1 算）、按权重占总流量多少。顺序同"分组负载"tab：先列配了权重的，再列其余的
@@ -4746,6 +4994,50 @@ async function saveSettingsNow(p) {
     for (const [k, v] of Object.entries(validated)) if (v.enabled) cleaned[k] = v;
     put('key_schedules', Object.keys(cleaned).length ? cleaned : null);
   }
+  let weights = null;                                     // New API 各分组的组间权重（写进 key 池文件，见 saveGroupWeights）
+  if (p.resources !== undefined) {
+    if (!isObj(p.resources)) throw Error('resources 要是一个 JSON 对象');
+    const r = p.resources;
+    if (r.upstreamWeights !== undefined) {
+      if (!isObj(r.upstreamWeights)) throw Error('resources.upstreamWeights 要是一个对象');
+      const cleaned = {};
+      for (const [k, v] of Object.entries(r.upstreamWeights)) if (v !== null && v !== undefined) cleaned[k] = v;
+      const val = validateUpstreamWeights(cleaned);
+      put('upstream_weights', Object.keys(val).length ? val : null);
+    }
+    if (r.upstreamSchedules !== undefined) {
+      const val = validateUpstreamSchedules(r.upstreamSchedules), cleaned = {};
+      for (const [k, v] of Object.entries(val)) if (v.enabled) cleaned[k] = v;
+      put('upstream_schedules', Object.keys(cleaned).length ? cleaned : null);
+    }
+    if (r.extraGroupWeights !== undefined) {
+      if (!isObj(r.extraGroupWeights)) throw Error('resources.extraGroupWeights 要是一个对象');
+      const cleaned = {};
+      for (const [k, v] of Object.entries(r.extraGroupWeights)) if (v !== null && v !== undefined) cleaned[k] = v;
+      const val = validateExtraGroupWeights(cleaned);
+      put('extra_group_weights', Object.keys(val).length ? val : null);
+    }
+    if (r.groupSchedules !== undefined) {
+      const val = validateGroupSchedules(r.groupSchedules), cleaned = {};
+      for (const [k, v] of Object.entries(val)) if (v.enabled) cleaned[k] = v;
+      put('group_schedules', Object.keys(cleaned).length ? cleaned : null);
+    }
+    if (r.keyWeights !== undefined) {
+      if (!isObj(r.keyWeights)) throw Error('resources.keyWeights 要是一个对象');
+      const cleaned = {};
+      for (const [k, v] of Object.entries(r.keyWeights)) if (v !== null && v !== undefined) cleaned[k] = v;
+      const val = validateKeyWeights(cleaned);
+      put('key_weights', Object.keys(val).length ? val : null);
+    }
+    if (r.keySchedules !== undefined) {
+      const val = validateKeySchedules(r.keySchedules), cleaned = {};
+      for (const [k, v] of Object.entries(val)) if (v.enabled) cleaned[k] = v;
+      put('key_schedules', Object.keys(cleaned).length ? cleaned : null);
+    }
+    if (r.groupWeights !== undefined && isObj(r.groupWeights) && Object.keys(r.groupWeights).length && primary.spec?.key_pool_file) {
+      p.groups = { weights: r.groupWeights };
+    }
+  }
   if (p.scheduleSwitches !== undefined) {
     const validated = validateScheduleSwitches(p.scheduleSwitches);
     put('schedule_switches', validated.length ? validated : null);
@@ -4784,7 +5076,6 @@ async function saveSettingsNow(p) {
       put('concurrent_overflow_idle_minutes', p.concurrent.overflowIdleMinutes);
     }
   }
-  let weights = null;                                     // New API 各分组的组间权重（写进 key 池文件，见 saveGroupWeights）：{ 组: 权重 }，0 = 暂停该组（0% 流量），null = 删掉（按 1 算）
   if (p.groups !== undefined) {
     const known = groupInfo().list.map(g => g.group), off = primary.pool.disabled;
     if (!isObj(p.groups) || !isObj(p.groups.weights)) throw Error('groups 要是一个对象：{ "weights": { "a": 2, "b": 4 } }');

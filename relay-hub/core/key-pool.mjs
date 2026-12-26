@@ -46,7 +46,9 @@ export class KeyPool {
   constructor({ providerId, isPrimary, now = () => Date.now(), log = () => {}, hot, chainOf = () => [], keyInfoOf = () => null, models = null }) {
     this.providerId = providerId; this.isPrimary = isPrimary; this.now = now; this.log = log; this.hot = hot; this.chainOf = chainOf; this.keyInfoOf = keyInfoOf;
     this.specModels = models;
-    this.KEYS = []; this.ids = new Map(); this.GROUP_WEIGHTS = Object.create(null); this.GROUP_NOTES = Object.create(null); this.KEY_SCHEDULES = new Map(); this.allow = []; this.disabled = [];
+    this.KEYS = []; this.ids = new Map(); this.GROUP_WEIGHTS = Object.create(null); this.GROUP_NOTES = Object.create(null);
+    this.UPSTREAM_WEIGHT = 1; this.UPSTREAM_SCHEDULE = null; this.GROUP_SCHEDULES = new Map(); this.EXTRA_GROUP_WEIGHTS = new Map(); this.KEY_WEIGHTS = new Map(); this.KEY_SCHEDULES = new Map();
+    this.allow = []; this.disabled = [];
     this.keyCool = new Map(); this.pairCool = new Map(); this.pair503 = new Set(); this.quota = new Map(); this.hard = new Map();
     this.probeAt = new Map(); this.probing = new Set(); this.skipLogAt = new Map(); this.knownSources = new Set();
     this.level503 = new Map(); this.levelCool = new Map(); this.relayGroups = new Map(); this.relayGroupAt = new Map(); this.lastErr = new Map();
@@ -93,6 +95,11 @@ export class KeyPool {
     for (const [i, q] of old.quota) { const n = ni(i); if (n >= 0) this.quota.set(n, q); }
     for (const [i, q] of old.KEYS.entries()) { const n = ni(i); if (n >= 0) { this.KEYS[n].quota = q.quota; if (old.relayGroups.has(i)) { this.relayGroups.set(n, old.relayGroups.get(i)); this.relayGroupAt.set(n, old.relayGroupAt.get(i) || 0); } } }
     for (const m of ['probeAt', 'skipLogAt', 'level503', 'levelCool', 'lastErr']) for (const [k, v] of old[m]) this[m].set(k, v);
+    if (old.UPSTREAM_WEIGHT !== undefined) this.UPSTREAM_WEIGHT = old.UPSTREAM_WEIGHT;
+    if (old.UPSTREAM_SCHEDULE !== undefined) this.UPSTREAM_SCHEDULE = old.UPSTREAM_SCHEDULE;
+    if (old.GROUP_SCHEDULES) for (const [g, sc] of old.GROUP_SCHEDULES) this.GROUP_SCHEDULES.set(g, sc);
+    if (old.EXTRA_GROUP_WEIGHTS) for (const [g, w] of old.EXTRA_GROUP_WEIGHTS) this.EXTRA_GROUP_WEIGHTS.set(g, w);
+    if (old.KEY_WEIGHTS) for (const [id, w] of old.KEY_WEIGHTS) this.KEY_WEIGHTS.set(id, w);
     if (old.KEY_SCHEDULES) for (const [id, sc] of old.KEY_SCHEDULES) this.KEY_SCHEDULES.set(id, sc);
     for (const s of old.knownSources) this.knownSources.add(s);
     return this;
@@ -108,7 +115,27 @@ export class KeyPool {
     for (const m of ['probeAt', 'level503', 'levelCool', 'lastErr']) for (const k of [...this[m].keys()]) if (!keep(modelOf(k))) this[m].delete(k);   // 这些键是"源模型|模型"或"模型"，取最后一段比
     for (const k of [...this.knownSources]) if (!keep(k)) this.knownSources.delete(k);
   }
-  // ---- 按 key 生效时间（未生效等效权重 0）----
+  // ---- 三层资源控制：Upstream → Group → Key（权重 + 生效时间；0 或未在生效时段 = 等效权重 0）----
+  setResourceControls({ upstreamWeight, upstreamSchedule, extraGroupWeights, groupSchedules, keyWeights, keySchedules } = {}) {
+    const w = Number(upstreamWeight);
+    this.UPSTREAM_WEIGHT = upstreamWeight !== undefined && upstreamWeight !== null && Number.isFinite(w) && w >= 0 ? w : 1;
+    try { this.UPSTREAM_SCHEDULE = upstreamSchedule ? compileKeySchedule(upstreamSchedule, `upstream_schedules.${this.providerId}`) : null; } catch { this.UPSTREAM_SCHEDULE = null; }
+    const prefix = this.providerId + ':';
+    const copyScoped = (src, target, mapper) => {
+      target.clear();
+      if (!src) return;
+      const entries = src instanceof Map ? src.entries() : Object.entries(src);
+      for (const [rawKey, rawVal] of entries) {
+        if (!rawKey.startsWith(prefix)) continue;
+        const local = rawKey.slice(prefix.length);
+        try { const v = mapper(rawVal, rawKey); if (v !== undefined) target.set(local, v); } catch { /* ignore invalid entry; caller validates */ }
+      }
+    };
+    copyScoped(extraGroupWeights, this.EXTRA_GROUP_WEIGHTS, v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : undefined; });
+    copyScoped(groupSchedules, this.GROUP_SCHEDULES, (v, k) => (v && typeof v === 'object' ? compileKeySchedule(v, `group_schedules.${k}`) : undefined));
+    copyScoped(keyWeights, this.KEY_WEIGHTS, v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : undefined; });
+    this.setKeySchedules(keySchedules);
+  }
   setKeySchedules(mapOrObj) {
     this.KEY_SCHEDULES.clear();
     if (!mapOrObj) return;
@@ -123,9 +150,26 @@ export class KeyPool {
       try { this.KEY_SCHEDULES.set(id, compileKeySchedule(rawVal, `key_schedules.${rawKey}`)); } catch { /* ignore invalid entry; caller validates */ }
     }
   }
+  isUpstreamActive(now = this.now()) {
+    if (this.UPSTREAM_WEIGHT <= 0) return false;
+    const sc = this.UPSTREAM_SCHEDULE;
+    return !sc || !sc.enabled || inScheduledWindow(sc.window, sc.days, now);
+  }
+  groupScheduleOf(g) { return this.GROUP_SCHEDULES.get(g) || null; }
+  isGroupActive(g, now = this.now()) {
+    if (!this.isUpstreamActive(now)) return false;
+    if (this.groupWeight(g) <= 0) return false;
+    const sc = this.GROUP_SCHEDULES.get(g);
+    return !sc || !sc.enabled || inScheduledWindow(sc.window, sc.days, now);
+  }
+  effectiveKeyWeight(k) {
+    if (!k) return 0;
+    return this.KEY_WEIGHTS.has(k.id) ? this.KEY_WEIGHTS.get(k.id) : k.weight;
+  }
   keyScheduleOf(k) { return k ? (this.KEY_SCHEDULES.get(k.id) || k.schedule || null) : null; }
   isKeyActive(k, now = this.now()) {
-    if (!k) return false;
+    if (!k || !this.isGroupActive(k.group, now)) return false;
+    if (this.KEY_WEIGHTS.has(k.id) && this.KEY_WEIGHTS.get(k.id) <= 0) return false;
     const sc = this.keyScheduleOf(k);
     if (!sc || !sc.enabled) return true;
     return inScheduledWindow(sc.window, sc.days, now);
@@ -136,7 +180,10 @@ export class KeyPool {
   // "级"的键（lv）：整级因 503 下线、回探节奏这些状态按"源模型|这一级的模型"记，和 16h 的 levelKey(src, level) 同义 ——
   // glm-5.4 作为 minimax-m4 的兜底那一级被 503 了，不影响直接请求 glm-5.4 的那一级（它自己再试一次、各自回探）
   level503Down(lv, now) { return now < (this.levelCool.get(lv) || 0); }
-  groupWeight(g) { return Object.prototype.hasOwnProperty.call(this.GROUP_WEIGHTS, g) ? this.GROUP_WEIGHTS[g] : 1; }
+  groupWeight(g) {
+    if (this.EXTRA_GROUP_WEIGHTS.has(g)) return this.EXTRA_GROUP_WEIGHTS.get(g);
+    return Object.prototype.hasOwnProperty.call(this.GROUP_WEIGHTS, g) ? this.GROUP_WEIGHTS[g] : 1;
+  }
   // 这个模型此刻可用的候选。不由池子接管的请求只有"客户端自己的 key"这一个（虚拟 key NO_KEY）
   // skip = 这个请求不再选的 key 的稳定 ID（发送前发现已经不可用 / 被删掉的，2026-12-17f）：给了就不在候选里。正常选 key、额度错误后的 key 轮换用的候选都从这里出
   candidates(model, pooled, now = this.now(), lv = model, skip = null, only = null) {
@@ -174,7 +221,7 @@ export class KeyPool {
   pickSticky(group, members, now) {
     const h = this.hold.get(group), holdMs = this.hot().KEY_HOLD_MS, K = this.KEYS;
     if (h && now - h.at < holdMs && members.includes(h.i)) return h.i;   // 还没用满、而且它这次可用 → 继续用它
-    const weighted = members.filter(i => K[i].weight > 0), list = weighted.length ? weighted : members;
+    const weighted = members.filter(i => this.effectiveKeyWeight(K[i]) > 0), list = weighted.length ? weighted : members;
     const i = list[h ? (list.indexOf(h.i) + 1) % list.length : 0];       // h.i 不在 list 里（被熔断了）→ indexOf 是 -1 → 取第一个
     this.hold.set(group, { i, at: now, id: K[i].id });
     if (h) this.log(h.i === i ? `组 ${group}：key ${K[i].label} 只有它可用，继续用，重新计时 ${holdMs / 1000} 秒` : `组 ${group}：${members.includes(h.i) ? `key ${K[h.i].label} 用满 ${Math.round((now - h.at) / 1000)} 秒` : `key ${K[h.i].label} 不可用了`}，换到 ${K[i].label}，至少用 ${holdMs / 1000} 秒`);
@@ -186,9 +233,9 @@ export class KeyPool {
     const K = this.KEYS;
     if (this.hot().KEY_PICK === 'sticky') return this.pickSticky(K[members[0]].group, members, now);
     if (members.length === 1) return members[0];
-    const weighted = members.filter(i => K[i].weight > 0);
+    const weighted = members.filter(i => this.effectiveKeyWeight(K[i]) > 0);
     if (!weighted.length) { const g = K[members[0]].group, n = this.rr.get(g) || 0; this.rr.set(g, n + 1); return members[n % members.length]; }
-    return this.smoothStep(this.cur, weighted, i => K[i].weight);
+    return this.smoothStep(this.cur, weighted, i => this.effectiveKeyWeight(K[i]));
   }
   // 两级选择：先在"这个模型还有可用 key 的组"之间按组权重平滑加权轮询（如 a:b = 7:3），再在选中的组里选 key。
   // 某个组的 key 对这个模型都不可用时，这个组自动退出选择，流量全部落到其它组；恢复后按权重重新分回来。
@@ -212,9 +259,9 @@ export class KeyPool {
     const g = groups.size === 1 ? groups.keys().next().value : this.smoothStep(this.gcur, [...groups.keys()], n => this.groupWeight(n));
     const members = groups.get(g), K = this.KEYS;
     if (members.length === 1) return members[0];
-    const weighted = members.filter(i => K[i].weight > 0);
+    const weighted = members.filter(i => this.effectiveKeyWeight(K[i]) > 0);
     if (!weighted.length) { const n = this.rr.get(g) || 0; this.rr.set(g, n + 1); return members[n % members.length]; }
-    return this.smoothStep(this.cur, weighted, i => K[i].weight);
+    return this.smoothStep(this.cur, weighted, i => this.effectiveKeyWeight(K[i]));
   }
   // 给一个请求选 key。
   //   session-sticky：会话绑定的那把 key 还在候选里就用它（正常情况下固定 provider / 组 / key，不因为过了 300 秒就换）；否则按组权重分配一把新的。
@@ -290,8 +337,10 @@ export class KeyPool {
   keysOpenNow(now = this.now()) {
     return this.KEYS.map((k, i) => {
       const t = this.keyCool.get(i) || 0, info = this.isPrimary ? this.keyInfoOf(k.key) : null;   // relayGroup / models / infoAt：这个 key 在中转那边的分组、能用的模型清单、是什么时候问到的
-      const sc = this.keyScheduleOf(k), activeNow = this.isKeyActive(k, now);
-      return { id: k.id, upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: k.weight > 0 ? k.weight : 'unweighted', scheduledActive: activeNow, schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : null, state: !activeNow ? 'inactive (schedule)' : t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active' };
+      const sc = this.keyScheduleOf(k), wOver = this.KEY_WEIGHTS.has(k.id) ? this.KEY_WEIGHTS.get(k.id) : null;
+      const effW = this.effectiveKeyWeight(k), activeNow = this.isKeyActive(k, now);
+      const state = !this.isUpstreamActive(now) ? 'inactive (upstream)' : !this.isGroupActive(k.group, now) ? 'inactive (group)' : wOver === 0 ? 'paused (weight 0)' : !activeNow ? 'inactive (schedule)' : t > now ? `cooling ${Math.ceil((t - now) / 60e3)}min` : 'active';
+      return { id: k.id, upstream: this.providerId, label: k.label, group: k.group, account: k.account || undefined, relayGroup: this.relayGroupOf(k, i), models: info ? info.models : this.specModels, infoAt: info ? new Date(info.at).toISOString() : null, weight: effW > 0 ? effW : 'unweighted', effectiveWeight: effW, weightOverride: wOver, scheduledActive: activeNow, schedule: sc ? { enabled: sc.enabled, days: sc.days, from: sc.from, to: sc.to } : null, state };
     });
   }
   // 某个源模型此刻的走法：哪些级因为在熔断被跳过、实际在用哪个、最早什么时候恢复、哪些是因 503 整级不请求（健康检查的 fallbackOpen、页面模型状态用）
@@ -323,15 +372,22 @@ export class KeyPool {
   setWeights(w) { for (const g of Object.keys(this.GROUP_WEIGHTS)) delete this.GROUP_WEIGHTS[g]; for (const [g, n] of Object.entries(w || {})) { const v = Number(n); if (Number.isFinite(v) && v >= 0) this.GROUP_WEIGHTS[String(g).trim()] = v; } }   // 改组间权重（设置对话框）：0 = 暂停该组（0% 流量）；没写 = 按 1 算。只换权重 —— 熔断、sticky 盯住的 key、连接池都不动
   groupsInfo(now = this.now()) {                                           // key 池里现在有哪些组：各几把 key、组间权重（null = 没配，按 1 算；0 = 暂停，0% 流量）、按权重占总流量多少
     const list = new Map();
-    for (const g of Object.keys(this.GROUP_WEIGHTS)) list.set(g, { group: g, weight: this.GROUP_WEIGHTS[g], keys: 0, activeKeys: 0, scheduledOff: false, note: this.GROUP_NOTES[g] || '' });
+    const putGroup = g => {
+      if (!list.has(g)) {
+        const w = this.EXTRA_GROUP_WEIGHTS.has(g) ? this.EXTRA_GROUP_WEIGHTS.get(g) : (Object.prototype.hasOwnProperty.call(this.GROUP_WEIGHTS, g) ? this.GROUP_WEIGHTS[g] : null);
+        list.set(g, { group: g, weight: w, keys: 0, activeKeys: 0, scheduledOff: false, active: this.isGroupActive(g, now), note: this.GROUP_NOTES[g] || '' });
+      }
+      return list.get(g);
+    };
+    for (const g of Object.keys(this.GROUP_WEIGHTS)) putGroup(g);
+    for (const g of this.EXTRA_GROUP_WEIGHTS.keys()) putGroup(g);
     for (const k of this.KEYS) {
-      if (!list.has(k.group)) list.set(k.group, { group: k.group, weight: null, keys: 0, activeKeys: 0, scheduledOff: false, note: this.GROUP_NOTES[k.group] || '' });
-      const row = list.get(k.group);
+      const row = putGroup(k.group);
       row.keys++;
       if (this.isKeyActive(k, now)) row.activeKeys++;
     }
     const eff = g => {
-      if (g.keys > 0 && g.activeKeys === 0) { g.scheduledOff = true; return 0; }
+      if (!g.active || (g.keys > 0 && g.activeKeys === 0)) { g.scheduledOff = g.weight !== 0; return 0; }
       return g.weight === null ? 1 : g.weight;
     };
     const out = [...list.values()], total = out.reduce((n, g) => n + eff(g), 0);

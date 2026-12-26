@@ -23,6 +23,16 @@ export function normalizeDays(raw, where = 'days') {
 // ---- 模型名与时间 ----
 // 模型名归一：小写、去掉 [1m] 之类后缀。选路、统计、规则都用归一名字；写进请求体用原文（上游那边的写法区分大小写、后缀有意义）。
 export const canon = m => String(m ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
+export function parseModelRef(raw) {
+  const s = String(raw ?? '').trim();
+  const at = s.lastIndexOf('@');
+  if (at > 0 && at < s.length - 1) {
+    const left = s.slice(0, at).trim(), right = s.slice(at + 1).trim();
+    return { model: canon(left), rawModel: left, provider: right };
+  }
+  return { model: canon(s), rawModel: s, provider: '' };
+}
+export const formatModelRef = (model, provider) => (provider ? `${model}@${provider}` : String(model ?? ''));
 export const FORCE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];   // 会话强制思考级别（output_config.effort）允许的值（2026-12-25c 扩至 5 档，含 xhigh）
 export function normalizeEfforts(list) {
   if (!Array.isArray(list)) return null;
@@ -207,11 +217,11 @@ export class ModelRegistry {
   }
   // 一个可以发往上游的目标：逻辑模型 + provider + 上游那边的写法（wire）。专用上游按它配置里的原文；主站上"客户端要的那个模型"照客户端的原文写
   // （glm-5.4[1m] 这种后缀是客户端这边的窗口标记，原样带回上游），别的模型（兜底链上的）用自己的归一名字
-  target(model, providerId, requestedRaw = '') {
+  target(model, providerId, requestedRaw = '', explicit = false) {
     const m = canon(model), p = this.providers.get(providerId);
     if (!m || !p) return null;
     const spec = p.spec || {}, wm = spec.wire_models || {};
-    const wire = wm[m] || (requestedRaw && canon(requestedRaw) === m ? requestedRaw : p.primary ? m : (spec.models || []).find(x => canon(x) === m));
+    const wire = wm[m] || (requestedRaw && canon(requestedRaw) === m ? requestedRaw : p.primary ? m : (spec.models || []).find(x => canon(x) === m)) || (explicit ? m : '');
     return wire ? { logicalModel: m, providerId, wireModel: String(wire), adapterId: spec.adapter_id || 'anthropic', caps: this.caps(m, providerId) } : null;
   }
 }
@@ -598,7 +608,7 @@ export class ModelRouter {
   evaluate(ctx, h) {
     const snap = this.snapshot, now = ctx.now, reg = this.registry, force = ctx.force || null;
     const d = { generation: snap.generation, matchedRuleIds: [], constraintRuleIds: [], intentRuleId: '', reason: '', requested: ctx.requested, requestedRaw: ctx.requestedRaw || '', policy: snap.policy,
-      intentModel: ctx.requested, intentEffort: '', currentModel: ctx.requested, orderedModels: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
+      intentModel: ctx.requested, intentEffort: '', currentModel: ctx.requested, orderedModels: [], orderedTargets: [], fallbacks: [], allowedProviders: null, grace: null, pendingSwitch: null, deadline: 0,
       night: 0, nightApplied: false, nightKept: false, forced: force ? force.model : '', recordRequested: ctx.requested, crossModel: false, restore: false,
       restorePending: false, restoreTarget: null, nightRestore: null,
       needHistory: false, history: h || null, midLoop: false, intentSwitchMode: 'prefer-safe', forcedByDeadline: false, switchPolicy: null, forceFallbackDisabled: false, forceHasConfiguredChain: false, forceImmediate: false };
@@ -805,32 +815,46 @@ export class ModelRouter {
     if (d.crossModel && !h) d.needHistory = true;
     if ((it.ruleId === 'weekday-peak' || bindingOf(ctx.requested)?.by === 'weekday-peak') && !force) st.add('peak-bound');   // 这个会话的 GLM 是时段分流给的（不是手动 / 请求指定）
     d.orderedModels = [d.intentModel];
+    d.orderedTargets = [{ model: d.intentModel, provider: '' }];
 
     // ---- fallback：只在分类失败 / 候选耗尽时由 handle 激活；这里先按顺序列出来、去重，也不能扩大 constraint ----
     // 兜底规则里的 logicalModels 说的是"哪个模型失败了" = 这次的意图模型（时段分流把 Flash 会话派给了 GLM，会失败的也是 GLM），不是客户端请求的那个
     const noForceFb = it.ruleId === 'manual-force' && force?.fallback === false;
     if (noForceFb) d.forceFallbackDisabled = true;
+    const intentProv = (actualBinding && actualBinding.model === d.intentModel) ? actualBinding.providerId : (reg.providersOf(d.intentModel)[0] || reg.primaryId);
+    const seenRefs = new Set([d.intentModel, `${d.intentModel}@${intentProv}`]);
     const intentBase = { ...base, requested: d.intentModel, failureKinds: null };
     for (const r of snap.rules.fallback) {
       if (!r.enabled || !this.matches(r, intentBase)) continue;
       const a = r.action;
       if (a.sameModel) { d.matchedRuleIds.push(r.id); continue; }   // 同模型换 key / 换 provider 由 ProviderRouter 展开，这里不列模型
-      const ms = a.chain ? (it.ruleId === 'manual-force' ? snap.chains[d.intentModel] : snap.fallbacks[d.intentModel]) || [] : a.models || [];
+      const srcMap = (it.ruleId === 'manual-force' ? snap.chains : snap.fallbacks) || {};
+      const ms = a.chain ? (srcMap[d.intentModel + '@' + intentProv] || srcMap[d.intentModel] || []) : a.models || [];
       // peak-glm-exhausted：这里只把 Flash 列为候选；要不要真的退到它由入口在放弃 GLM 那一刻决定（这一次请求里 GLM 报了额度错误、或者全池本来就有仍然有效的限额证据）
-      for (const m of ms.map(canon)) {
+      for (const entry of ms) {
+        const ref = parseModelRef(entry), m = ref.model, fp = ref.provider;
+        if (!m) continue;
         if (m === 'go-free') {
           if (d.orderedModels.includes('go-free')) continue;
           if (!reg.hasProvider('opencode')) continue;
           if (allowed && !allowed.includes('opencode')) continue;
           if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
-          d.orderedModels.push('go-free'); d.fallbacks.push({ model: 'go-free', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
+          d.orderedModels.push('go-free'); d.orderedTargets.push({ model: 'go-free', provider: 'opencode' });
+          d.fallbacks.push({ model: 'go-free', provider: 'opencode', kind: 'pool', ruleId: r.id, kinds: r.match.failureKinds || ['any'] });
           d.matchedRuleIds.push(r.id);
           continue;
         }
-        if (m === d.intentModel || d.orderedModels.includes(m)) continue;
-        if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
+        if (fp && !reg.hasProvider(fp)) continue;
+        const refKey = fp ? `${m}@${fp}` : m;
+        if (refKey === (fp ? `${d.intentModel}@${intentProv}` : d.intentModel) || seenRefs.has(refKey)) continue;
+        if (fp) {
+          if (allowed && !allowed.includes(fp) && !(d.grace && fp === d.grace.provider && m === d.grace.model)) continue;
+        } else if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
         if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
-        d.orderedModels.push(m); d.fallbacks.push({ model: m, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
+        seenRefs.add(refKey);
+        d.orderedModels.push(m);
+        d.orderedTargets.push({ model: m, provider: fp });
+        d.fallbacks.push({ model: m, provider: fp, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
         d.matchedRuleIds.push(r.id);
       }
     }

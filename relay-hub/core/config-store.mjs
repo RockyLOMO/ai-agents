@@ -8,6 +8,11 @@ import path from 'node:path';
 export const DEFAULTS = Object.freeze({
   recent_refresh_s: 10,                                          // 查询页面自动刷新间隔（秒）
   night_opencode_enabled: true, night_opencode_from: '23:00', night_opencode_to: '08:59', night_opencode_days: Object.freeze([1, 2, 3, 4, 5, 6, 0]),   // 夜间规则的开关、周几和时段（to 那一分钟算在内；归一后是 09:00 不含）
+  upstream_weights: Object.freeze({}),                           // 上游权重：{ "<provider>": 0..1000 }（0 = 暂停整个上游，留空 = 1）
+  upstream_schedules: Object.freeze({}),                         // 上游生效时间：{ "<provider>": { enabled, days, from, to } }
+  extra_group_weights: Object.freeze({}),                        // 非 keys.json 上游的组权重：{ "<provider>:<group>": 0..1000 }
+  group_schedules: Object.freeze({}),                            // 分组生效时间：{ "<provider>:<group>": { enabled, days, from, to } }
+  key_weights: Object.freeze({}),                                // 单把 key 权重覆盖：{ "<provider>:<16位hex>": 0..1000 }
   key_schedules: Object.freeze({}),                              // 按 key（provider:keyId）限定的生效时间（周几 + HH:MM-HH:MM）；未生效等效权重 0
   schedule_switches: Object.freeze([]),                          // 通用按时段切模型规则（周几 + HH:MM-HH:MM + 源模型 + 目标模型 + 思考级别 + 切换策略）
   // 夜间宽限（0 ~ 600 秒）= 夜间规则 night-limit / night-switch 的 switch.forceAfterSeconds；夜间改用的模型。routing_rules 里显式改了那两条规则的 forceAfterSeconds 时以规则为准（见入口 compile）
@@ -46,6 +51,8 @@ const GO_FREE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const SCHEDULE_DAYS_ORDER = Object.freeze([1, 2, 3, 4, 5, 6, 0]);
 const SCHEDULE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SCHEDULE_KEY_REF_RE = /^[a-z0-9_-]+:[0-9a-f]{16}$/i;
+const SCHEDULE_PROVIDER_RE = /^[a-z0-9_-]+$/i;
+const SCHEDULE_GROUP_REF_RE = /^[a-z0-9_-]+:[^/\0]+$/i;
 const SCHEDULE_RULE_ID_RE = /^[\w-]{1,40}$/;
 const SCHEDULE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 function validateDaysArray(raw, label) {
@@ -58,24 +65,43 @@ function validateDaysArray(raw, label) {
   }
   return SCHEDULE_DAYS_ORDER.filter(d => set.has(d));
 }
-export function validateKeySchedules(raw) {
+function validateWeightMap(raw, keyRe, label, keyHint) {
   if (raw === undefined || raw === null) return {};
-  if (!isObj(raw)) throw Error('invalid key_schedules（必须是一个 JSON 对象）');
+  if (!isObj(raw)) throw Error(`invalid ${label}（必须是一个 JSON 对象）`);
   const entries = Object.entries(raw);
-  if (entries.length > 256) throw Error('invalid key_schedules（最多 256 项）');
+  if (entries.length > 256) throw Error(`invalid ${label}（最多 256 项）`);
   const out = {};
   for (const [k, v] of entries) {
-    if (!SCHEDULE_KEY_REF_RE.test(k)) throw Error(`invalid key_schedules.${k}（键格式必须是 provider:16位hex）`);
-    if (!isObj(v)) throw Error(`invalid key_schedules.${k}（必须是对象）`);
+    if (!keyRe.test(k)) throw Error(`invalid ${label}.${k}（键格式必须是 ${keyHint}）`);
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 1000) throw Error(`invalid ${label}.${k}（必须是 0–1000 的整数）`);
+    out[k] = v;
+  }
+  return out;
+}
+function validateScheduleMap(raw, keyRe, label, keyHint) {
+  if (raw === undefined || raw === null) return {};
+  if (!isObj(raw)) throw Error(`invalid ${label}（必须是一个 JSON 对象）`);
+  const entries = Object.entries(raw);
+  if (entries.length > 256) throw Error(`invalid ${label}（最多 256 项）`);
+  const out = {};
+  for (const [k, v] of entries) {
+    if (!keyRe.test(k)) throw Error(`invalid ${label}.${k}（键格式必须是 ${keyHint}）`);
+    if (!isObj(v)) throw Error(`invalid ${label}.${k}（必须是对象）`);
     const enabled = v.enabled === undefined ? true : v.enabled;
-    if (typeof enabled !== 'boolean') throw Error(`invalid key_schedules.${k}.enabled（必须是布尔值）`);
-    const days = validateDaysArray(v.days, `key_schedules.${k}.days`);
+    if (typeof enabled !== 'boolean') throw Error(`invalid ${label}.${k}.enabled（必须是布尔值）`);
+    const days = validateDaysArray(v.days, `${label}.${k}.days`);
     const from = String(v.from ?? '').trim(), to = String(v.to ?? '').trim();
-    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid key_schedules.${k}.from/to（必须写成 HH:MM）`);
+    if (!SCHEDULE_TIME_RE.test(from) || !SCHEDULE_TIME_RE.test(to)) throw Error(`invalid ${label}.${k}.from/to（必须写成 HH:MM）`);
     out[k] = { enabled, days, from, to };
   }
   return out;
 }
+export const validateUpstreamWeights = raw => validateWeightMap(raw, SCHEDULE_PROVIDER_RE, 'upstream_weights', 'provider');
+export const validateUpstreamSchedules = raw => validateScheduleMap(raw, SCHEDULE_PROVIDER_RE, 'upstream_schedules', 'provider');
+export const validateExtraGroupWeights = raw => validateWeightMap(raw, SCHEDULE_GROUP_REF_RE, 'extra_group_weights', 'provider:group');
+export const validateGroupSchedules = raw => validateScheduleMap(raw, SCHEDULE_GROUP_REF_RE, 'group_schedules', 'provider:group');
+export const validateKeyWeights = raw => validateWeightMap(raw, SCHEDULE_KEY_REF_RE, 'key_weights', 'provider:16位hex');
+export const validateKeySchedules = raw => validateScheduleMap(raw, SCHEDULE_KEY_REF_RE, 'key_schedules', 'provider:16位hex');
 export function validateScheduleSwitches(raw) {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw Error('invalid schedule_switches（必须是数组）');
@@ -193,7 +219,7 @@ export function validateGoFreeConfig(raw) {
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled', 'concurrent_overflow_fallback']);
 const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_idle_minutes', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。2026-12-24e 起所有设置项（含 model_upstreams / model_providers / idle_timeout_ms / max_concurrent / upstream）都支持热加载；仅 port / host / log_file 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'key_schedules', 'schedule_switches',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'upstream_weights', 'upstream_schedules', 'extra_group_weights', 'group_schedules', 'key_weights', 'key_schedules', 'schedule_switches',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free',
   // 2026-12-24e 起：全部设置热加载
@@ -272,6 +298,11 @@ export function validateConfig(c) {
   n.night_opencode_from = fromS; n.night_opencode_to = toS;
   n.night_opencode_days = validateDaysArray(c.night_opencode_days, 'night_opencode_days');
   bool('night_opencode_enabled', DEFAULTS.night_opencode_enabled);
+  n.upstream_weights = validateUpstreamWeights(c.upstream_weights);
+  n.upstream_schedules = validateUpstreamSchedules(c.upstream_schedules);
+  n.extra_group_weights = validateExtraGroupWeights(c.extra_group_weights);
+  n.group_schedules = validateGroupSchedules(c.group_schedules);
+  n.key_weights = validateKeyWeights(c.key_weights);
   n.key_schedules = validateKeySchedules(c.key_schedules);
   n.schedule_switches = validateScheduleSwitches(c.schedule_switches);
   int('night_switch_grace_seconds', DEFAULTS.night_switch_grace_seconds, 0, 600);
@@ -305,23 +336,36 @@ export function validateConfig(c) {
   //      不顺着链往下拼别的模型的链，所以 glm-5.4 → kimi-k3 和 kimi-k3 → glm-5.4 可以同时写（双向兜底）；一次请求里每个模型最多走一遍（不会 A → B → A）由 ModelRouter / 入口保证
   //      （2026-12-17b 以前这里把双向写成当成"成环"拒掉）
   const fb = c.fallbacks;
-  if (fb !== undefined && fb !== null && !isObj(fb)) throw Error('fallbacks 要是一个对象：{ "模型": ["兜底模型", …] }');
+  if (fb !== undefined && fb !== null && !isObj(fb)) throw Error('fallbacks 要是一个对象：{ "模型[@上游]": ["兜底模型[@上游]", …] }');
   const fbName = s => String(s).trim().toLowerCase().replace(/\[[^\]]*\]$/, '');   // 和 model-router 的 canon 是同一个写法（这里不 import 它：config-store 不认识模型规则）
+  const parseRef = (s, where) => {
+    const t = String(s).trim(), at = t.lastIndexOf('@');
+    if (at >= 0) {
+      const left = t.slice(0, at).trim(), right = t.slice(at + 1).trim();
+      if (!left || !right || !SCHEDULE_PROVIDER_RE.test(right)) throw Error(`invalid ${where}（上游引用格式要写成 模型@上游，且上游名只能含字母/数字/_/-）`);
+      return { raw: `${left}@${right}`, model: fbName(left), provider: right, key: `${fbName(left)}@${right}` };
+    }
+    if (!t) throw Error(`invalid ${where}（模型名不能为空）`);
+    return { raw: t, model: fbName(t), provider: '', key: fbName(t) };
+  };
   n.fallbacks = {};
   for (const [k, v] of Object.entries(fb || {})) {
     const chain = Array.isArray(v) ? v : [v];
     if (!chain.every(x => typeof x === 'string' && x.trim())) throw Error('invalid fallbacks.' + k + '（要是一个模型名，或者由模型名组成的数组）');
-    const src = fbName(k), seen = new Set();
-    if (chain.some(x => fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
-    if (src === GO_CHAT_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
+    const src = parseRef(k, 'fallbacks.' + k), seen = new Set(), outChain = [];
+    if (chain.some(x => fbName(parseRef(x, 'fallbacks.' + k).model.replace(/^(opencode_go|opencode-go)\//i, '')) === GO_CHAT_ALIAS)) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
+    if (src.model === GO_CHAT_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free-chat 只允许直接调用）');
+    if (src.provider && isFreeAlias(src.model)) throw Error('invalid fallbacks.' + k + '（' + src.model + ' 不能带 @上游 后缀）');
     for (const x of chain) {
-      const m = fbName(x);
-      if (/^(opencode_go|opencode-go)\//i.test(x.trim()) && fbName(x.trim().replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');
-      if (m === src) throw Error('invalid fallbacks.' + k + '（兜底链不能指向自己）');
-      if (seen.has(m)) throw Error('invalid fallbacks.' + k + '（兜底模型 ' + m + ' 重复了）');
-      seen.add(m);
+      const ref = parseRef(x, 'fallbacks.' + k);
+      if (ref.provider && isFreeAlias(ref.model)) throw Error('invalid fallbacks.' + k + '（' + ref.model + ' 不能带 @上游 后缀）');
+      if (/^(opencode_go|opencode-go)\//i.test(ref.raw) && fbName(ref.raw.replace(/^(opencode_go|opencode-go)\//i, '')) === GO_FREE_ALIAS) throw Error('invalid fallbacks.' + k + '（go-free 不能带 provider 前缀）');
+      if (ref.key === src.key) throw Error('invalid fallbacks.' + k + '（兜底链不能指向自己）');
+      if (seen.has(ref.key)) throw Error('invalid fallbacks.' + k + '（兜底模型 ' + ref.key + ' 重复了）');
+      seen.add(ref.key);
+      outChain.push(ref.raw);
     }
-    n.fallbacks[k.trim().toLowerCase()] = chain.map(x => x.trim());
+    n.fallbacks[src.key] = outChain;
   }
   n.fallback_force = c.fallback_force === undefined || c.fallback_force === null ? [] : (Array.isArray(c.fallback_force) ? c.fallback_force : [c.fallback_force]).map(x => String(x).trim().toLowerCase());
   if (n.fallback_force.some(x => !x || isFreeAlias(x))) throw Error('invalid fallback_force');
