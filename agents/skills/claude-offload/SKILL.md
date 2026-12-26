@@ -1,23 +1,23 @@
 ---
 name: claude-offload
-description: 用户点名或要求把耗时、重复、可核验的杂活交给本地 Claude CLI 的低成本模型时使用，适合跑测、长日志归类、跨文件检索、大型 diff 初审和文档整理。
+description: Use when explicitly asked to offload routine work to a lower-cost model via the local Claude CLI, including test runs, log triage, code tracing, large diff reviews and documentation.
 ---
 
-# Claude CLI 杂活委派
+# Claude CLI offload
 
-主模型负责方案、根因判断、代码和配置修改、Git、部署与验收。读一两处就能解决的直接做。
+Keep design, root-cause decisions, source, test and configuration edits, Git, deployment and acceptance with the lead. Handle one or two targeted reads directly.
 
-- 委派前确认外发范围，排除敏感数据、私钥和凭据。默认 `sonnet` + `high`，实际模型与费用取决于本机映射。不给模型写权限。
-- 在项目根目录运行，`$SKILL` 指向本目录。Python 执行已授权的测试并锁定退出码和结果。仅获准外发脱敏失败日志时加 `--analyze`。长测加 `--long`，完整报告或状态加 `--full`。
-- `delegate` 必须加 `--authorize`。仅 `scout`、`review` 可加 `--repo-read`。文档默认暂存，获准写入指定目标才加 `--apply`。
-- 复核事实依据、`UNKNOWN` 和最多 5 处必读位置。查 `status.json` 中的无效引用，标有 `[UNVERIFIED_REF]` 的结论先核实。
+- Confirm what may leave the machine. Exclude credentials, private keys and sensitive data. The helper has no write tools. The local CLI maps `sonnet` to the actual model and cost. Default effort is `high`.
+- Run from the project root with `$SKILL` set to this directory. Python runs approved tests and owns the exit code and verdict. Add `--analyze` only with permission to share redacted failure excerpts. Use `--long` for long tests and `--full` for full reports or status.
+- Use `--authorize` for every delegation. Only `scout` and `review` may use `--repo-read`. Stage documents by default. Add `--apply` only with approval to write the named target.
+- Check evidence, `UNKNOWN` items and up to five priority locations. Check `status.json` for invalid references. Verify claims tagged `[UNVERIFIED_REF]` before use.
 
 ```powershell
 $w = Join-Path $SKILL 'scripts/workflow.py'
 python $w run --cmd "npm test -- tests/example.test.js"
-python $w delegate --authorize --role scout --repo-read --query "定位 X 的定义、调用链和测试"
-python $w delegate --authorize --role test-analyst --input logs/test.log --query "合并重复失败，找首个异常"
-python $w delegate --authorize --role review --input diff.txt --repo-read --query "初审并发和边界风险"
-python $w delegate --authorize --role docs --input docs/spec.md --target docs/out.md --query "按已确认事实整理说明"
-python $w status $runId  # 使用上一步返回的 RUN_ID
+python $w delegate --authorize --role scout --repo-read --query "Trace X, callers and tests"
+python $w delegate --authorize --role test-analyst --input logs/test.log --query "Group failures and find the first exception"
+python $w delegate --authorize --role review --input diff.txt --repo-read --query "Check races and edge cases"
+python $w delegate --authorize --role docs --input docs/spec.md --target docs/out.md --query "Document confirmed facts"
+python $w status $runId  # Set $runId to the returned RUN_ID
 ```

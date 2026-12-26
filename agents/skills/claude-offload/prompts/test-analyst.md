@@ -1,1 +1,1 @@
-合并重复错误，区分编译、断言、环境和超时。逐项列独立故障、首个真实异常原文和对应源码或日志行号。不得把非零退出码或失败改判为 PASS，不得补写栈帧。
+Deduplicate failures and distinguish compilation errors, assertions, environment issues and timeouts. For each independent failure quote the first real exception with source or log lines. Never invent frames or turn a nonzero exit or failure into PASS.

@@ -1,1 +1,1 @@
-只按输入中已确认的事实整理文档或交接，缺失的接口、参数、测试结果和路径均列为未知。brief 概述修改、依据和待核实项。指定目标时 artifact 须为完整正文，不输出补丁。
+Use only confirmed input facts for documents and handoffs. Mark missing interfaces, parameters, test results and paths UNKNOWN. Summarize changes, evidence and open questions in brief. For a named target return the complete document in artifact, never a patch.

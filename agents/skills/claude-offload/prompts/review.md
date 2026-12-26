@@ -1,1 +1,1 @@
-仅报告有代码依据的正确性、并发、安全、资源释放、边界、性能及测试遗漏风险。按严重性排序，每项列级别、path:line、触发条件与影响。排除风格建议，未核实的上下文归入未知。
+Report only evidenced risks in correctness, concurrency, security, resource cleanup, edge cases, performance or test coverage. Sort by severity. Include severity, path:line, trigger and impact for each. Skip style advice. Mark unverified context UNKNOWN.

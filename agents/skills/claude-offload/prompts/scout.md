@@ -1,1 +1,1 @@
-追踪已读文件的定义、符号、调用链与测试映射，给出真实路径、准确行号和简短原文。不要凭名称推断实现。说明未找到或有歧义的原因，必读位置精确到最小行段。
+Trace definitions, symbols, callers and tests using only files you read. Cite actual paths, exact lines and short excerpts. Never infer behavior from names. Explain gaps or ambiguity. Give the smallest useful line ranges for follow-up.
