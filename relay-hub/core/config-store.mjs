@@ -11,6 +11,7 @@ export const DEFAULTS = Object.freeze({
   upstream_weights: Object.freeze({}),                           // 上游权重：{ "<provider>": 0..1000 }（0 = 暂停整个上游，留空 = 1）
   upstream_schedules: Object.freeze({}),                         // 上游生效时间：{ "<provider>": { enabled, days, from, to } }
   extra_group_weights: Object.freeze({}),                        // 非 keys.json 上游的组权重：{ "<provider>:<group>": 0..1000 }
+  extra_group_notes: Object.freeze({}),                          // 非 keys.json 上游的组备注：{ "<provider>:<group>": "最多20字" }
   group_schedules: Object.freeze({}),                            // 分组生效时间：{ "<provider>:<group>": { enabled, days, from, to } }
   key_weights: Object.freeze({}),                                // 单把 key 权重覆盖：{ "<provider>:<16位hex>": 0..1000 }
   key_schedules: Object.freeze({}),                              // 按 key（provider:keyId）限定的生效时间（周几 + HH:MM-HH:MM）；未生效等效权重 0
@@ -108,6 +109,21 @@ function validateScheduleMap(raw, keyRe, label, keyHint) {
 export const validateUpstreamWeights = raw => validateWeightMap(raw, SCHEDULE_PROVIDER_RE, 'upstream_weights', 'provider');
 export const validateUpstreamSchedules = raw => validateScheduleMap(raw, SCHEDULE_PROVIDER_RE, 'upstream_schedules', 'provider');
 export const validateExtraGroupWeights = raw => validateWeightMap(raw, SCHEDULE_GROUP_REF_RE, 'extra_group_weights', 'provider:group');
+export function validateExtraGroupNotes(raw) {
+  if (raw === undefined || raw === null) return {};
+  if (!isObj(raw)) throw Error('invalid extra_group_notes（必须是一个 JSON 对象）');
+  const entries = Object.entries(raw);
+  if (entries.length > 256) throw Error('invalid extra_group_notes（最多 256 项）');
+  const out = {};
+  for (const [k, v] of entries) {
+    if (!SCHEDULE_GROUP_REF_RE.test(k)) throw Error(`invalid extra_group_notes.${k}（键格式必须是 provider:group）`);
+    if (typeof v !== 'string') throw Error(`invalid extra_group_notes.${k}（必须是字符串）`);
+    const cleaned = v.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (cleaned.length > 20) throw Error(`invalid extra_group_notes.${k}（最多 20 个字）`);
+    if (cleaned) out[k] = cleaned;
+  }
+  return out;
+}
 export const validateGroupSchedules = raw => validateScheduleMap(raw, SCHEDULE_GROUP_REF_RE, 'group_schedules', 'provider:group');
 export const validateKeyWeights = raw => validateWeightMap(raw, SCHEDULE_KEY_REF_RE, 'key_weights', 'provider:16位hex');
 export const validateKeySchedules = raw => validateScheduleMap(raw, SCHEDULE_KEY_REF_RE, 'key_schedules', 'provider:16位hex');
@@ -232,7 +248,7 @@ export function validateGoFreeConfig(raw) {
 export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled', 'concurrent_overflow_fallback']);
 const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_idle_minutes', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。2026-12-24e 起所有设置项（含 model_upstreams / model_providers / idle_timeout_ms / max_concurrent / upstream）都支持热加载；仅 port / host / log_file 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'upstream_weights', 'upstream_schedules', 'extra_group_weights', 'group_schedules', 'key_weights', 'key_schedules', 'schedule_switches',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'upstream_weights', 'upstream_schedules', 'extra_group_weights', 'extra_group_notes', 'group_schedules', 'key_weights', 'key_schedules', 'schedule_switches',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free',
   // 2026-12-24e 起：全部设置热加载
@@ -314,6 +330,7 @@ export function validateConfig(c) {
   n.upstream_weights = validateUpstreamWeights(c.upstream_weights);
   n.upstream_schedules = validateUpstreamSchedules(c.upstream_schedules);
   n.extra_group_weights = validateExtraGroupWeights(c.extra_group_weights);
+  n.extra_group_notes = validateExtraGroupNotes(c.extra_group_notes);
   n.group_schedules = validateGroupSchedules(c.group_schedules);
   n.key_weights = validateKeyWeights(c.key_weights);
   n.key_schedules = validateKeySchedules(c.key_schedules);

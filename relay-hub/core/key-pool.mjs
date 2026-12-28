@@ -48,7 +48,7 @@ export class KeyPool {
     this.providerId = providerId; this.isPrimary = isPrimary; this.now = now; this.log = log; this.hot = hot; this.chainOf = chainOf; this.keyInfoOf = keyInfoOf;
     this.specModels = models;
     this.KEYS = []; this.ids = new Map(); this.GROUP_WEIGHTS = Object.create(null); this.GROUP_NOTES = Object.create(null);
-    this.UPSTREAM_WEIGHT = 1; this.UPSTREAM_SCHEDULE = null; this.GROUP_SCHEDULES = new Map(); this.EXTRA_GROUP_WEIGHTS = new Map(); this.KEY_WEIGHTS = new Map(); this.KEY_SCHEDULES = new Map();
+    this.UPSTREAM_WEIGHT = 1; this.UPSTREAM_SCHEDULE = null; this.GROUP_SCHEDULES = new Map(); this.EXTRA_GROUP_WEIGHTS = new Map(); this.EXTRA_GROUP_NOTES = new Map(); this.KEY_WEIGHTS = new Map(); this.KEY_SCHEDULES = new Map();
     this.allow = []; this.disabled = [];
     this.keyCool = new Map(); this.pairCool = new Map(); this.pair503 = new Set(); this.quota = new Map(); this.hard = new Map();
     this.probeAt = new Map(); this.probing = new Set(); this.skipLogAt = new Map(); this.knownSources = new Set();
@@ -100,6 +100,7 @@ export class KeyPool {
     if (old.UPSTREAM_SCHEDULE !== undefined) this.UPSTREAM_SCHEDULE = old.UPSTREAM_SCHEDULE;
     if (old.GROUP_SCHEDULES) for (const [g, sc] of old.GROUP_SCHEDULES) this.GROUP_SCHEDULES.set(g, sc);
     if (old.EXTRA_GROUP_WEIGHTS) for (const [g, w] of old.EXTRA_GROUP_WEIGHTS) this.EXTRA_GROUP_WEIGHTS.set(g, w);
+    if (old.EXTRA_GROUP_NOTES) for (const [g, n] of old.EXTRA_GROUP_NOTES) this.EXTRA_GROUP_NOTES.set(g, n);
     if (old.KEY_WEIGHTS) for (const [id, w] of old.KEY_WEIGHTS) this.KEY_WEIGHTS.set(id, w);
     if (old.KEY_SCHEDULES) for (const [id, sc] of old.KEY_SCHEDULES) this.KEY_SCHEDULES.set(id, sc);
     for (const s of old.knownSources) this.knownSources.add(s);
@@ -117,7 +118,7 @@ export class KeyPool {
     for (const k of [...this.knownSources]) if (!keep(k)) this.knownSources.delete(k);
   }
   // ---- 三层资源控制：Upstream → Group → Key（权重 + 生效时间；0 或未在生效时段 = 等效权重 0）----
-  setResourceControls({ upstreamWeight, upstreamSchedule, extraGroupWeights, groupSchedules, keyWeights, keySchedules } = {}) {
+  setResourceControls({ upstreamWeight, upstreamSchedule, extraGroupWeights, extraGroupNotes, groupSchedules, keyWeights, keySchedules } = {}) {
     const w = Number(upstreamWeight);
     this.UPSTREAM_WEIGHT = upstreamWeight !== undefined && upstreamWeight !== null && Number.isFinite(w) && w >= 0 ? w : 1;
     try { this.UPSTREAM_SCHEDULE = upstreamSchedule ? compileKeySchedule(upstreamSchedule, `upstream_schedules.${this.providerId}`) : null; } catch { this.UPSTREAM_SCHEDULE = null; }
@@ -133,6 +134,11 @@ export class KeyPool {
       }
     };
     copyScoped(extraGroupWeights, this.EXTRA_GROUP_WEIGHTS, v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : undefined; });
+    copyScoped(extraGroupNotes, this.EXTRA_GROUP_NOTES, v => {
+      if (typeof v !== 'string') return undefined;
+      const t = v.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 20);
+      return t || undefined;
+    });
     copyScoped(groupSchedules, this.GROUP_SCHEDULES, (v, k) => (v && typeof v === 'object' ? compileKeySchedule(v, `group_schedules.${k}`) : undefined));
     copyScoped(keyWeights, this.KEY_WEIGHTS, v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : undefined; });
     this.setKeySchedules(keySchedules);
@@ -371,12 +377,21 @@ export class KeyPool {
     return Object.fromEntries([...this.hold].map(([g, h]) => [g, { key: K[h.i] ? K[h.i].tag : '', since: new Date(h.at).toISOString(), leftS: Math.max(0, Math.ceil((holdMs - (now - h.at)) / 1000)) }]));
   }
   setWeights(w) { for (const g of Object.keys(this.GROUP_WEIGHTS)) delete this.GROUP_WEIGHTS[g]; for (const [g, n] of Object.entries(w || {})) { const v = Number(n); if (Number.isFinite(v) && v >= 0) this.GROUP_WEIGHTS[String(g).trim()] = v; } }   // 改组间权重（设置对话框）：0 = 暂停该组（0% 流量）；没写 = 按 1 算。只换权重 —— 熔断、sticky 盯住的 key、连接池都不动
+  setNotes(notes) {
+    for (const g of Object.keys(this.GROUP_NOTES)) delete this.GROUP_NOTES[g];
+    for (const [g, n] of Object.entries(notes || {})) {
+      if (typeof n !== 'string') continue;
+      const t = n.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 20);
+      if (t) this.GROUP_NOTES[String(g).trim()] = t;
+    }
+  }
+  groupNote(g) { return this.EXTRA_GROUP_NOTES.has(g) ? this.EXTRA_GROUP_NOTES.get(g) : (Object.prototype.hasOwnProperty.call(this.GROUP_NOTES, g) ? this.GROUP_NOTES[g] : ''); }
   groupsInfo(now = this.now()) {                                           // key 池里现在有哪些组：各几把 key、组间权重（null = 没配，按 1 算；0 = 暂停，0% 流量）、按权重占总流量多少
     const list = new Map();
     const putGroup = g => {
       if (!list.has(g)) {
         const w = this.EXTRA_GROUP_WEIGHTS.has(g) ? this.EXTRA_GROUP_WEIGHTS.get(g) : (Object.prototype.hasOwnProperty.call(this.GROUP_WEIGHTS, g) ? this.GROUP_WEIGHTS[g] : null);
-        list.set(g, { group: g, weight: w, keys: 0, activeKeys: 0, scheduledOff: false, active: this.isGroupActive(g, now), note: this.GROUP_NOTES[g] || '' });
+        list.set(g, { group: g, weight: w, keys: 0, activeKeys: 0, scheduledOff: false, active: this.isGroupActive(g, now), note: this.groupNote(g) });
       }
       return list.get(g);
     };

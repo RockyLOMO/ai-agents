@@ -311,7 +311,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCli, validateConfig, validateGoFreeConfig, validateUpstreamWeights, validateUpstreamSchedules, validateExtraGroupWeights, validateGroupSchedules, validateKeyWeights, validateKeySchedules, validateScheduleSwitches, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
+import { parseCli, validateConfig, validateGoFreeConfig, validateUpstreamWeights, validateUpstreamSchedules, validateExtraGroupWeights, validateExtraGroupNotes, validateGroupSchedules, validateKeyWeights, validateKeySchedules, validateScheduleSwitches, ConfigStore, readPoolConfig, writeFileAtomic, hasOwn, DEFAULTS, HOT_KEYS, GO_FREE_DEFAULTS } from './core/config-store.mjs';
 import { ALL_DAYS, normalizeDays, compileWindows, inScheduledWindow, inScheduledWindows, canon, parseModelRef, formatModelRef, legacyWindow, ModelRegistry, ModelRouter, builtinRules, compileRules, nightConstraint, capOverrides, historyNeeds, estimateContext, validateSwitch, inspectHistory, CAPABILITIES, FLASH, GLM, FORCE_EFFORTS, normalizeEfforts, mapEffort } from './core/model-router.mjs';
 import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
@@ -518,6 +518,7 @@ function compile(c, reg = registryFor(c)) {
     upstreamSchedules: compiledUpstreamSchedules,
     upstreamSchedulesRaw: n.upstream_schedules || {},
     extraGroupWeights: n.extra_group_weights || {},
+    extraGroupNotes: n.extra_group_notes || {},
     groupSchedules: n.group_schedules || {},
     keyWeights: n.key_weights || {},
     keySchedules: n.key_schedules || {},
@@ -718,6 +719,7 @@ function applyResourceControlsToPool(name, pool, snap = SNAP) {
     upstreamWeight: hasOwn(snap.upstreamWeights || {}, name) ? snap.upstreamWeights[name] : 1,
     upstreamSchedule: snap.upstreamSchedulesRaw?.[name] || null,
     extraGroupWeights: snap.extraGroupWeights || {},
+    extraGroupNotes: snap.extraGroupNotes || {},
     groupSchedules: snap.groupSchedules || {},
     keyWeights: snap.keyWeights || {},
     keySchedules: snap.keySchedules || {},
@@ -3067,7 +3069,7 @@ function poolGroups(dest, now, kc) {
   const out = [...groups.values()];
   for (const g of out) g.weight = hasOwn(GROUP_WEIGHTS, g.group) ? GROUP_WEIGHTS[g.group] : 1;   // 0 = 暂停该组（不分配流量）；没配按 1 算，和选 key 时一致
   const total = out.reduce((a, g) => a + g.weight, 0);
-  for (const g of out) { g.upstream = dest.name; g.share = total ? g.weight / total : 0; g.color = groupColor(scoped(dest.name, g.group)); g.recent = count.get(g.group) || 0; g.note = GROUP_NOTES[g.group] || ''; }
+  for (const g of out) { g.upstream = dest.name; g.share = total ? g.weight / total : 0; g.color = groupColor(scoped(dest.name, g.group)); g.recent = count.get(g.group) || 0; g.note = pool.groupNote(g.group); }
   return out;
 }
 function nightInfo() {                                    // JSON 顶上的 night / 健康检查里的 night / 设置里的 night：夜间规则此刻的样子
@@ -3944,7 +3946,17 @@ const PAGE_JS = String.raw`<script>
     return { model: t, provider: '', effort: effort };
   }
   function formatRefJs(m, p, ef) { return m + (p ? '@' + p : '') + (ef ? '#' + ef : ''); }
-  var collapsedUps = {};
+  var COLLAPSE_STORE_KEY = 'relay_hub_up_collapsed';
+  var collapsedUps = (function () {
+    try {
+      var raw = localStorage.getItem(COLLAPSE_STORE_KEY);
+      var obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  })();
+  function saveCollapsedUps() {
+    try { localStorage.setItem(COLLAPSE_STORE_KEY, JSON.stringify(collapsedUps)); } catch (e) {}
+  }
   function makeEffortSelect(cls, val, label) {
     var sel = document.createElement('select'); sel.className = cls; sel.setAttribute('aria-label', label || '思考级别');
     [['', '思考跟随'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']].forEach(function (pair) {
@@ -4200,7 +4212,7 @@ const PAGE_JS = String.raw`<script>
     for (var ui = 0; ui < tree.length; ui++) {
       var u = tree[ui], groups = u.groups || [], totalK = 0, activeK = 0, activeG = 0;
       for (var gi0 = 0; gi0 < groups.length; gi0++) { totalK += groups[gi0].totalKeys || 0; activeK += groups[gi0].activeKeys || 0; if (groups[gi0].active) activeG++; }
-      var isCollapsed = !!collapsedUps[u.upstream];
+      var isCollapsed = Object.prototype.hasOwnProperty.call(collapsedUps, u.upstream) ? !!collapsedUps[u.upstream] : true;
       var card = document.createElement('div'); card.className = 'res-up' + (u.active ? '' : ' off') + (isCollapsed ? ' collapsed' : '');
       card.setAttribute('data-up', u.upstream); card.setAttribute('data-primary', u.isPrimary && u.hasPoolFile ? '1' : '0');
       var uh = document.createElement('div'); uh.className = 'res-up-h';
@@ -4222,12 +4234,19 @@ const PAGE_JS = String.raw`<script>
         gWrap.setAttribute('data-g', g.group);
         var gh = document.createElement('div'); gh.className = 'res-g-h';
         var gb = document.createElement('span'); gb.className = 'g'; gb.style.background = g.color || '#334155'; gb.textContent = g.group;
-        var gn = document.createElement('span'); gn.className = 'dim'; gn.textContent = (g.totalKeys ? g.activeKeys + '/' + g.totalKeys + ' 把生效' : '无 key') + (g.note ? ' · ' + g.note : '');
+        var gn = document.createElement('span'); gn.className = 'dim'; gn.textContent = g.totalKeys ? g.activeKeys + '/' + g.totalKeys + ' 把生效' : '无 key';
+        var gNoteL = document.createElement('label'); gNoteL.className = 'fld res-gn-lbl';
+        gNoteL.appendChild(document.createTextNode('备注 '));
+        var gNote = document.createElement('input');
+        gNote.type = 'text'; gNote.maxLength = 20; gNote.className = 'res-gn';
+        gNote.placeholder = '备注'; gNote.value = g.note || '';
+        gNote.setAttribute('aria-label', '组 ' + g.group + ' 的备注');
+        gNoteL.appendChild(gNote);
         var gwL = document.createElement('label'); gwL.className = 'fld'; gwL.appendChild(document.createTextNode('组权重 '));
         var gw = document.createElement('input'); gw.type = 'number'; gw.min = 0; gw.max = 1000; gw.step = 1; gw.className = 'res-gw'; gw.placeholder = '1'; gw.value = g.weight === null || g.weight === undefined ? '' : g.weight;
         gwL.appendChild(gw);
         var gsh = document.createElement('span'); gsh.className = 'gsh'; gsh.textContent = g.weight === 0 ? '0% · 暂停' : !g.active ? '0% · 未在时段' : g.share + '%';
-        gh.appendChild(gb); gh.appendChild(gn); gh.appendChild(gwL); gh.appendChild(gsh);
+        gh.appendChild(gb); gh.appendChild(gn); gh.appendChild(gNoteL); gh.appendChild(gwL); gh.appendChild(gsh);
         gh.appendChild(makeSchedToggle(g.schedule, 'grp', 'res-g-sc'));
         gWrap.appendChild(gh);
 
@@ -4447,6 +4466,7 @@ const PAGE_JS = String.raw`<script>
       if (upC && upId) {
         var nextCol = !upC.classList.contains('collapsed');
         collapsedUps[upId] = nextCol;
+        saveCollapsedUps();
         upC.classList.toggle('collapsed', nextCol);
         resTog.setAttribute('aria-expanded', nextCol ? 'false' : 'true');
         resTog.textContent = nextCol ? '▸' : '▾';
@@ -4596,8 +4616,9 @@ const PAGE_JS = String.raw`<script>
   });
   function saveSet() {
     if (!el('dsave') || el('dsave').disabled) return;
+    if (!set) { say('设置仍在加载中，请稍后再保存', 'bad'); return; }
     var routing;
-    var resources = { upstreamWeights: {}, upstreamSchedules: {}, groupWeights: {}, extraGroupWeights: {}, groupSchedules: {}, keyWeights: {}, keySchedules: {} };
+    var resources = { upstreamWeights: {}, upstreamSchedules: {}, groupWeights: {}, groupNotes: {}, extraGroupWeights: {}, extraGroupNotes: {}, groupSchedules: {}, keyWeights: {}, keySchedules: {} };
     var upCards = el('s_resources') ? el('s_resources').querySelectorAll('.res-up') : [];
     for (var ui = 0; ui < upCards.length; ui++) {
       var card = upCards[ui], upId = card.getAttribute('data-up'), isPri = card.getAttribute('data-primary') === '1';
@@ -4608,8 +4629,14 @@ const PAGE_JS = String.raw`<script>
       var gRows = card.querySelectorAll('.res-g');
       for (var gi = 0; gi < gRows.length; gi++) {
         var gr = gRows[gi], gId = gr.getAttribute('data-g'), gwRaw = gr.querySelector('.res-gw').value.trim();
-        if (isPri) resources.groupWeights[gId] = gwRaw === '' ? null : Number(gwRaw);
-        else if (gwRaw !== '') resources.extraGroupWeights[upId + ':' + gId] = Number(gwRaw);
+        var gnEl = gr.querySelector('.res-gn'), gnRaw = gnEl ? gnEl.value.trim() : '';
+        if (isPri) {
+          resources.groupWeights[gId] = gwRaw === '' ? null : Number(gwRaw);
+          resources.groupNotes[gId] = gnRaw === '' ? null : gnRaw;
+        } else {
+          if (gwRaw !== '') resources.extraGroupWeights[upId + ':' + gId] = Number(gwRaw);
+          if (gnRaw !== '') resources.extraGroupNotes[upId + ':' + gId] = gnRaw;
+        }
         var gSc = readSchedToggle(gr.querySelector('.res-g-sc'));
         if (gSc) resources.groupSchedules[upId + ':' + gId] = gSc;
         var kRows = gr.querySelectorAll('.res-k');
@@ -4898,6 +4925,7 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .win-row{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px}
 .win-add{justify-self:start}
 .res-uw,.res-gw,.res-kw{width:56px}
+.res-gn{width:96px}
 .gsh{color:var(--dim);min-width:56px;text-align:right;font-size:11px}
 .fbl,.swl{display:grid;gap:8px;margin:4px 0 6px;min-width:0;max-width:100%}
 .m-card{display:grid;gap:7px;padding:8px 11px;background:var(--card2);border:1px solid var(--line);border-radius:9px}
@@ -5116,7 +5144,7 @@ function keySchedulesList(now = Date.now()) {
         upstream: d.name,
         upstreamLabel: upstreamName(d.name),
         group: k.group,
-        note: pool.GROUP_NOTES[k.group] || '',
+        note: pool.groupNote(k.group),
         label: k.label,
         account: k.account || '',
         active: pool.isKeyActive(k, now),
@@ -5213,7 +5241,7 @@ function settingsInfo() {                                 // 设置对话框里�
   for (const k of ROUTING_KEYS) if (hasOwn(c, k)) routing[k] = c[k];
   const swView = (SNAP.scheduleSwitches && SNAP.scheduleSwitches.length)
     ? SNAP.scheduleSwitches
-    : (SNAP.night.providers.length ? [{
+    : (SNAP.night.on && SNAP.night.providers.length ? [{
         id: 'night-opencode',
         enabled: SNAP.night.on,
         from_provider: PRIMARY,
@@ -5236,22 +5264,34 @@ function groupHtml() {                                    // 对话框里"各分
   if (!list.length) return '<span class="dim">key 池里还没有分组</span>';
   return list.map(g => `<div class="gr${g.weight === 0 || g.scheduledOff ? ' offg' : ''}"><span class="g" style="background:${groupColor(g.group)}">${esc(g.group)}</span><span class="dim" title="${esc(g.note ? '备注：' + g.note : '这个组里的 key 数')}">${g.keys ? (g.activeKeys !== undefined && g.activeKeys < g.keys ? `${g.activeKeys}/${g.keys} 把生效` : g.keys + ' 把 key') : '没有 key'}${g.note ? ' · ' + esc(g.note) : ''}</span><label class="fld">权重 <input class="gw" data-g="${esc(g.group)}" type="number" min="0" max="1000" step="1" value="${g.weight === null ? '' : g.weight}" placeholder="1" aria-label="组 ${esc(g.group)} 的权重"></label><span class="gsh">${g.weight === 0 ? '0% · 暂停' : g.scheduledOff ? '0% · 未在时段' : g.share + '%'}</span></div>`).join('') + (disabled.length ? `<div class="dim">已停用的组：${disabled.map(esc).join('、')}（在 key 池文件的 disabled_groups 里，这里的设置改不了它）</div>` : '');
 }
-async function saveGroupWeights(weights) {                // 把组间权重写回 key 池文件的 group_weights：别的一个字节不动（key、allow、停用的组、注释…），写之前先读回来核对。写完直接换进正在用的池子里（不重新加载）。返回真改了的组名
+async function savePrimaryPoolMeta({ weights = null, notes = null } = {}) {   // 把组间权重 / 备注写回 key 池文件的 group_weights / group_notes：别的一个字节不动（key、allow、停用的组、注释…），写之前先读回来核对。写完直接换进正在用的池子里（不重新加载）。返回真改了的组名
   const file = primary.spec.key_pool_file;
   if (typeof file !== 'string' || !file.trim()) throw Error('主上游用的不是 key 池文件（keys.json），没有分组可设');
   const st0 = fs.statSync(file), synced = primary.version === st0.mtimeMs + '/' + st0.size;   // synced = 内存里的池子就是按现在这个文件加载的（2 秒一次的巡检还没来得及加载更新的内容时不算）
   const raw = fs.readFileSync(file, 'utf8'), bom = raw.charCodeAt(0) === 0xfeff, text = bom ? raw.slice(1) : raw, eol = text.includes('\r\n') ? '\r\n' : '\n', tailNl = text.endsWith(eol) ? eol : '';
-  const o = JSON.parse(text), before = { ...o }, was = { ...primary.pool.GROUP_WEIGHTS };
+  const o = JSON.parse(text), before = { ...o }, wasW = { ...primary.pool.GROUP_WEIGHTS }, wasN = { ...primary.pool.GROUP_NOTES };
   if (!isObj(o)) throw Error('key 池文件里不是一个 JSON 对象');
-  o.group_weights = weights;
+  const touched = new Set();
+  if (weights !== null) { o.group_weights = weights; touched.add('group_weights'); }
+  if (notes !== null) {
+    if (Object.keys(notes).length) o.group_notes = notes;
+    else delete o.group_notes;
+    touched.add('group_notes');
+  }
   const body = (bom ? '﻿' : '') + JSON.stringify(o, null, 2).replace(/\n/g, eol) + tailNl;   // 和 add_pool_key.mjs 一个写法：2 个空格缩进，保留 BOM / 换行符 / 结尾的换行
   const back = JSON.parse(bom ? body.slice(1) : body);
-  for (const k of Object.keys(before)) if (k !== 'group_weights' && JSON.stringify(back[k]) !== JSON.stringify(before[k])) throw Error('key 池文件写之前核对没通过，没有写入');
-  for (const k of Object.keys(back)) if (!hasOwn(before, k) && k !== 'group_weights') throw Error('key 池文件写之前核对没通过，没有写入');
+  for (const k of Object.keys(before)) if (!touched.has(k) && JSON.stringify(back[k]) !== JSON.stringify(before[k])) throw Error('key 池文件写之前核对没通过，没有写入');
+  for (const k of Object.keys(back)) if (!hasOwn(before, k) && !touched.has(k)) throw Error('key 池文件写之前核对没通过，没有写入');
   await writeFileAtomic(file, body);
-  if (synced) { primary.pool.setWeights(back.group_weights || {}); primary.version = fs.statSync(file).mtimeMs + '/' + fs.statSync(file).size; }   // 巡检看到版本号对得上就不会重新加载
+  if (synced) {
+    if (weights !== null) primary.pool.setWeights(back.group_weights || {});
+    if (notes !== null) primary.pool.setNotes(back.group_notes || {});
+    primary.version = fs.statSync(file).mtimeMs + '/' + fs.statSync(file).size;   // 巡检看到版本号对得上就不会重新加载
+  }
   const eff = (m, g) => (hasOwn(m, g) ? m[g] : null);
-  return [...new Set([...Object.keys(was), ...Object.keys(weights)])].filter(g => eff(was, g) !== eff(weights, g));
+  const changedWeights = weights !== null ? [...new Set([...Object.keys(wasW), ...Object.keys(weights)])].filter(g => eff(wasW, g) !== eff(weights, g)) : [];
+  const changedNotes = notes !== null ? [...new Set([...Object.keys(wasN), ...Object.keys(notes)])].filter(g => eff(wasN, g) !== eff(notes, g)) : [];
+  return { changedWeights, changedNotes };
 }
 let saving = Promise.resolve();                           // 保存串行化：两次保存撞在一起时排队，后一次在前一次写完的基础上合并
 function saveSettings(p) {                                // 页面"设置"保存（串行）：合并进配置文件 → 整份校验 → 写文件 → 立刻热加载。返回 { changed, restart }；任何一步不通过都抛错（错误文字给页面看），配置文件和内存里的配置原样不动
@@ -5283,7 +5323,7 @@ async function saveSettingsNow(p) {
     const val = validateKeySchedules(p.keySchedules);
     put('key_schedules', Object.keys(val).length ? val : null);
   }
-  let weights = null;                                     // New API 各分组的组间权重（写进 key 池文件，见 saveGroupWeights）
+  let weights = null, groupNotesPatch = null;             // New API 各分组的组间权重 / 备注（写进 key 池文件，见 savePrimaryPoolMeta）
   if (p.resources !== undefined) {
     if (!isObj(p.resources)) throw Error('resources 要是一个 JSON 对象');
     const r = p.resources;
@@ -5305,6 +5345,13 @@ async function saveSettingsNow(p) {
       const val = validateExtraGroupWeights(cleaned);
       put('extra_group_weights', Object.keys(val).length ? val : null);
     }
+    if (r.extraGroupNotes !== undefined) {
+      if (!isObj(r.extraGroupNotes)) throw Error('resources.extraGroupNotes 要是一个对象');
+      const cleaned = {};
+      for (const [k, v] of Object.entries(r.extraGroupNotes)) if (v !== null && v !== undefined && !(typeof v === 'string' && !v.trim())) cleaned[k] = v;
+      const val = validateExtraGroupNotes(cleaned);
+      put('extra_group_notes', Object.keys(val).length ? val : null);
+    }
     if (r.groupSchedules !== undefined) {
       const val = validateGroupSchedules(r.groupSchedules);
       put('group_schedules', Object.keys(val).length ? val : null);
@@ -5321,7 +5368,10 @@ async function saveSettingsNow(p) {
       put('key_schedules', Object.keys(val).length ? val : null);
     }
     if (r.groupWeights !== undefined && isObj(r.groupWeights) && Object.keys(r.groupWeights).length && primary.spec?.key_pool_file) {
-      p.groups = { weights: r.groupWeights };
+      p.groups = { ...(isObj(p.groups) ? p.groups : {}), weights: r.groupWeights };
+    }
+    if (r.groupNotes !== undefined && isObj(r.groupNotes) && primary.spec?.key_pool_file) {
+      p.groups = { ...(isObj(p.groups) ? p.groups : {}), notes: r.groupNotes };
     }
   }
   if (p.scheduleSwitches !== undefined) {
@@ -5367,14 +5417,31 @@ async function saveSettingsNow(p) {
   }
   if (p.groups !== undefined) {
     const known = groupInfo().list.map(g => g.group), off = primary.pool.disabled;
-    if (!isObj(p.groups) || !isObj(p.groups.weights)) throw Error('groups 要是一个对象：{ "weights": { "a": 2, "b": 4 } }');
-    weights = { ...primary.pool.GROUP_WEIGHTS };
-    for (const [g, w] of Object.entries(p.groups.weights)) {
-      if (off.includes(g)) throw Error('组 ' + g + ' 是停用的，改不了它的权重');
-      if (!known.includes(g)) throw Error('key 池里没有叫 ' + g + ' 的分组（现在有：' + (known.join('、') || '没有') + '）');
-      if (w === null) { delete weights[g]; continue; }
-      if (!Number.isInteger(w) || w < 0 || w > 1000) throw Error('组 ' + g + ' 的权重要是 0 ~ 1000 的整数（0 = 暂停该组，留空 = 不单设，按 1 算）');
-      weights[g] = w;
+    if (!isObj(p.groups) || (p.groups.weights === undefined && p.groups.notes === undefined)) throw Error('groups 要是一个对象：{ "weights": { "a": 2 }, "notes": { "a": "备注" } }');
+    if (p.groups.weights !== undefined) {
+      if (!isObj(p.groups.weights)) throw Error('groups.weights 要是一个对象：{ "a": 2, "b": 4 }');
+      weights = { ...primary.pool.GROUP_WEIGHTS };
+      for (const [g, w] of Object.entries(p.groups.weights)) {
+        if (off.includes(g)) throw Error('组 ' + g + ' 是停用的，改不了它的权重');
+        if (!known.includes(g)) throw Error('key 池里没有叫 ' + g + ' 的分组（现在有：' + (known.join('、') || '没有') + '）');
+        if (w === null) { delete weights[g]; continue; }
+        if (!Number.isInteger(w) || w < 0 || w > 1000) throw Error('组 ' + g + ' 的权重要是 0 ~ 1000 的整数（0 = 暂停该组，留空 = 不单设，按 1 算）');
+        weights[g] = w;
+      }
+    }
+    if (p.groups.notes !== undefined) {
+      if (!isObj(p.groups.notes)) throw Error('groups.notes 要是一个对象：{ "a": "备注" }');
+      groupNotesPatch = { ...primary.pool.GROUP_NOTES };
+      for (const [g, v] of Object.entries(p.groups.notes)) {
+        if (off.includes(g)) throw Error('组 ' + g + ' 是停用的，改不了它的备注');
+        if (!known.includes(g)) throw Error('key 池里没有叫 ' + g + ' 的分组（现在有：' + (known.join('、') || '没有') + '）');
+        if (v === null) { delete groupNotesPatch[g]; continue; }
+        if (typeof v !== 'string') throw Error('组 ' + g + ' 的备注要是字符串');
+        const t = v.replace(/[\x00-\x1f\x7f]/g, '').trim();
+        if (t.length > 20) throw Error('组 ' + g + ' 的备注最多 20 个字');
+        if (!t) delete groupNotesPatch[g];
+        else groupNotesPatch[g] = t;
+      }
     }
   }
   if (p.routing !== undefined) {
@@ -5399,9 +5466,10 @@ async function saveSettingsNow(p) {
     if (!hotReload()) { await writeFileAtomic(cfgPath, prevText); config.mtime = -1; hotReload(); throw Error('写进去以后热加载没有通过检查，已经改回原来的配置'); }
     log(`设置已保存（查询页面）：${changed.map(k => next[k] === undefined ? k + '（删掉）' : k + ' = ' + (typeof next[k] === 'object' && next[k] !== null ? '…' : JSON.stringify(next[k]))).join('，')}`);
   }
-  if (weights) {                                          // 各分组的权重：另一个文件（key 池），放在配置文件写完以后 —— 它写不成时报错里说明其余设置的情况
-    const gs = await saveGroupWeights(weights).catch(e => { throw Error('其余设置' + (changed.length ? '已经保存，' : '没有要改的，') + '各分组的权重没存上：' + e.message); });
-    if (gs.length) { changed.push(...gs.map(g => 'group_weights.' + g)); log(`设置已保存（查询页面）：各分组的权重 ${gs.map(g => g + ' = ' + (hasOwn(weights, g) ? (weights[g] === 0 ? '0（暂停）' : weights[g]) : '1（不单设）')).join('，')}`); }
+  if (weights || groupNotesPatch) {                       // 各分组的权重 / 备注：另一个文件（key 池），放在配置文件写完以后 —— 它写不成时报错里说明其余设置的情况
+    const res = await savePrimaryPoolMeta({ weights, notes: groupNotesPatch }).catch(e => { throw Error('其余设置' + (changed.length ? '已经保存，' : '没有要改的，') + '各分组的权重/备注没存上：' + e.message); });
+    if (res.changedWeights.length) { changed.push(...res.changedWeights.map(g => 'group_weights.' + g)); log(`设置已保存（查询页面）：各分组的权重 ${res.changedWeights.map(g => g + ' = ' + (hasOwn(weights, g) ? (weights[g] === 0 ? '0（暂停）' : weights[g]) : '1（不单设）')).join('，')}`); }
+    if (res.changedNotes.length) { changed.push(...res.changedNotes.map(g => 'group_notes.' + g)); log(`设置已保存（查询页面）：各分组的备注 ${res.changedNotes.map(g => g + ' = ' + (hasOwn(groupNotesPatch, g) ? JSON.stringify(groupNotesPatch[g]) : '（清空）')).join('，')}`); }
   }
   const restart = [];                                     // 2026-12-24e 起所有设置均已支持热加载
   return { changed, restart };
