@@ -253,7 +253,9 @@ export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_mo
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free',
   // 2026-12-24e 起：全部设置热加载
-  'model_upstreams', 'model_providers', 'idle_timeout_ms', 'max_concurrent', 'upstream'];
+  'model_upstreams', 'model_providers', 'idle_timeout_ms', 'max_concurrent', 'upstream',
+  // 2026-12-29a：/api/llm/** 对话能力（模型候选、上下文预算/压缩/召回参数、存储路径）
+  'chat'];
 const KNOWN = new Set([...Object.keys(DEFAULTS), ...BOOL_KEYS, ...NUM_KEYS, ...HOT_KEYS, 'host', 'upstream', 'log_file', 'model_upstreams', 'model_providers']);   // model_upstreams / model_providers 是启动时读取的结构性配置，由入口的 checkModelUpstreams 查
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 export const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -269,6 +271,7 @@ export function parseCli(argv) {
       : key === 'retry_waits_ms' ? v.split(',').map(Number)
       : key === 'fallback_force' || key === 'night_providers' ? v.split(',').map(x => x.trim()).filter(Boolean)
       : key === 'fallbacks' ? Object.fromEntries(v.split(',').map(p => { const [k2, ...ts] = p.split(':'); return [k2, ts.length > 1 ? ts : ts[0]]; }))   // a:b,c:d1:d2（多级链）
+      : key === 'chat' ? JSON.parse(v)
       : v;
   }
   return cli;

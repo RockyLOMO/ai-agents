@@ -13,9 +13,10 @@
 | relay-hub：测试 | 改了脚本之后要跑哪些套件、怎么跑、各套件测什么、应该多少项通过 | [relay-hub/测试套件.md](relay-hub/测试套件.md) |
 | relay-hub：新 key 与 key 池 | 用户给了新 key / 新分组 / 新备注，要验证、入池、改 `keys.json` | [relay-hub/新key与key池.md](relay-hub/新key与key池.md) |
 | relay-hub：模型能力核验 | 跨模型切换被拒 / 要放开某模型在某 provider 上的能力（上下文、视觉、工具、工具循环中切换）、做最小实测后改 `model_capabilities` | [relay-hub/模型能力核验.md](relay-hub/模型能力核验.md) |
+| relay-hub：对话接口 `/api/llm/**` | 会话/消息存储、上下文预算、压缩召回、`chat.*` 配置、看板 `/__dashboard` 路径或跨项目接入对话 | 仓库 [relay-hub/README.md](../relay-hub/README.md)「对话接口 `/api/llm/**` 完整说明」；跨项目目录 `D:\projs\docs\ARCHITECTURE.md` |
 | relay-hub：发布工具 | 要换 build 上线：生成带预检和自动回滚的切换脚本、本机沙箱试跑、远端脚本独立跑法、这次踩的坑 | [relay-hub/scripts/deploy/README.md](relay-hub/scripts/deploy/README.md) |
 
-脚本在 [relay-hub/scripts/](relay-hub/scripts/)，历史版本（回滚用）在 [relay-hub/builds/](relay-hub/builds/)。开发母本在 `D:\projs\ai-agents\relay-hub\relay-retry-proxy.mjs`（2026-12-17a 起还有同目录 `core\*.mjs` 八个模块，整份一起复制）。AnZhi-PC 运行目录暂仍是 `D:\relay-dashboard`（与 `D:\rx-mimic` 同级，不走 Syncthing）。
+脚本在 [relay-hub/scripts/](relay-hub/scripts/)，历史版本（回滚用）在 [relay-hub/builds/](relay-hub/builds/)。开发母本在 `D:\projs\ai-agents\relay-hub\relay-retry-proxy.mjs`（连同同目录 `core\*.mjs` 共 19 个 core 模块，整份一起复制）。看板路径自 `2026-12-29a` 起为 `/__dashboard`（原 `/__relay_proxy_recent` 停用本地回 404），另有对话接口 `/api/llm/**`。AnZhi-PC 运行目录暂仍是 `D:\relay-dashboard`（与 `D:\rx-mimic` 同级，不走 Syncthing）。
 
 已有的项目文档（不重复写，只链接）：
 

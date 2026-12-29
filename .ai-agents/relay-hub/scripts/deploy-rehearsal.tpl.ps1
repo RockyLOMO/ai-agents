@@ -59,13 +59,13 @@ $h = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__r
 "PW length=$($pw.Length) user=$u"
 # 2026-12-17a: every admin endpoint requires Basic auth (same credentials, no localhost exemption): no auth -> 401, bad password -> 401,
 # no recent_page_user / hash in the config -> 403. Older builds (16h) let local direct calls through without auth (the extra checks below show the difference)
-$r0 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code} %{content_type}" http://127.0.0.1:6026/__relay_proxy_recent) -join ''
+$r0 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code} %{content_type}" http://127.0.0.1:6026/__dashboard) -join ''
 "LOCAL_NOAUTH " + $r0
-$r1 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -H "Host: new-api.gaojihealth.cn" http://127.0.0.1:6026/__relay_proxy_recent) -join ''
+$r1 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -H "Host: new-api.gaojihealth.cn" http://127.0.0.1:6026/__dashboard) -join ''
 "REMOTE_NOAUTH " + $r1
-$r2 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -u "${u}:wrong" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__relay_proxy_recent?tab=groups") -join ''
+$r2 = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -u "${u}:wrong" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__dashboard?tab=groups") -join ''
 "REMOTE_WRONGPW " + $r2
-$ra = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__relay_proxy_recent?ajax=1&tab=recent") -join ''
+$ra = (& curl.exe -s --noproxy "*" -m 5 -o NUL -w "%{http_code}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__dashboard?ajax=1&tab=recent") -join ''
 "REMOTE_AJAX_NOAUTH " + $ra
 $tok = (Get-Content "$kd\keys.json" -Raw -Encoding UTF8 | ConvertFrom-Json).keys[0].key
 $hmNow = (Get-Date).ToString('HHmm')   # 2026-12-16h: $nightNow was worked out above (from the live config). The blocks below send real requests to New API -> skipped at night (the NIGHT block at the end still checks the rule itself)
@@ -89,7 +89,7 @@ $gl = @(Get-Content 'C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\rehearsal\tes
 "OPEN503 " + $(if ($h -match '"fallbackOpen":(\{[^}]*\})*') { $Matches[0] } else { 'n/a' })
 $h = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__relay_proxy_health) -join ''
 "OPEN503 " + $(if ($h -match '"fallbackOpen":(\{.*?"keyPool")') { $Matches[1] } else { 'n/a' })
-$rc = (& curl.exe -s --noproxy "*" -m 8 -o "$rh\page.json" -w "%{http_code}" -u "${u}:${pw}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__relay_proxy_recent?json=1") -join ''
+$rc = (& curl.exe -s --noproxy "*" -m 8 -o "$rh\page.json" -w "%{http_code}" -u "${u}:${pw}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__dashboard?json=1") -join ''
 $j2 = [IO.File]::ReadAllText("$rh\page.json", [Text.Encoding]::UTF8)
 "REMOTE_OK http=$rc json_len=" + $j2.Length
 $o2 = $j2 | ConvertFrom-Json
@@ -100,28 +100,28 @@ $x0 = @($o2.recent)[0]
 "USAGE hours=" + $o2.usage.hours + " step_min=" + $o2.usage.step_min + " total=" + $o2.usage.total + " failed=" + $o2.usage.failed + " buckets=" + @($o2.usage.buckets).Count + " nonzero=" + @($o2.usage.buckets | Where-Object { $_.n }).Count + " series=" + ((@($o2.usage.series) | ForEach-Object { "$($_.group)=$($_.calls)/peak$($_.peak)" }) -join ' ') + " cost=" + $o2.usage.cost
 "QUOTA total=" + $o2.usage.quota.total + " rows=" + @($o2.usage.quota.rows).Count + " hasField=" + ($null -ne $o2.usage.quota) + " sum=" + ((@($o2.usage.quota.rows) | ForEach-Object { $_.calls } | Measure-Object -Sum).Sum) + " rows=" + ((@($o2.usage.quota.rows) | ForEach-Object { "$($_.group)|$($_.key)|$($_.model)|$($_.calls)" }) -join ' ')   # quota errors in the last 24h (group / key / model); usually 0 right after a restart
 "COLORS groups=" + ((@($o2.groups) | ForEach-Object { $_.group + ':' + $_.color }) -join ' ') + " distinctKeys=" + @(@($o2.colors.keys.PSObject.Properties) | ForEach-Object { $_.Value } | Sort-Object -Unique).Count + " paletteN=" + @($o2.palettes.keys).Count
-$html = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__relay_proxy_recent) -join "`n"
+$html = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__dashboard) -join "`n"
 "HTML len=" + $html.Length + " scripts=" + ([regex]::Matches($html, '<script>')).Count + " noMeta5s=" + (-not $html.Contains('http-equiv="refresh" content="5"')) + " noscript30=" + $html.Contains('<noscript><meta http-equiv="refresh" content="30"></noscript>') + " hasHeadTabsPane=" + ($html.Contains('<div id="head">') -and $html.Contains('<nav id="tabs" class="tabs">') -and $html.Contains('<div id="pane">')) + " hoverCols=" + ([regex]::Matches($html, '<g class="x">')).Count + " tabLinks=" + ([regex]::Matches($html, 'href="\?tab=')).Count + " onUsage=" + $html.Contains('<a class="on" href="?tab=usage">') + " uu=" + $html.Contains('<div class="uu">') + " svg660=" + ([regex]::Matches($html, 'viewBox="0 0 660 290"')).Count + " svgLegendAdjacent=" + ([regex]::Matches($html, '</svg><table class="ut">')).Count + " fit=" + $html.Contains('function fit()') + " noteSpans=" + ([regex]::Matches($html, 'class="nt"')).Count + " nonScalingStroke=" + ([regex]::Matches($html, 'vector-effect:non-scaling-stroke')).Count + " plainKeyLeak=" + ($html.Contains($tok))
 "KEYINFO " + ((@($o2.groups | ForEach-Object { $_.keys }) | ForEach-Object { $_.label + '=' + $_.group + '/' + $_.relayGroup + '/' + @($_.models).Count + '/' + [bool]$_.infoAt }) -join ' ')   # pool group / relay group (asked by the proxy after the pool loads) / model count / probed
 "QUOTA_HTML block=" + [regex]::IsMatch($html, '</table></section>\s*</div>\s*<section class="q"><h3>') + " items=" + ([regex]::Matches($html, '<div class="qi" tabindex="0"')).Count + " qpop=" + $html.Contains('<div id="qpop" class="qpop" role="dialog" hidden></div>') + " qhJs=" + $html.Contains("pane.style.setProperty('--qh', qh + 'px')") + " chCss=" + $html.Contains('var(--qh,60px)')   # the quota block sits under the two charts
 "TOKENS " + ($o2.usage.tokens | ConvertTo-Json -Compress) + " tps=" + $o2.usage.tps + " legendTokCols=" + ([regex]::Matches($html, 'class="n" title=')).Count   # usage.tokens + usage.tps and the titled numeric cells in the legend tables (2026-12-16c: the merged billing-tokens column + tps in the per-model legend)
-$aj = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent?ajax=1&tab=usage") -join ''
+$aj = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard?ajax=1&tab=usage") -join ''
 $oaj = $aj | ConvertFrom-Json
 "AJAX fields=" + ((@($oaj.PSObject.Properties) | ForEach-Object { $_.Name }) -join ',') + " tab=" + $oaj.tab + " paneHasSvg=" + $oaj.pane.Contains('<svg') + " tabsOnUsage=" + $oaj.tabs.Contains('<a class="on" href="?tab=usage">') + " paneLen=" + $oaj.pane.Length
-$hr = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent?tab=recent") -join "`n"
+$hr = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard?tab=recent") -join "`n"
 "TAB_RECENT rows=" + ([regex]::Matches($hr, 'tr class="r"')).Count + " svg=" + $hr.Contains('<svg') + " onRecent=" + $hr.Contains('<a class="on" href="?tab=recent">') + " rgCol=" + $hr.Contains('>' + [char]0x7EC4 + ' - ' + [char]0x4E2D + [char]0x8F6C + [char]0x5206 + [char]0x7EC4 + '</th>') + " sidCol=" + $hr.Contains('>' + [char]0x4F1A + [char]0x8BDD + [char]0x6458 + [char]0x8981 + '</th>') + " billCol=" + $hr.Contains('>' + [char]0x8BA1 + [char]0x8D39 + ' tokens</th>') + " thCount=" + ([regex]::Matches($hr, '<th[ >]')).Count + " tpsCol=" + $hr.Contains('>' + [char]0x901F + [char]0x7387 + '</th>') + " tpsCells=" + ([regex]::Matches($hr, ' tok/s</span>')).Count + " tokParts=" + ([regex]::Matches($hr, [string][char]0x975E + [char]0x7F13 + [char]0x5B58 + [char]0x8BFB)).Count + " rgCells=" + ([regex]::Matches($hr, 'class="rgc"')).Count + " sizeCols=" + $hr.Contains(('>' + [char]0x8BF7 + [char]0x6C42 + [char]0x5927 + [char]0x5C0F + '</th><th class="n">' + [char]0x9996 + [char]0x5B57 + [char]0x8282 + '</th>'))
-$hg = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent?tab=groups") -join "`n"
+$hg = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard?tab=groups") -join "`n"
 "TAB_GROUPS rows=" + ([regex]::Matches($hg, 'tr class="gr"')).Count + " svg=" + $hg.Contains('<svg') + " onGroups=" + $hg.Contains('<a class="on" href="?tab=groups">') + " notesHeader=" + $hg.Contains(('<th>' + [char]0x7EC4 + ' ' + [char]0xB7 + ' ' + [char]0x5907 + [char]0x6CE8 + '</th>')) + " noteSpans=" + ([regex]::Matches($hg, 'class="nt"')).Count + " badgeTitles=" + ([regex]::Matches($hg, 'title="(rocky|hxj|mse|czc)">')).Count
 "LOG " + (@(Get-Content 'C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\rehearsal\test.log' -Encoding UTF8 | Where-Object { $_ -match ' 200 POST ' } | Select-Object -Last 1) -join '')
 # FORCE (2026-12-16f): the force-model endpoint on the rehearsal instance. Only harmless requests: a non-JSON body (415) and an unknown session (404) - nothing is changed.
 [IO.File]::WriteAllText("$rh\force.json", '{"session":"abcdef012345","model":"glm-5.4"}', (New-Object Text.UTF8Encoding($false)))
-$pf1 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -o NUL -w "%{http_code}" -X POST -H "content-type: text/plain" --data-binary "@$rh\force.json" "http://127.0.0.1:6026/__relay_proxy_recent?force=1") -join ''
-$pf2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\force.json" "http://127.0.0.1:6026/__relay_proxy_recent?force=1") -join ''
-$hs2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent?ajax=1&tab=sessions") -join ''
+$pf1 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -o NUL -w "%{http_code}" -X POST -H "content-type: text/plain" --data-binary "@$rh\force.json" "http://127.0.0.1:6026/__dashboard?force=1") -join ''
+$pf2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\force.json" "http://127.0.0.1:6026/__dashboard?force=1") -join ''
+$hs2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard?ajax=1&tab=sessions") -join ''
 $os2 = $hs2 | ConvertFrom-Json
 "FORCE plain=" + $pf1 + " unknown=" + $pf2 + " selects=" + ([regex]::Matches($os2.pane, 'class="fm( on)?" data-sid=')).Count + " options=" + ([regex]::Matches($os2.pane, '<option value=')).Count
 # PERSIST (2026-12-16d): save -> forced kill (same as stopping the scheduled task) -> start again -> the recent records and the 24h counters must be back.
-$sv = (& curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -X POST "http://127.0.0.1:6026/__relay_proxy_recent?save=1") -join ''
+$sv = (& curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -X POST "http://127.0.0.1:6026/__dashboard?save=1") -join ''
 "PERSIST save=" + $(if ($sv -match '^\{') { $sv } else { 'n/a' }) + " file=" + $(if (Test-Path "$rh\state.json") { (Get-Item "$rh\state.json").Length.ToString() + ' bytes' } else { 'missing' }) + " tmpLeft=" + (Test-Path "$rh\state.json.tmp")
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'rehearsal\\relay-retry-proxy\.mjs' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Milliseconds 500
@@ -129,7 +129,7 @@ Start-Process -FilePath $node -ArgumentList ('"{0}"' -f "$rh\relay-retry-proxy.m
 Start-Sleep -Seconds 4
 $hp = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__relay_proxy_health) -join ''
 "PERSIST after_restart build=" + $(if ($hp -match '"build":"([^"]+)"') { $Matches[1] } else { '?' }) + " persist=" + $(if ($hp -match '"persist":(\{.*?\}|null)') { $Matches[1] } else { 'n/a' })
-$rc2 = (& curl.exe -s --noproxy "*" -m 8 -o "$rh\page2.json" -w "%{http_code}" -u "${u}:${pw}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__relay_proxy_recent?json=1") -join ''
+$rc2 = (& curl.exe -s --noproxy "*" -m 8 -o "$rh\page2.json" -w "%{http_code}" -u "${u}:${pw}" -H "Host: new-api.gaojihealth.cn" "http://127.0.0.1:6026/__dashboard?json=1") -join ''
 $o3 = [IO.File]::ReadAllText("$rh\page2.json", [Text.Encoding]::UTF8) | ConvertFrom-Json
 "PERSIST recent before=" + @($o2.recent).Count + " after=" + @($o3.recent).Count + " usage.total before=" + $o2.usage.total + " after=" + $o3.usage.total + " sameRecords=" + ((@($o2.recent | ForEach-Object { "$($_.at)|$($_.status)|$($_.ms)" }) -join ';') -eq (@($o3.recent | ForEach-Object { "$($_.at)|$($_.status)|$($_.ms)" }) -join ';')) + " jsonPersist=" + ($o3.persist | ConvertTo-Json -Compress)
 # NIGHT / SETTINGS / NOTE (2026-12-16h): the settings endpoint of the rehearsal instance - still the one the PERSIST block restarted above (it runs on a COPY of the live
@@ -139,17 +139,17 @@ $o3 = [IO.File]::ReadAllText("$rh\page2.json", [Text.Encoding]::UTF8) | ConvertF
 # that would go to New API goes to OpenCode instead (model deepseek-v4.1-flash, OpenCode's key); a credential that is not in the pool -> 503; GET /v1/models -> 503.
 # 5) notes: an unknown session -> 404.
 $cfgHash0 = (Get-FileHash "$rh\relay-proxy.config.json" -Algorithm SHA256).Hash
-$st = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent?settings=1") -join ''
+$st = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard?settings=1") -join ''
 $os = $st | ConvertFrom-Json
 "SETTINGS fields=" + ((@($os.PSObject.Properties) | ForEach-Object { $_.Name }) -join ',') + " refreshS=" + $os.refreshS + " night=" + ($os.night | ConvertTo-Json -Compress) + " session=" + ($os.session | ConvertTo-Json -Compress) + " pool=" + ($os.pool | ConvertTo-Json -Compress) + " groups=" + ((@($os.groups) | ForEach-Object { $_.group + ':' + $_.weight + '/' + $_.keys }) -join ' ') + " routingKeys=" + ((@($os.routing.PSObject.Properties) | ForEach-Object { $_.Name }) -join ',') + " restartNeeded=" + $os.restartNeeded + " cli=" + @($os.cli).Count + " groupsHtmlRows=" + ([regex]::Matches([string]$os.groupsHtml, 'class="gw"')).Count + " keyLeak=" + ($st.Contains($tok)) + " hashLeak=" + ([bool]$c.recent_page_pass_sha256 -and $st.Contains($c.recent_page_pass_sha256)) + " poolPathLeak=" + ($st.Contains('keys.json'))
 [IO.File]::WriteAllText("$rh\bad.json", '{"refreshS":2}', (New-Object Text.UTF8Encoding($false)))
-$nb = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\bad.json" "http://127.0.0.1:6026/__relay_proxy_recent?settings=1") -join ''
+$nb = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\bad.json" "http://127.0.0.1:6026/__dashboard?settings=1") -join ''
 "SETTINGS_BAD " + $nb + " fileUnchanged=" + ((Get-FileHash "$rh\relay-proxy.config.json" -Algorithm SHA256).Hash -eq $cfgHash0)
 $nf = (Get-Date).AddMinutes(-10).ToString('HH:mm'); $nt = (Get-Date).AddMinutes(10).ToString('HH:mm')
 [IO.File]::WriteAllText("$rh\ok.json", ('{"refreshS":12,"night":{"enabled":true,"from":"' + $nf + '","to":"' + $nt + '"}}'), (New-Object Text.UTF8Encoding($false)))
-$ok = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\ok.json" "http://127.0.0.1:6026/__relay_proxy_recent?settings=1") -join ''
+$ok = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\ok.json" "http://127.0.0.1:6026/__dashboard?settings=1") -join ''
 $hn = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" http://127.0.0.1:6026/__relay_proxy_health) -join ''
-$hp = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__relay_proxy_recent") -join ''
+$hp = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" "http://127.0.0.1:6026/__dashboard") -join ''
 "SETTINGS_OK " + $ok + " fileChanged=" + ((Get-FileHash "$rh\relay-proxy.config.json" -Algorithm SHA256).Hash -ne $cfgHash0) + " tmpLeft=" + (Test-Path "$rh\.syncthing.relay-proxy.config.json.tmp") + " health=" + $(if ($hn -match '"night":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " refreshS=" + $(if ($hn -match '"refreshS":(\d+)') { $Matches[1] } else { '?' }) + " title=" + ($hp.Contains('<title>relay-hub')) + " gear=" + ($hp.Contains('id="gear"')) + " dialog=" + ($hp.Contains('<dialog id="dlg"')) + " oldLabel=" + ($hp.Contains([string][char]0x65E7 + [char]0x6570 + [char]0x636E))
 # 2026-12-16h: real OpenCode Go returns 400 MissingSessionID without a session hint (x-opencode-session or x-claude-code-session-id); real Claude Code clients always send x-claude-code-session-id, so this night re-route check sends it too
 $nr = (& curl.exe -s --noproxy "*" -m 90 -o NUL -D - -w "STATUS=%{http_code}" -H "Authorization: Bearer $tok" -H "x-api-key: $tok" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" -H "x-claude-code-session-id: 00000000-0000-4000-8000-00000000a17e" --data-binary "@$rh\req.json" http://127.0.0.1:6026/v1/messages) -join "`n"
@@ -158,7 +158,7 @@ $r503 = (& curl.exe -s --noproxy "*" -m 20 -o NUL -w "%{http_code}" -H "Authoriz
 $m503 = (& curl.exe -s --noproxy "*" -m 20 -o NUL -w "%{http_code}" -H "Authorization: Bearer $tok" http://127.0.0.1:6026/v1/models) -join ''
 "NIGHT stranger=" + $r503 + " models=" + $m503
 [IO.File]::WriteAllText("$rh\note.json", '{"session":"abcdef012345","note":"x"}', (New-Object Text.UTF8Encoding($false)))
-$nt2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\note.json" "http://127.0.0.1:6026/__relay_proxy_recent?note=1") -join ''
+$nt2 = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -w "|%{http_code}" -X POST -H "content-type: application/json" --data-binary "@$rh\note.json" "http://127.0.0.1:6026/__dashboard?note=1") -join ''
 "NOTE unknown=" + $nt2
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'rehearsal\\relay-retry-proxy\.mjs' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Milliseconds 500

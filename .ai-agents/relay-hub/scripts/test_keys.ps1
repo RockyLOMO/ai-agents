@@ -20,7 +20,7 @@ function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__
 function Clear-Hits { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__clear | Out-Null }
 function KeyHits { @((Get-State).keyHits) }
 $Auth = @('-u', 'admin:kit-pass-2026')            # 管理端点的口令（2026-12-17 起一律要：本机也没有豁免；假口令在 scripts/lib/relay-test-kit.mjs 里）
-function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载按稳定 ID 保留熔断，不再顺带清）
+function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__dashboard?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载按稳定 ID 保留熔断，不再顺带清）
 function Get-Health { curl.exe -s --noproxy '*' -m 3 @Auth http://127.0.0.1:8419/__relay_proxy_health | ConvertFrom-Json }
 function Reset-Pool { Set-Mock 'm4=up'; Set-Mock 'glm=up'; Set-Mock 'kimi=up'; foreach ($k in 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'stranger') { Set-Mock "key=$k&mode=up"; Set-Mock "noacc=${k}:x:off" }; Reload-Keys; Clear-Hits }   # 顺带取消各 key 的「令牌无权访问模型」
 function Reload-Keys { (Get-Item "$kf\keys.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3; Reset-Cool; Clear-Hits }   # 触发 key 池热加载，再用管理接口清空熔断
@@ -356,7 +356,7 @@ Set-Mock 'noacc=k4:minimax-m4:en'; Clear-Hits                           # k4（�
 $codes = @{}; $null = 1..27 | ForEach-Object { $r = Send-M4 $ClientOk; $codes["$($r.Code)|$($r.Model)"] = 1 + [int]$codes["$($r.Code)|$($r.Model)"] }
 $kh = @(KeyHits); $i4 = [array]::IndexOf($kh, 'minimax-m4@k4')
 Check 'T1 27 个 M4 请求全部 200（客户端一次都没见到 403）；k4 对 minimax-m4 只被试了 1 次，紧跟的那一次是换 key 后的 M4' ($codes.Count -eq 1 -and $codes['200|'] -eq 27 -and $i4 -eq 0 -and $kh.Count -eq 28 -and $kh[1] -match '^minimax-m4@k[12356]$' -and @($kh | Where-Object { $_ -match '@k4$' }).Count -eq 1) (($codes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') + " hits=$($kh.Count) at=$i4 next=$($kh[$i4 + 1])"
-$j = curl.exe -s --noproxy '*' -m 5 @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?json=1' | ConvertFrom-Json
+$j = curl.exe -s --noproxy '*' -m 5 @Auth 'http://127.0.0.1:8419/__dashboard?json=1' | ConvertFrom-Json
 $k4 = @($j.groups[0].keys | Where-Object { $_.label -eq '#4(…k4)' })[0]
 $log = [IO.File]::ReadAllText("$kf\relay-proxy.log", $utf8)
 Check 'T2 页面上 k4 的状态是「暂不用于 minimax-m4（30 分钟）」；日志：key 切换 #4(…k4)：上游 403「… This token has no access to model minimax-m4 …」；30 分钟内不用它请求 minimax-m4' ($k4.state -eq '暂不用于 minimax-m4（30 分钟）' -and $k4.usable -eq $false -and $log -match 'key 切换 #4\(…k4\)：上游 403「\{"error":\{"code":"","message":"This token has no access to model minimax-m4","type":"new_api_error"\}\}」；30 分钟内不用它请求 minimax-m4') "state=$($k4.state) usable=$($k4.usable)"

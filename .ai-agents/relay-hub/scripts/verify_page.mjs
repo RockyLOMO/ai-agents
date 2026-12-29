@@ -8,7 +8,7 @@ const BUILD = process.argv[2] || '2026-12-25c', outDir = process.argv[3] || '';
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass) throw new Error('credential file format changed');
-const base = 'https://cloud.f-li.cn:6015/__relay_proxy_recent';
+const base = 'https://cloud.f-li.cn:6015/__dashboard';
 const CRLF2 = String.fromCharCode(13, 10, 13, 10);
 function get(auth, suffix = '') {                                   // 返回 { status, build, body }。本机 curl 走正向代理（HTTPS_PROXY），响应头前面会多一段 CONNECT 的 "200 Connection established"，状态码以 curl 自己报的为准
   const out = execFileSync('curl.exe', ['-s', '-m', '25', '-D', '-', '-w', '\n__STATUS__%{http_code}', '-K', '-', base + suffix], { input: auth ? `user = "${auth}"\n` : '', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });

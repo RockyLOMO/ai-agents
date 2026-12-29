@@ -65,8 +65,8 @@ const ok = (v, what) => { n++; assert.ok(v, what); };
 const ADMIN = 'Basic ' + Buffer.from('tester:s3cret').toString('base64');   // 管理口令：2026-12-17 起管理端点一律要（没有"本机直连不用口令"）
 const get = (p, headers = {}) => fetch(relay + p, { headers: { connection: 'close', authorization: ADMIN, ...headers } });
 const health = async () => (await get('/__relay_proxy_health')).json();
-const state = async () => (await get('/__relay_proxy_recent?json=1')).json();
-const save = () => fetch(relay + '/__relay_proxy_recent?save=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST（GET 回 405、不写盘）
+const state = async () => (await get('/__dashboard?json=1')).json();
+const save = () => fetch(relay + '/__dashboard?save=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST（GET 回 405、不写盘）
 const rawReq = (method, p, headers = {}) => new Promise((res, rej) => { const r = http.request({ host: '127.0.0.1', port, path: p, method, headers, agent: false }, x => { x.setEncoding('utf8'); let b = ''; x.on('data', c => { b += c; }); x.on('end', () => res({ status: x.statusCode, body: b })); }); r.on('error', rej); r.end(); });   // fetch 不让改 Host 头，冒充"经入口进来"要用这个
 const rawGet = (p, headers) => rawReq('GET', p, headers);
 const logText = (dir = 'p') => { try { return fs.readFileSync(path.join(root, dir, 'proxy.log'), 'utf8'); } catch { return ''; } };
@@ -100,9 +100,9 @@ try {
   // ---- 1. 没配 persist_file：和以前一样 ----
   setConfig(); setTime('10:00:00'); await start();
   eq((await health()).persist, null, '1a health.persist 没开时是 null');
-  const page0 = await (await get('/__relay_proxy_recent')).text();
+  const page0 = await (await get('/__dashboard')).text();
   ok(page0.includes('近 24h 数据 <b>仅内存</b>') && page0.includes('只放内存，重启清零') && !page0.includes('已落盘'), '1b 没开时页面还是「仅内存」「只放内存，重启清零」');
-  ok((await (await get('/__relay_proxy_recent?tab=sessions')).text()).includes('· 重启清空 · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '1b2 没开时会话页的标题还是「重启清空」');
+  ok((await (await get('/__dashboard?tab=sessions')).text()).includes('· 重启清空 · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>'), '1b2 没开时会话页的标题还是「重启清空」');
   eq((await state()).persist, null, '1c JSON.persist 没开时是 null');
   const s0 = await save(); eq([s0.status, (await s0.json()).why], [409, 'off'], '1d 没开时 POST ?save=1 回 409 off');
   const noAuth = await fetch(relay + '/__relay_proxy_health');
@@ -119,9 +119,9 @@ try {
   // ---- 2. 配了 persist_file（间隔 5 秒）----
   setConfig(ON); setTime('10:00:00'); await start();
   eq((await health()).persist, { file: STATE, intervalS: 5, savedAt: null, savedBuild: '', bytes: 0, saves: 0, schema: 2, loadedAt: null, loadedBuild: '', dirty: false, error: '' }, '2a health.persist：文件、间隔 5 秒、还没存过也没读过；schema = 2');
-  const page1 = await (await get('/__relay_proxy_recent')).text();
+  const page1 = await (await get('/__dashboard')).text();
   ok(page1.includes('近 24h 数据 <b>已落盘</b>') && page1.includes('落盘保存，重启不丢') && page1.includes(STATE) && !page1.includes('仅内存'), '2b 开了以后页面写「已落盘」「落盘保存，重启不丢」，悬停能看到文件');
-  const pageS = await (await get('/__relay_proxy_recent?tab=sessions')).text();
+  const pageS = await (await get('/__dashboard?tab=sessions')).text();
   ok(pageS.includes('· 重启不丢 · 倒数第二列可调并发优先级 · 最后一列可以强制模型 · 会话 ID 后面的 ✎ 可以写备注</span></h2>') && !pageS.includes('重启清空'), '2b2 会话页的标题也改成「重启不丢」');
   ok(!fs.existsSync(STATE) && !fs.existsSync(path.dirname(STATE)), '2c 目录还没建、文件还没有');
   await call({ id: A, extra: { sample: [100, 20, 2000, 50] }, want: glm });
@@ -142,11 +142,11 @@ try {
   const j1 = await state();
   eq([j1.persist.dirty, j1.persist.savedAt, j1.persist.bytes, j1.persist.saves], [false, new Date(saved().savedAt).toISOString(), r1.bytes, r1.saves], '2k JSON.persist：刚存过、不脏');
   const file2 = fs.readFileSync(STATE, 'utf8');
-  const g2j = await rawGet('/__relay_proxy_recent?save=1', auth);
+  const g2j = await rawGet('/__dashboard?save=1', auth);
   eq([g2j.status, /要用 POST/.test(g2j.body), fs.readFileSync(STATE, 'utf8') === file2], [405, true, true], '2j 旧的"本机直连 GET ?save=1"不再写盘：带对口令也回 405，文件没动');
-  const p2j = await rawReq('POST', '/__relay_proxy_recent?save=1', { host: 'relay.example', 'content-type': 'application/json' });
+  const p2j = await rawReq('POST', '/__dashboard?save=1', { host: 'relay.example', 'content-type': 'application/json' });
   eq([p2j.status, /需要用户名和口令/.test(p2j.body), fs.readFileSync(STATE, 'utf8') === file2], [401, true, true], '2j2 不带口令的 POST：401，不写盘');
-  const p2k = await rawReq('POST', '/__relay_proxy_recent?save=1', auth);
+  const p2k = await rawReq('POST', '/__dashboard?save=1', auth);
   eq([p2k.status, JSON.parse(p2k.body).ok, JSON.parse(p2k.body).saves], [200, true, r1.saves + 1], '2j3 带口令的 POST 就能存：Host 是入口的域名也一样（口令对了不分从哪来）');
   const st = saved(), raw = fs.readFileSync(STATE, 'utf8');
   eq([st.v, st.build, st.recent.length, st.sessions.length], [2, BUILD, 6, 2], '2l 状态文件：v = 2、build、6 条最近记录、2 个会话');
@@ -359,7 +359,7 @@ try {
   eq(saved().sessions.map(x => x[0]).sort(), [digest(X), digest(Y), digest(Z)].sort(), '10d 来过请求的会话都换成了完整的键');
 
   // ---- 10e. 24d cliId 与 priority 落盘重启保留 + 旧状态无 cliId/priority 兼容回退 12 位摘要 ----
-  const prRes = await fetch(relay + '/__relay_proxy_recent?priority=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: JSON.stringify({ session: idOf(X), priority: 1 }) });
+  const prRes = await fetch(relay + '/__dashboard?priority=1', { method: 'POST', headers: { authorization: ADMIN, 'content-type': 'application/json' }, body: JSON.stringify({ session: idOf(X), priority: 1 }) });
   eq(prRes.status, 200, '10e 设置 X 优先级为 1');
   await save();
   const st10e = saved();
@@ -372,7 +372,7 @@ try {
   const j10f = await state();
   const sx = j10f.sessions.find(s => s.id === idOf(X)), sy = j10f.sessions.find(s => s.id === idOf(Y));
   const rx = j10f.recent.find(r => r.session === idOf(X));
-  const hs10f = await (await get('/__relay_proxy_recent?tab=sessions')).text();
+  const hs10f = await (await get('/__dashboard?tab=sessions')).text();
   eq([sx?.priority, sx?.cliId, rx?.cliId, sy?.priority, sy?.cliId], [1, X.toLowerCase(), X.toLowerCase(), undefined, undefined], '10f 重启后 X 的 priority=1 和 cliId（会话+最近记录）保留，旧会话 Y 无 cliId/priority 兼容读回');
   ok(hs10f.includes(`data-copy="${X.toLowerCase()}"`) && hs10f.includes(`>${X.toLowerCase().slice(0, 8)}</code>`) && hs10f.includes(`<code class="sid" title="会话摘要 ${idOf(Y)}`), '10g 页面上 X 展示 8 位 UUID+data-copy，无 cliId 的 Y 退回 12 位摘要');
 

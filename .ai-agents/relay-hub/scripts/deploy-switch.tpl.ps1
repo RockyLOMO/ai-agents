@@ -38,6 +38,22 @@ function InFlightText($j, $text) {   # 2026-12-22: inFlight = requests in flight
   return '?'
 }
 
+function Invoke-AdminCurl($pathAndQuery, $usePost, $withAuth) {
+  $ca = @('-s', '--noproxy', '*', '-m', '10', '-w', "`n__STATUS__%{http_code}")
+  if ($withAuth) { $ca += @('-u', "${u}:${pw}") }
+  if ($usePost) { $ca += @('-X', 'POST') }
+  $out = (& curl.exe @($ca + "http://127.0.0.1:6016$pathAndQuery")) -join "`n"
+  $si = $out.LastIndexOf('__STATUS__'); if ($si -lt 0) { return @('', '0') }
+  return @($out.Substring(0, $si).Trim(), $out.Substring($si + 10).Trim())
+}
+
+# Pre-stop calls talk to the OLD build: try legacy path first (old builds forward /__dashboard upstream!), fall back to /__dashboard on non-200/non-page JSON.
+function Get-PageJson {
+  $r = Invoke-AdminCurl '/__relay_proxy_recent?json=1' $false $true
+  if ($r[1] -ne '200' -or -not ($r[0] -match '"recent"')) { $r = Invoke-AdminCurl '/__dashboard?json=1' $false $true }
+  return $r
+}
+
 $chk = CheckStage $d '__SH__'
 $ok = [bool]$chk[0]; $why = [string]$chk[1]
 "SYNC script=$hs ok=$ok build=$why staged_config_new=$(Test-Path "$d\relay-proxy.config.json.new")"
@@ -57,24 +73,20 @@ while ([DateTime]::UtcNow.Ticks -lt $deadline -and ($h2 -match '"inFlight":[1-9]
   Start-Sleep -Milliseconds 500
   $h2 = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''
   $n++
-  if ($newAt -eq 0) { $pj = $null; try { $pj = ((& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" "http://127.0.0.1:6016/__relay_proxy_recent?json=1") -join '') | ConvertFrom-Json } catch { $pj = $null }; foreach ($r in @($pj.recent)) { if (([long]$r.at - [long]$r.ms) -gt $q0) { $newAt = [DateTime]::UtcNow.Ticks; break } } }
+  if ($newAt -eq 0) { $pj = $null; try { $pj = ((Get-PageJson)[0]) | ConvertFrom-Json } catch { $pj = $null }; foreach ($r in @($pj.recent)) { if (([long]$r.at - [long]$r.ms) -gt $q0) { $newAt = [DateTime]::UtcNow.Ticks; break } } }
 }
 
 $hj2 = $null; try { $hj2 = $h2 | ConvertFrom-Json } catch { $hj2 = $null }
 "QUIET waitedPolls=$n inFlight=" + (InFlightText $hj2 $h2) + $(if ($h2 -match '"inFlight":[1-9]') { $(if ($newAt -ne 0) { '  (clients still sending: switched 5 s after the first request that started during the wait, ~6s, interrupted requests are retried by clients)' } else { '  (still busy after 1 min: switching anyway, ~6s, interrupted requests are retried by clients)' }) } else { '' })
 # SAVE (2026-12-17a): state-changing admin actions are POST only, with Basic auth (GET ?save=1 -> 405). Older builds (16d..16h) took GET ?save=1
 # from localhost without auth -> fallback keeps the first switch to this build able to save too.
-$s = (& curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -X POST -w "`n__STATUS__%{http_code}" "http://127.0.0.1:6016/__relay_proxy_recent?save=1") -join "`n"
-$si = $s.LastIndexOf('__STATUS__'); $sc = $s.Substring($si + 10).Trim(); $sb = $s.Substring(0, $si).Trim()
-if ($sc -ne '200' -or $sb -notmatch '^\{') {
-  $s = (& curl.exe -s --noproxy "*" -m 10 -w "`n__STATUS__%{http_code}" "http://127.0.0.1:6016/__relay_proxy_recent?save=1") -join "`n"
-  $si = $s.LastIndexOf('__STATUS__'); $sc = $s.Substring($si + 10).Trim(); $sb = $s.Substring(0, $si).Trim()
-}
+$s = Invoke-AdminCurl '/__dashboard?save=1' $true $true; $sc = $s[1]; $sb = $s[0]
+if ($sc -ne '200' -or $sb -notmatch '"ok":true') { $s = Invoke-AdminCurl '/__relay_proxy_recent?save=1' $true $true; $sc = $s[1]; $sb = $s[0] }
+if ($sc -ne '200' -or $sb -notmatch '^\{') { $s = Invoke-AdminCurl '/__relay_proxy_recent?save=1' $false $false; $sc = $s[1]; $sb = $s[0] }
 
 "SAVE_BEFORE_STOP http=" + $sc + " " + $(if ($sb -match '^\{') { $sb } else { 'n/a (this build cannot save)' })
-# SEED (first switch to 2026-12-16d only): a build older than 16d cannot save, so its page JSON (?json=1, with the admin credentials) is written to the state file as a seed instead;
-# 16d converts it on first start (charts, recent records and quota rows come back; sessions do not). Needs persist_file in the live config; never overwrites an existing state file.
-if ($sc -ne '200' -or $sb -notmatch '"ok":true') { $pf = (Get-Content "$d\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json).persist_file; if ($pf -and -not (Test-Path $pf)) { New-Item -ItemType Directory -Force (Split-Path $pf) | Out-Null; & curl.exe -s --noproxy "*" -m 10 -u "${u}:${pw}" -o $pf "http://127.0.0.1:6016/__relay_proxy_recent?json=1"; "SEED old build cannot save: its page JSON was written to the state file as a seed (" + $(if (Test-Path $pf) { (Get-Item $pf).Length.ToString() + ' bytes' } else { 'FAILED' }) + ") -> " + $pf } else { "SEED skipped: persist_file is not in the live config, or the state file already exists" } }
+# SEED (first switch from a build that cannot save): its ?json=1 page JSON (with the admin credentials) is written as a seed instead.
+if ($sc -ne '200' -or $sb -notmatch '"ok":true') { $pf = (Get-Content "$d\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json).persist_file; if ($pf -and -not (Test-Path $pf)) { New-Item -ItemType Directory -Force (Split-Path $pf) | Out-Null; $pj = (Get-PageJson)[0]; [IO.File]::WriteAllText($pf, $pj, [Text.UTF8Encoding]::new($false)); "SEED old build cannot save: its page JSON was written to the state file as a seed (" + $(if (Test-Path $pf) { (Get-Item $pf).Length.ToString() + ' bytes' } else { 'FAILED' }) + ") -> " + $pf } else { "SEED skipped: persist_file is not in the live config, or the state file already exists" } }
 $sw = [Diagnostics.Stopwatch]::StartNew()
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$d\Install-RelayProxyTask.ps1" -Action Stop 2>&1 | ForEach-Object { "STOP: " + ([string]$_).Substring(0, [Math]::Min(140, ([string]$_).Length)) }
 # swap: keep the old entry and core as .old (rollback = copy them back and start the task); move the staged build into place
@@ -88,6 +100,7 @@ if (Test-Path "$d\manifest.new.json") { Move-Item "$d\manifest.new.json" "$d\man
 "switch took ~$([math]::Round($sw.Elapsed.TotalSeconds)) s (incl. 3s settle)"
 $h3 = (& curl.exe -s --noproxy "*" -m 3 -u "${u}:${pw}" http://127.0.0.1:6016/__relay_proxy_health) -join ''
 "LIVE_AFTER build=" + $(if ($h3 -match '"build":"([^"]+)"') { $Matches[1] } else { '?' }) + " usage=" + $(if ($h3 -match '"usage":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " keys=" + @(([regex]::Matches($h3, '"label":"#\d+') ).Count) + " pid=" + $(if ($h3 -match '"pid":(\d+)') { $Matches[1] } else { '?' }) + " persist=" + $(if ($h3 -match '"persist":(\{.*?\}|null)') { $Matches[1] } else { 'n/a' }) + " recent=" + $(if ($h3 -match '"recent":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " keyPick=" + $(if ($h3 -match '"keyPool":\{.*?"pick":"([a-z-]+)","holdSeconds":(\d+)') { $Matches[1] + '/' + $Matches[2] + 's' } else { 'n/a' }) + " sticky=" + $(if ($h3 -match '"sticky":(\{\}|\{.*?\}\})') { $Matches[1] } else { 'n/a' }) + " forced=" + $(if ($h3 -match '"forced":(\d+)') { $Matches[1] } else { '?' }) + " night=" + $(if ($h3 -match '"night":\{[^}]*\}') { $Matches[0] } else { 'n/a' }) + " refreshS=" + $(if ($h3 -match '"refreshS":(\d+)') { $Matches[1] } else { '?' }) + " policy=" + $(if ($h3 -match '"policy":"([a-z]+)"') { $Matches[1] } else { '?' })   # 2026-12-17a: policy = cross-model switch policy; night now has graceSeconds + policy
-$r = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -o NUL -w "%{http_code} %{content_type}" http://127.0.0.1:6016/__relay_proxy_recent) -join ''
+$r = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -o NUL -w "%{http_code} %{content_type}" http://127.0.0.1:6016/__dashboard) -join ''
+if (-not ($r -match '^200 ')) { $r = (& curl.exe -s --noproxy "*" -m 5 -u "${u}:${pw}" -o NUL -w "%{http_code} %{content_type}" http://127.0.0.1:6016/__relay_proxy_recent) -join '' }
 "LOCAL_PAGE " + $r
 "DONE"

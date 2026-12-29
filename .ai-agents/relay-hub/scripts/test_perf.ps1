@@ -9,7 +9,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
 $script:pass = 0; $script:fail = 0
 $ClientOk = 'client-ok'
-$PageUrl = 'http://127.0.0.1:8422/__relay_proxy_recent'
+$PageUrl = 'http://127.0.0.1:8422/__dashboard'
 $Au = @('-u', 'admin:kit-pass-2026')              # 管理端点的口令（2026-12-17 起一律要：本机也没有豁免；假口令在 scripts/lib/relay-test-kit.mjs 里）
 $unit = 'The quick brown fox jumps over the lazy dog. 中文内容占一半，用来模拟真实的对话上下文。'
 
@@ -21,7 +21,7 @@ function Stop-Procs { Get-TestProcs | ForEach-Object { Stop-Process -Id $_.Proce
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function Mock { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__state | ConvertFrom-Json }
 function State { curl.exe -s --noproxy '*' -m 3 @Au http://127.0.0.1:8422/__relay_proxy_health | ConvertFrom-Json }
-function Recent { curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8422/__relay_proxy_recent?json=1' | ConvertFrom-Json }
+function Recent { curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8422/__dashboard?json=1' | ConvertFrom-Json }
 function Start-Proxy { Start-Process node -ArgumentList "`"$p\relay-retry-proxy.mjs`"" -WindowStyle Hidden | Out-Null; Start-Sleep -Seconds 2 }
 function Restart-Proxy { Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'ai\\relay-retry-proxy\\dev\\perf' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }; Start-Sleep -Milliseconds 600; Start-Proxy }
 function New-Cfg($extra) {

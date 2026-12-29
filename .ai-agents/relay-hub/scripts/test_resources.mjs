@@ -107,8 +107,8 @@ const settled = r => r.inFlight === 0 && r.queued === 0 && r.buffered === 0;
 const untilSettled = (ms = 8000) => waitUntil(async () => { const r = await H(); return settled(r) && r; }, { timeoutMs: ms, stepMs: 40 });
 const msg = (model = 'glm-5.4') => JSON.stringify({ model, max_tokens: 16, messages: FRESH });
 const size = bytes => { const h = msg(); return h.slice(0, -1) + ',"pad":"' + 'p'.repeat(Math.max(0, bytes - h.length - 9)) + '"}'; };   // 正好 bytes 字节的请求体
-const recent = async () => (await (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json()).recent;
-const resetCool = () => fetch(relay + '/__relay_proxy_recent?reset=1', { method: 'POST', headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });
+const recent = async () => (await (await fetch(relay + '/__dashboard?json=1', { headers: { ...ADMIN, connection: 'close' } })).json()).recent;
+const resetCool = () => fetch(relay + '/__dashboard?reset=1', { method: 'POST', headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });
 const tag = (name, p) => { const q = p.then(x => x, e => { console.log('REQ-FAIL', name, e.cause?.code || e.cause?.message || e.name || e.message); throw e; }); q.catch(() => {}); return q; };   // 悬着的请求：失败时先打个招呼（不然是未处理的拒绝）
 const wave = (n, raw) => Promise.all(Array.from({ length: n }, () => call(relay, null, { raw: raw ?? msg() })));
 // 原样发一个 HTTP 请求到代理（可以不声明长度、分块写、中途断开）
@@ -446,7 +446,7 @@ try {
 
   // ================= H 并发槽生命周期（2026-12-17c P1-01；C01 / C02） =================
   console.log('=== H ===');
-  const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
+  const state = async () => (await fetch(relay + '/__dashboard?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
   const activeEmpty = async () => { const c = (await state()).concurrency; return [Object.keys(c.models).length, Object.keys(c.keys).length, Object.keys(c.upstreams).length]; };
   await boot({ max_concurrent: 1 });
   mode.reply = 'sse-hold';

@@ -54,7 +54,7 @@ write('relay-proxy.config.json',{ upstream:url(main), port, max_concurrent:2, ni
   model_upstreams:{opencode:{base_url:url(go)+'/inference/go/anthropic/',models:[flash],token_file:write('mock.token','go-secret')}}, ...adminConfig() });   // 管理口令：没配的话管理端点整个关着（2026-12-17）
 const script = copyBuild(dir, { entryName: 'proxy.mjs' });
 const child = spawn(process.execPath,[script],{windowsHide:true});
-const page = '/__relay_proxy_recent';
+const page = '/__dashboard';
 const state = async () => (await fetch(base+page+'?json=1')).json();
 const wait = async f => { for(let i=0;i<150;i++) { if(await f()) return; await delay(25); } throw Error('timeout'); };
 const send = async (body, suffix='', key='client', signal) => {

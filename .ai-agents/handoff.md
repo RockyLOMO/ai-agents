@@ -1,7 +1,27 @@
 ## 目录（2026-12-18 晚）
-**项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板：仓库目录已从 `relay-dashboard\` 改为 `relay-hub\`（入口 `relay-retry-proxy.mjs` + `core\*.mjs`，19a 起 9 个模块），脚本和文档目录改为 `.ai-agents\relay-hub\`。入口文件名、管理路径 `/__relay_proxy*`、响应头 `x-relay-proxy*` 与线上运行目录 `D:\relay-dashboard` 保持不变，页面标题与页头改为「`relay-hub 中转看板`」。
+**项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板：仓库目录已从 `relay-dashboard\` 改为 `relay-hub\`（入口 `relay-retry-proxy.mjs` + `core\*.mjs`，19a 起 9 个模块），脚本和文档目录改为 `.ai-agents\relay-hub\`。入口文件名、响应头 `x-relay-proxy*` 与线上运行目录 `D:\relay-dashboard` 保持不变，页面标题与页头改为「`relay-hub 中转看板`」。（`2026-12-29a` 起看板路径改为 `/__dashboard`、原 `/__relay_proxy_recent` 本地回 404，`/__relay_proxy_health` 不变，`core` 扩到 19 个模块并新增 `/api/llm/**` 对话能力；本地完成未上线，见下一节。）
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
+
+## 2026-12-29a 对话能力 `/api/llm/**` 迁入 relay-hub + 看板路径改 `/__dashboard`（本地完成并本地提交，未 push、未上线）
+
+- **目标与状态**：用户要求把 chat 能力从 `xiaofan-home-hub` 迁到 `relay-hub`，`xiaowang` 与 `xiaofan-hub` 都直接调 `relay-hub` 的 chat；`xiaofan-hub` 旧 chat 功能「注释保留」（不删类/实体/单测）；relay-hub 看板路径 `__relay_proxy_recent` 改 `__dashboard`。**本仓库改动已本地提交在 `main`（未 push），线上 AnZhi 仍是 `2026-12-24f`、旧看板网址 `/__relay_proxy_recent` 仍在线可用**，所有发布动作等用户明确指令。
+- **本仓库改动**：
+  - 新增 `relay-hub/core/chat-{config,tokens,summary,store,recall,compactor,context,upstream,service,http}.mjs` 10 个模块（Node 24 `node:sqlite`、零第三方依赖；会话/消息/摘要乐观锁/关键词召回索引持久化在 SQLite，默认 `<运行目录>/data/relay-chat.sqlite`）。`chat-upstream.mjs` 的 `createModelCaller` 回环调用本进程 `/v1/messages`（`x-api-key` 取 `primary.pool.allow[0]` 或池里第一把 key），完整复用 key 池、`go-free-chat`、兜底链、并发与遥测，不复制路由。
+  - `relay-hub/relay-retry-proxy.mjs`：`BUILD='2026-12-29a'`，`syncChatRuntime`（`chat.dbFile` 变才重开 `ChatStore`，其余 `chat.*` 由 `settingsProvider: () => SNAP.chat` 热读）；`/api/llm` 前缀交 `chatHttp` 本地处理（401/404/405 不转发上游，Bearer 认 `clientKeyAllowed` 即 `keys ∪ allow`）；看板 `serveRecent` → `serveDashboard`，路由 `/^\/__dashboard(\?.*)?$/`，旧 `/__relay_proxy_recent` 因 `/^\/__relay_proxy/` 进 `serveAdmin` 后不在 `known` 里 → 本地 404（零上游转发）；`/__relay_proxy_health` 增加 `chat` 状态对象；`process.on('exit')` 关闭 `chatService`/`chatStore`。头部注释与第 8/13/15/17 条注释路径同步改 `/__dashboard`。
+  - `relay-hub/core/config-store.mjs`：`HOT_KEYS` 加 `'chat'`，`parseCli` 支持 `chat` JSON。
+  - `test_chat.mjs` 新增（130 断言），`run_all.ps1` `$all` 加 `test_chat.mjs`；`test_routing_core.mjs` `CORE`=19 模块、`J3c` 21 条边、`J4` 改传递闭包可达（仅动 CORE 与 J 段）；其余脚本（除 `builds/` 与历史计划文档）`/__relay_proxy_recent` 字面量批量改 `/__dashboard`，其中 `test_settings.mjs` / `verify_page.mjs` 的 `BUILD` 字面量恢复 HEAD 原值以免扩大无关 diff。`deploy-switch.tpl.ps1` 兼容旧进程预停（`Invoke-AdminCurl`/`Get-PageJson` 先试 `/__relay_proxy_recent` 再回退 `/__dashboard`；SAVE 先新 POST、再旧 POST、再 legacy GET；LOCAL_PAGE 先新后旧），输出标签格式全部不变。文档：`relay-hub/README.md` 顶部 `2026-12-29a` 节与「对话接口 `/api/llm/**` 完整说明」能力目录、查询页面网址提醒；`.ai-agents/relay-hub/测试套件.md` 顶部 `2026-12-29a` 详细测试记录；跨仓库共享能力目录在 `D:\projs\docs\ARCHITECTURE.md`。
+- **验证摘要**（明细见 `relay-hub/测试套件.md` 顶部与 `T:\TEMP\ai\20261229\chat-to-relay\` 日志）：
+  - `test_chat.mjs`：HEAD 快照红 `PASS=2 FAIL=44 TOTAL=46`（exit 1）；本版绿 `PASS=130 FAIL=0 TOTAL=130`，`run_all.ps1 -Only test_chat.mjs` exit 0。
+  - `test_persist.mjs` 153 PASS；`test_ajax`（45/4）、`test_recent.ps1`（118/7）、`test_settings`（临时对齐 BUILD 后 79/9）与 HEAD 对照失败标签集合**零新增失败**（全是 HEAD 既有的版本字面量/表头漂移）；`test_routing_core.mjs` 非中断副本 HEAD 与 work 同样 8 项既有失败、work-only 为空，J 段全过。
+  - `deploy-switch.tpl.ps1` 辅助函数在真 PowerShell 5.1 下对新旧两个本机实例实测 9/9 通过。
+  - 跨仓库：xiaofan JDK 21 定向 21 类 225/225 通过；xiaowang `tsc` 0 错、`build.mjs` 成功、phone 定向 vitest 18/18、`docs:check` 通过（xiaowang 直接在 `main` 改，按用户指示）。
+- **未跑（按锁定约束）**：全量 `run_all.ps1`（不带 `-Only`）、`tplcheck.mjs`、`guardtest.mjs`、`mirror_local.mjs` 均未跑，需用户同意后补跑。另外 `test_ajax`/`test_recent`/`test_settings` 在 HEAD 就有失败（见上），若用户要发布建议先确认是否只跑本次覆盖套件（`test_chat`/`test_persist`/J 段 + 模板检查）放行。
+- **下一步 / 上线顺序（全部等用户批准）**：
+  1. 配凭证（需用户给值或授权生成）：确保 relay-hub `D:\home\.envKeys\relay-retry\keys.json` 的 `keys` 或 `allow` 含供程序调用的 token；`services.json` 加 `"relay-hub": { "defaults": { "baseUrl": "https://cloud.f-li.cn:6015" }, "projects": { "xiaowang": { "token": "…" } } }`（同步到 AnZhi）；xiaofan-hub Apollo `app.voiceAI.llmChatRelay.apiKey` 或 `env.bat` `LLM_CHAT_RELAY_API_KEY` 配同一 relay-hub token（**不能指望默认回落的 `llmProviders.apiKey`**——那是 new-api 上游 key 时 relay-hub 会 401）。可选 `relay-proxy.config.json` 加 `chat` 节（不配默认 `go-free-chat`、SQLite 落 `D:\relay-dashboard\data\relay-chat.sqlite`）。
+  2. 先发布 relay-hub（`deploy_anzhi.ps1` 或 push 触发 workflow），核对 `/__relay_proxy_health` `build=2026-12-29a`、`chat.enabled=true`、`/__dashboard` Basic Auth 200、旧 `/__relay_proxy_recent` 404、用 token 实测一轮 `/api/llm/chat` SSE。提醒用户改看板书签为 `/__dashboard`。
+  3. 再发 `xiaofan-home-hub`（`deploy\xiaofan-home-deploy.bat hub` + 重启）。旧 H2 聊天记录**不迁移**，旧 `chatId` 调 relay-hub 回 `会话不存在`，客户端新建会话即可。
+  4. 最后 push `xiaowang` 发布（先确认 AnZhi `services.json` 已含 `relay-hub` 节）。xiaowang 自带 `missing-chat` 重发兜底。回滚顺序相反。
 
 ## 24f 看板精简美化：实时监控条 + 上游详情抽屉 + 设置 tab + 会话单行 + 手机端精简（2026-12-24 15:12:58 起线上 = `2026-12-24f`）
 

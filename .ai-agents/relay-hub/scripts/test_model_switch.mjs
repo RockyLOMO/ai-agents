@@ -84,7 +84,7 @@ const reconfig = async patch => {
 };
 const setT = async (hm, day = 17) => { await delay(40); clock.set(hm, day); };   // 让上一条应答的收尾（记 lastCompleted）先落定再拨表
 const H = () => health(relay);
-const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
+const state = async () => (await fetch(relay + '/__dashboard?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
 const post = (path, body) => fetch(relay + path, { method: 'POST', headers: { 'content-type': 'application/json', ...ADMIN, connection: 'close' }, body: JSON.stringify(body) });
 const recent = async () => (await state()).recent;
 const row = async id => (await state()).sessions.find(s => s.id === sha12(id));
@@ -219,7 +219,7 @@ try {
   eq([bnp.status, /夜间规则/.test(bnpt)], [503, true], 'B7 夜间：不是 Anthropic 格式的请求（GET /v1/models）回 503 + 夜间规则说明，不转发');
   await NO_NEW_API('非 Anthropic 请求');
   // 强制模型的恢复：老会话 b1 在截止后强制定向 glm → 夜间照样不生效（不打主站）；09:00 之后强制还在，照常强制 glm
-  await post('/__relay_proxy_recent?force=1', { session: sha12(b1), model: GLM });
+  await post('/__dashboard?force=1', { session: sha12(b1), model: GLM });
   eq((await row(b1))?.force?.model, GLM, 'B8 给老会话 b1 设置了强制模型 glm-5.4');
   await setT('23:06:00');
   const bf = await call(relay, req(GLM, LOOP_DONE), { session: b1 });
@@ -241,7 +241,7 @@ try {
     const id = sid();
     const b = await call(relay, req(FLASH), { session: id });
     if (b.status !== 200 || b.headers.get('x-relay-proxy-upstream') !== 'opencode') throw Error('forcedSession: 绑定 flash 失败 ' + b.status);
-    const f = await post('/__relay_proxy_recent?force=1', { session: sha12(id), model: GLM });
+    const f = await post('/__dashboard?force=1', { session: sha12(id), model: GLM });
     if (f.status !== 200) throw Error('forcedSession: 设置强制失败 ' + f.status);
     return id;
   };
@@ -288,7 +288,7 @@ try {
 
   // R08 硬校验：强制 glm 的 flash 会话（安全点、工具循环都看）
   await reconfig({ model_capabilities: {} });
-  const fr = await post('/__relay_proxy_recent?force=1', { session: sha12(ids.out), model: GLM });
+  const fr = await post('/__dashboard?force=1', { session: sha12(ids.out), model: GLM });
   ok(fr.status === 200, 'C12 给 flash 会话设置强制模型 glm-5.4（跨模型：从 flash@opencode 到 glm@new-api）');
   const before = total('new-api');
   // 上下文：glm 的上下文上限临时改成 10000，带 500 KB 的历史（估算 ≈ 1.8 万 token）→ 超限
@@ -335,11 +335,11 @@ try {
   acts['opencode|' + FLASH] = 'hold';
   const r1 = call(relay, req(FLASH, LOOP_OPEN), { session: ids.cas }); r1.catch(() => {});
   ok(!!(await waitUntil(() => held.length === 1 && held[0].name === 'opencode', { timeoutMs: 3000 })), 'C22 14:30（高峰）：会话 cas 的一个请求（工具循环中）退让留在 flash → 发到 opencode 并压着不应答');
-  await post('/__relay_proxy_recent?force=1', { session: sha12(ids.cas), model: GLM });
+  await post('/__dashboard?force=1', { session: sha12(ids.cas), model: GLM });
   await setT('14:30:05');
   const r2 = await call(relay, req(FLASH, LOOP_DONE), { session: ids.cas });
   eq([r2.status, r2.headers.get('x-relay-proxy-upstream'), hits['new-api'].at(-1)?.model], [200, 'new-api', GLM], 'C23 同一个会话（r1 还压着）接着来了一个安全点的请求（强制到 glm）：切到 glm（主站）并确认了新的绑定');
-  await post('/__relay_proxy_recent?force=1', { session: sha12(ids.cas), model: '' });   // 取消强制：后面只看绑定
+  await post('/__dashboard?force=1', { session: sha12(ids.cas), model: '' });   // 取消强制：后面只看绑定
   delete acts['opencode|' + FLASH];
   held.shift().end();
   eq([(await r1).status, (await r1).headers.get('x-relay-proxy-upstream')], [200, 'opencode'], 'C24 先前压着的那个 flash 请求最后才完成（200，opencode）');
@@ -417,10 +417,10 @@ try {
   { const r = await call(relay, req(GLM, LOOP_OPEN), { session: s9 });
     eq([r.status, r.headers.get('x-relay-proxy-upstream'), (await recent())[0].reason], [200, 'new-api', '夜间宽限'], 'C09 23:00:01 s9 请求 glm（工具循环中）：自己的 GLM 绑定在窗口前，宽限内继续 glm@new-api'); }
   // s9 同一会话强制到 GLM 后改请求 FLASH（工具循环中，FLASH 自己从没绑定过）：不能拿同一会话里 GLM 的绑定借用宽限
-  await post('/__relay_proxy_recent?force=1', { session: sha12(s9), model: GLM });
+  await post('/__dashboard?force=1', { session: sha12(s9), model: GLM });
   { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_OPEN), { session: s9 });
     eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), sinceNewApi(n0), hits.opencode.at(-1)?.model, (await recent())[0].reason], [200, 'opencode', null, 0, FLASH, '夜间规则，强制切换'], 'C09b 同 Session 的 FLASH 请求不得借用 GLM 绑定的宽限：FLASH 没有窗口前绑定 → 立即走 flash@opencode（工具循环中按夜间规则强制切换），主站 0 新请求'); }
-  await post('/__relay_proxy_recent?force=1', { session: sha12(s9), model: '' });
+  await post('/__dashboard?force=1', { session: sha12(s9), model: '' });
   // 安全点立即切：窗口前绑定在 GLM 的老会话到了安全点，夜间规则不等宽限，立即改发 flash@opencode
   { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_DONE), { session: s9 });
     eq([r.status, r.headers.get('x-relay-proxy-upstream'), r.headers.get('x-relay-proxy-model'), sinceNewApi(n0), (await recent())[0].reason], [200, 'opencode', FLASH, 0, '夜间规则'], 'C09c 安全点立即切：s9 的 GLM 请求到了安全点 → flash@opencode（不等宽限、主站 0 新请求）'); }

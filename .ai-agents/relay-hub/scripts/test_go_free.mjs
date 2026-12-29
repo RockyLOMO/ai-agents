@@ -438,13 +438,13 @@ try {
     t.eq([rCnt.status, mockState.bizHits.length, mockState.bizHits[0]?.site], [200, 1, 'opencode'], 'A-17 count_tokens 仅发一次');
 
     // A-23 管理刷新接口
-    const refBad = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'text/plain' }, body: '{}' });
+    const refBad = await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'text/plain' }, body: '{}' });
     t.eq(refBad.status, 415, 'A-23a 非 JSON 415');
-    const refBodyBad = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{"x":1}' });
+    const refBodyBad = await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{"x":1}' });
     t.eq(refBodyBad.status, 400, 'A-23b 非空对象 400');
-    const refOk = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
+    const refOk = await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
     t.eq(refOk.status, 202, 'A-23c 手动刷新 202');
-    const refSoon = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
+    const refSoon = await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
     t.ok(refSoon.status === 202 || refSoon.status === 429, 'A-23d 立即重复刷新合并(202)或冷却(429)');
 
     // ===== A-25 / A-26 嵌套兜底：方案 B [go-free, kimi-k3] =====
@@ -490,7 +490,7 @@ try {
     t.eq(bizSeq(), ['new-api:glm-5.4', `opencode:${GO_A}`], 'A-26c SSE 断流不重放');
 
     // A-30 recent?json=1 含 routing.goFree.candidates 与 routePath
-    const jRes = await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { authorization: ADMIN_AUTH } }).then(r => r.json());
+    const jRes = await fetch(relay + '/__dashboard?json=1', { headers: { authorization: ADMIN_AUTH } }).then(r => r.json());
     t.ok(Array.isArray(jRes.routing?.goFree?.candidates) && jRes.routing.goFree.candidates.length >= 4, 'A-30 recent?json=1 含 candidates');
   } finally { await proc.stop(); }
 
@@ -539,7 +539,7 @@ try {
 
     // 空目录立即撤销
     mockState.catalog = [];
-    await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
+    await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
     const okEmpty = await waitUntil(async () => {
       const h = await health(relay);
       return h.routing.goFree.eligibleCount === 0 && h.routing.goFree.state === 'empty';
@@ -672,7 +672,7 @@ try {
     const r27yes = await call(relay, { model: GLM, max_tokens: 64, messages: FRESH }, { session: sid() });
     t.eq([r27yes.status, bizSeq()], [200, ['new-api:glm-5.4', `opencode:${GO_A}`]], 'A-27b 额度耗尽触发条件 go-free');
 
-    const html = await fetch(relay + '/__relay_proxy_recent', { headers: { authorization: ADMIN_AUTH } }).then(r => r.text());
+    const html = await fetch(relay + '/__dashboard', { headers: { authorization: ADMIN_AUTH } }).then(r => r.text());
     t.ok(html.includes('Go 免费模型') && !html.includes('<script>alert('), 'A-24 看板含 Go 免费模型折叠区且无脚本注入');
   } finally { await proc.stop(); }
 
@@ -685,10 +685,10 @@ try {
   let proc19 = null;
   const ask19 = (model, extra = {}) => call(relay, { model, max_tokens: 128, messages: FRESH, ...extra }, { session: sid() });
   const run19 = async (model, extra = {}) => { mockState.bizHits = []; const r = await ask19(model, extra); return [r.status, mockState.bizHits.map(h => (h.site === 'opencode' ? 'go/' : 'main/') + h.model)]; };
-  const manage19 = (q, post = false) => fetch(relay + '/__relay_proxy_recent?' + q, { method: post ? 'POST' : 'GET', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: post ? '{}' : undefined }).then(r => r.json());
+  const manage19 = (q, post = false) => fetch(relay + '/__dashboard?' + q, { method: post ? 'POST' : 'GET', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: post ? '{}' : undefined }).then(r => r.json());
   async function refresh19() {
     const gen = (await health(relay)).routing.goFree.generation;
-    const r = await fetch(relay + '/__relay_proxy_recent?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
+    const r = await fetch(relay + '/__dashboard?go_free_refresh=1', { method: 'POST', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: '{}' });
     if (r.status !== 202) throw Error('refresh19 status ' + r.status);
     if (!await waitUntil(async () => { const h = (await health(relay)).routing.goFree; return h.generation > gen && !h.refreshing; }, { timeoutMs: 12000 })) throw Error('refresh19 timeout');
   }
@@ -1319,7 +1319,7 @@ try {
       fx.resetHits();
       t.eq([(await fx.ask(G19c, { session: s1 })).status, fx.seq()], [200, ['main/' + G19c]], '24d-force-go-free s1 初始走 glm-5.4');
       await delay(30);
-      const sHtml0 = await (await fetch(fx.relay + '/__relay_proxy_recent?tab=sessions', { headers: { authorization: ADMIN_AUTH } })).text();
+      const sHtml0 = await (await fetch(fx.relay + '/__dashboard?tab=sessions', { headers: { authorization: ADMIN_AUTH } })).text();
       t.ok(sHtml0.includes('<option value="go-free">OpenCode · go-free</option>'), '24d-force-go-free 会话 tab 下拉框含 OpenCode · go-free');
       const id1 = (await fx.state()).sessions.find(s => s.cliId === s1.toLowerCase())?.id;
       const fp1 = await fx.manage('force=1', { post: true, body: { session: id1, model: 'go-free' } });
@@ -1359,7 +1359,7 @@ try {
       const candA = gf?.candidates?.find(c => c.id === A19c);
       t.eq([candA?.vision, candA?.reasoning, typeof candA?.structuredOutput, (candA?.maxOutput || 0) > 0],
         [false, true, 'boolean', true], '24h candidates 透出 vision / reasoning / structuredOutput / maxOutput');
-      const dash = await (await fetch(fx.relay + '/__relay_proxy_recent', { headers: { authorization: ADMIN_AUTH } })).text();
+      const dash = await (await fetch(fx.relay + '/__dashboard', { headers: { authorization: ADMIN_AUTH } })).text();
       t.ok(dash.includes('<span class="gfc">纯文本</span>') && dash.includes('<span class="gfc">思考</span>'), '24h 看板能力列渲染 纯文本 / 思考 标签');
 
       const imgMsg = [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }] }];

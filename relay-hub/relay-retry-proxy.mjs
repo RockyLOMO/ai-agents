@@ -45,7 +45,7 @@
 //       keyPool = 各 key 的末 4 位 / 权重 / 状态，不含 key 本身）
 //       每个转发出去的响应都带 x-relay-proxy: <build> 头，用来确认请求经过了代理；由 key 池出 key 时另带
 //       x-relay-proxy-key: <序号(末 4 位)>。
-//   8) 查询页面 GET /__relay_proxy_recent（加 ?json=1 得 JSON）：各分组的权重 / 成员 / 状态，以及最近 recent_page_count 条
+//   8) 查询页面 GET /__dashboard（加 ?json=1 得 JSON）：各分组的权重 / 成员 / 状态，以及最近 recent_page_count 条
 //      /v1/messages 调用（时间、分组、key 的"序号(末 4 位)"、模型、正常 / 兜底 / 错误、耗时、换 key 次数、失败原因）。
 //      recent_page_count（默认 20，最大 500，热加载）从 2026-12-16d 起也是"会话"tab 保留的会话个数上限：最近调用和会话共用这一个数，超出的最久没活动的先淘汰。
 //      记录只放内存，重启即清空（配了 persist_file 就落盘、重启后读回，见 12）。本机直连不用口令；经入口访问要在配置里给 recent_page_user + recent_page_pass_sha256
@@ -88,7 +88,7 @@
 //      开了以后：最近记录、144 个 10 分钟格的各项计数（按上游 / 组 / 模型、兜底、token、输出速率）、额度限制、会话的绑定和统计，
 //      有变化时每隔 persist_interval_s 秒（默认 60，最小 2）写一次盘（先写 .tmp 再改名，不留写了一半的文件）；重启时文件在就先读回来，
 //      所以发布、崩溃、重启都不丢，已经绑定 GLM 的会话重启后也还在 GLM 上。不落盘的：熔断 / 回探状态、key 在中转那边的分组和模型清单
-//      （启动后重新问）、官方额度。发布前想立刻存一份：本机直连 GET /__relay_proxy_recent?save=1（只认本机直连）；
+//      （启动后重新问）、官方额度。发布前想立刻存一份：本机直连 GET /__dashboard?save=1（只认本机直连）；
 //      正常退出（Ctrl+C、SIGTERM）时也存。文件里没有 key 明文（和页面、JSON 一样只有"序号(末 4 位)"，报错原文已脱敏）。
 //      健康检查和 JSON 里的 persist 是它的状态（文件、上次保存时间、字节数、这次启动读回了什么）。读的时候逐项检查，哪项不合法只丢那一项；
 //      整个文件坏了就另存成 .bad、从空开始，不影响启动。两项配置都能热加载：运行中打开 / 关闭 / 换文件都不用重启（只在启动时读文件：
@@ -97,7 +97,7 @@
 //      发布脚本改把它本机的 ?json=1 原样存成状态文件，启动时认出来转成统计（stateImport：逐格的数和最近记录是准的；会话的统计也原样放回来，
 //      绑定页面 JSON 里没有 —— 按每个会话最近的一条成功记录补：请求的是 Flash、记在 glm-5.4 上的（或说明里写着"GLM 全池限额，回到 Flash"的）还绑 GLM，其余绑 Flash。
 //      会话先按 12 位的会话摘要当键，下一条请求来了换成完整的键、统计接着数）。之后正常落盘再重启，统计和绑定一起存、一起读，都在。
-//   13) 强制模型（2026-12-16f）：在查询页面"会话"tab 每一行最后一个下拉框里给这个会话指定模型（页面脚本 POST /__relay_proxy_recent?force=1，
+//   13) 强制模型（2026-12-16f）：在查询页面"会话"tab 每一行最后一个下拉框里给这个会话指定模型（页面脚本 POST /__dashboard?force=1，
 //      {"session":"<12 位会话摘要>","model":"<模型名，空 = 取消>"}，口令和看页面是同一套）。之后这个会话的请求（count_tokens 也算）都改用它发，
 //      再走这个模型原本的路由 —— 上游、key 池、兜底链全部复用（DeepSeek → OpenCode；glm-5.4 → New API，兜底 kimi-k3），不另写一套。
 //      强制优先于时段分流（不再按时段 / 空闲切 GLM，也不因 GLM 全池限额回 Flash）；取消后回到规则。兜底链：配置里给它写了的照用，
@@ -116,7 +116,7 @@
 //      emergencyForward 只会回 502，不会退化成拿客户端的凭证去调主站。最近记录里这类请求带 recent[].night（1 普通；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM），
 //      "调用"tab 的说明里写"glm-5.4 → deepseek-v4.1-flash（夜间规则…）"；规则此刻的样子在 JSON 顶上的 night、健康检查的 night 和页头多出来的"夜间规则"那一行里。
 //      没有叫 opencode 的模型上游时这条规则不生效（JSON 的 night.upstream 是空的）。
-//   15) 设置对话框（2026-12-16h）：查询页面 tab 栏右边的"设置"按钮。GET /__relay_proxy_recent?settings=1 是对话框里的那一份数据（只列下面这些项，
+//   15) 设置对话框（2026-12-16h）：查询页面 tab 栏右边的"设置"按钮。GET /__dashboard?settings=1 是对话框里的那一份数据（只列下面这些项，
 //      不带口令的哈希；文件路径只有 model_upstreams 里自己配的 token_file / key_pool_file）；POST 同一个网址、JSON：{ refreshS, night: { enabled, from, to }, session: { routing, force, idleMinutes }, pool: { pick, holdSeconds }, groups: { weights: { 组: 权重 } }, routing: { … } }
 //      （都可以只带一部分）。routing 是"路由配置"那块的原样 JSON，只认 ROUTING_KEYS 白名单里的项（兜底链、兜底 / key 自身问题的匹配、熔断和回探间隔、重试间隔、
 //      换 key 的次数和耗时上限、model_upstreams），某一项写 null = 删掉它、回到默认。pool = New API 分组里选 key 的策略（key_pick：random 随机 / sticky 最小时长）
@@ -128,9 +128,9 @@
 //      热加载没通过就把原来的文件内容写回去。校验不通过时配置文件一个字节都不动，错误文字回给页面。命令行覆盖着的项页面上改不了。
 //      model_upstreams 是启动时才读的：改了以后 restartNeeded = true，对话框里提示"要重启代理才生效"（页面上没有重启按钮）。每次保存都写一行日志。
 //   16) 页面自动刷新的间隔（2026-12-16h）：recent_refresh_s（默认 10 秒，3 ~ 300，热加载）。ajax 的 JSON 里带 refreshS，页面脚本用它定下一次取数的时间，
-//      改了以后不用重新打开页面。页面改名叫「relay-dashboard 中转看板」（标题、页头；网址、响应头、文件名、Basic Auth 的 realm 这些对外的标识没动）。
+//      改了以后不用重新打开页面。页面标题叫「relay-hub 中转看板」；2026-12-29a 起看板网址改为 GET /__dashboard（原 /__relay_proxy_recent 停用、回 404 不转发），响应头 / 文件名 / Basic Auth realm 不变。
 //      官方额度那一栏的标签：数据超过 75 秒（刚打开页面、正在重新查）写「更新中…」，上一次没查成写「更新失败，显示上次数据」（以前两种都写「旧数据」）。
-//   17) 会话备注（2026-12-16h）："会话"tab 的会话摘要后面有个 ✎，点开是输入框（回车保存、Esc 取消）。POST /__relay_proxy_recent?note=1，
+//   17) 会话备注（2026-12-16h）："会话"tab 的会话摘要后面有个 ✎，点开是输入框（回车保存、Esc 取消）。POST /__dashboard?note=1，
 //      {"session":"<12 位会话摘要>","note":"<最长 40 个字符；空字符串 = 删除>"}。备注单独记（notes：会话摘要 → 文字），会话被上限淘汰了备注还留着，
 //      同一个会话再出现照样显示；跟着落盘（状态文件的 notes）；"调用"tab 的会话摘要一栏也跟着显示。JSON 里是 sessions[].note 和顶上的 notes。
 //   9) 不拖慢请求（2026-12-10 实测 AnZhi-PC：到中转的上行只有约 8 Mbps，传 1 MB 要 1 秒；新建连接 205 ms、复用连接 76 ms）：
@@ -303,6 +303,13 @@
 //     返回绑定着的那把 key —— 所以"最小时长"的会话实际和"会话粘住"一样一直用同一把 key，key_hold_seconds 到了也不换（一把 key 连用好几个小时的来源）。
 //     现在 sticky 下每条请求都按 组权重 → 组里此刻盯着的那把 来，用满 key_hold_seconds 之后来的第一条请求换下一把；盯着的被熔断立即换（16e 的设计，没变）。
 //   · "会话粘住"（session-sticky，默认）不变。会话绑定照常记（记录 / 页面 / 夜间恢复用它），只是 sticky 下不参与选 key；热加载在两种策略之间切换后，下一条请求就按新策略来。
+//   18) 对话能力 /api/llm/**（2026-12-29a 从 xiaofan-home-hub 迁入，见 core/chat-*.mjs 十个模块）：
+//      POST /api/llm/chat（SSE：meta → context* → thinking* → delta* → done | error；流开始前失败回 HTTP 200 JSON {code:2,msg,data:null}）、
+//      GET /api/llm/chats（最近 200 个会话）、GET /api/llm/chats/{id}（全部原始消息）、DELETE /api/llm/chats/{id}（连同摘要/索引删除）。
+//      鉴权用 Bearer 凭证（在 keys ∪ allow 里，同 /v1/messages 的 clientKeyAllowed），不带 Basic Auth。会话与上下文在 SQLite（chat.db_file，
+//      默认入口同目录 data/relay-chat.sqlite）持久化；上下文预算、滚动摘要压缩（V1）、关键词召回（V2）与小凡原实现同一套契约。
+//      模型候选与全部上下文参数在 relay-proxy.config.json 的 chat 段（chat.models / chat.context，热加载）；chat.models 默认 [{model:"go-free-chat",...}]，
+//      请求里的 providerIndex 选 chat.models 的第几个（只试它不切）；上游调用走本机回环 /v1/messages 复用代理选路与 key 池。
 // =====================================================================================================================
 import http from 'node:http';
 import net from 'node:net';
@@ -321,10 +328,17 @@ import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
 import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl, extractCatalogEfforts, parseCatalog, CATALOG_MAX_BYTES } from './core/go-free-pool.mjs';
+import { validateChatConfig } from './core/chat-config.mjs';
+import { ChatStore } from './core/chat-store.mjs';
+import { Compactor } from './core/chat-compactor.mjs';
+import { RecallService } from './core/chat-recall.mjs';
+import { ChatService, ChatInputError } from './core/chat-service.mjs';
+import { createChatHttpHandler } from './core/chat-http.mjs';
+import { createModelCaller } from './core/chat-upstream.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-27b';
+const BUILD = '2026-12-29a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -341,6 +355,53 @@ const HOST = cfg.host ?? '127.0.0.1';                     // 只绑回环，绝�
 const config = new ConfigStore({ file: cfgPath, cli, log: () => {} });
 let IDLE_MS = cfg.idle_timeout_ms ?? 600000;              // 上游 socket 空闲超时：防挂死请求永久占用并发槽（可热加载）
 let MAXC = Number(cfg.max_concurrent ?? 3) > 0 ? Number(cfg.max_concurrent ?? 3) : Infinity;   // 同时打到主站的请求数上限；0 = 不限制（可热加载）
+
+// ---- /api/llm/** 对话能力（2026-12-29a 从 xiaofan-home-hub 迁入 relay-hub）----
+// 会话、原始消息、滚动摘要、召回倒排索引存在 relay-hub 本机 SQLite（node:sqlite，单文件）里；上游模型调用走本机回环
+// 请求 relay-hub 自己的 /v1/messages（go-free-chat 等），免费池 / key 池 / 兜底 / 并发整形全部复用代理自身选路。
+// 对外契约与旧 hub 一致（Bearer 凭证取 keys ∪ allow，SSE meta/context/thinking/delta/done/error，非 SSE 错误 JSON code=2）。
+// chat.*（除正在占用的旧 db 文件句柄）随配置热加载；chat.db_file 改了会关旧库重开新库。
+let chatStore = null, chatStoreFile = '', chatService = null, chatHttp = null;
+const loopbackChatKey = () => {
+  // 内部回环调 /v1/messages 出示池子 / 许可名单里的当前凭证（不记日志）；池子热加载换 key 后自动跟着换
+  const allow = primary?.pool?.allow || [];
+  if (allow.length && allow[0]) return allow[0];
+  const keys = primary?.pool?.KEYS || [];
+  for (const k of keys) if (k && k.key) return k.key;
+  return '';
+};
+const needChatService = () => {
+  if (!chatService || !SNAP?.chat?.enabled) throw new ChatInputError('聊天服务未启用');
+  return chatService;
+};
+const chatServiceProxy = {
+  stream: (a, l) => needChatService().stream(a, l),
+  listChats: () => needChatService().listChats(),
+  messages: id => needChatService().messages(id),
+  deleteChat: id => needChatService().deleteChat(id),
+  cancelActiveTurn: id => chatService?.cancelActiveTurn(id),
+};
+chatHttp = createChatHttpHandler({ service: chatServiceProxy, isAuthorized: req => clientKeyAllowed(req), build: BUILD, log });
+
+function syncChatRuntime(chatCfg) {
+  if (!chatCfg || !chatCfg.enabled) return;
+  if (chatStore && chatStoreFile === chatCfg.dbFile) return;   // 同一个 SQLite 文件：直接复用，配置由 settingsProvider 读 SNAP.chat 实时生效
+  try {
+    if (chatService) chatService.close();
+    if (chatStore) chatStore.close();
+    const store = new ChatStore(chatCfg.dbFile);
+    const callModel = createModelCaller({ port: PORT, getApiKey: loopbackChatKey });
+    const compactor = new Compactor({ store, callModel, log });
+    const recall = new RecallService({ store, settingsProvider: () => SNAP.chat, log });
+    chatService = new ChatService({ store, compactor, recall, callModel, settingsProvider: () => SNAP.chat, log });
+    chatStore = store;
+    chatStoreFile = chatCfg.dbFile;
+    log(`对话能力已就绪（存储 ${chatStoreFile}，候选模型 ${chatCfg.models.map(m => m.model).join(',')}）`);
+  } catch (e) {
+    chatStore = null; chatStoreFile = ''; chatService = null;
+    log('对话存储初始化失败（/api/llm/** 暂不可用）：' + (e && e.message));
+  }
+}
 
 // 日志默认写在脚本目录；如果脚本目录在同步盘上（如 D:\home\.app），用配置里的 log_file 指到同步目录之外
 const logFile = cfg.log_file ? path.resolve(cfg.log_file) : path.join(__dirname, 'relay-proxy.log');
@@ -538,6 +599,7 @@ function compile(c, reg = registryFor(c)) {
     retry: { budgetMs: n.retry_budget_ms, maxAttempts: n.max_attempts, jitter: n.retry_jitter, finalRetryAfterS: n.final_retry_after_s },
     PERSIST: { file: n.persist_file, everyMs: n.persist_interval_s * 1000 },
     goFree: n.go_free,
+    chat: validateChatConfig(c.chat, { defaultDbFile: path.join(__dirname, 'data', 'relay-chat.sqlite') }),
   };
 }
 // 一份完整的配置能不能用：热加载校验 + model_upstreams 校验。只检查、不动任何全局状态；不合法就抛错（错误文字给页面看）
@@ -754,6 +816,7 @@ function applyConfig(next, reg, { first = false } = {}) {
   if (goFreePool) goFreePool.onConfigChange(next.goFree);
   if (!RECENT_USER || !RECENT_HASH) { if (!warned.has('admin')) { warned.add('admin'); log('管理端点没有配置口令（recent_page_user / recent_page_pass_sha256）：health / recent 等一律关闭，不对外提供。要用的话在配置里补上这两项（热加载）'); } }
   else warned.delete('admin');
+  syncChatRuntime(next.chat);
   if (!first) invalidate(prev, next);
 }
 let registry = null;                                      // 逻辑模型 → provider（启动时按 model_upstreams 建；model_capabilities 热加载时重建）
@@ -5118,14 +5181,15 @@ ${PAGE_JS}
 }
 
 // ---- 管理端点：健康检查、查询页面（整页 / JSON / ajax / 设置数据）、写操作（强制模型、会话备注、设置、存盘、清空熔断）----
-// 全部先过同一道 Basic Auth（见 adminAllowed）；不认识的 /__relay_proxy* 路径回 404，绝不转给上游。改变状态的动作只认 POST（旧的 GET 不产生写入）。
+// 全部先过同一道 Basic Auth（见 adminAllowed）；看板路径是 /__dashboard（2026-12-29a 起，原 /__relay_proxy_recent 已停用回 404），
+// 健康检查是 /__relay_proxy_health；不认识的 /__relay_proxy* 或 /__dashboard 路径回 404，绝不转给上游。改变状态的动作只认 POST。
 const WWW_AUTH = { 'www-authenticate': 'Basic realm="relay-retry-proxy", charset="UTF-8"' };
 function serveAdmin(req, res) {
   const url = req.url, get = req.method === 'GET', post = req.method === 'POST';
   const matches = [...url.matchAll(/[?&](force|note|priority|settings|save|reset|go_free_refresh|upstream_check)=1(?:&|$)/g)];
   if (post && matches.length > 1) return replyJson(res, 400, { ok: false, error: '不能同时指定多个写动作' });
   const kind = matches[0]?.[1];
-  const known = (url === '/__relay_proxy_health' && get) || (/^\/__relay_proxy_recent(\?.*)?$/.test(url) && (get || (post && kind)));   // 写操作只认 POST，而且要带 ?force|note|settings|save|reset|go_free_refresh|upstream_check=1
+  const known = (url === '/__relay_proxy_health' && get) || (/^\/__dashboard(\?.*)?$/.test(url) && (get || (post && kind)));   // 写操作只认 POST，而且要带 ?force|note|settings|save|reset|go_free_refresh|upstream_check=1
   if (!known) return replyJson(res, 404, { ok: false, error: '没有这个管理路径（管理端点一律不转发）' });
   if (!RECENT_USER || !RECENT_HASH) return replyJson(res, 403, { ok: false, error: '管理端点没有配置口令（relay-proxy.config.json 里的 recent_page_user / recent_page_pass_sha256），已关闭' });
   if (!adminAllowed(req)) {
@@ -5134,11 +5198,11 @@ function serveAdmin(req, res) {
     return;
   }
   if (url === '/__relay_proxy_health') return serveHealth(req, res);
-  return post ? serveWrite(req, res) : serveRecent(req, res);
+  return post ? serveWrite(req, res) : serveDashboard(req, res);
 }
 function serveHealth(req, res) {                          // 健康检查：进程信息、各上游 / key 池的状态、此刻的规则。不含 key 本身
   const usage = usageData(Date.now()), pool = primary.pool;
-  const body = { ok: true, build: BUILD, upstream: UP.origin, upstreams: usage.upstreams.map((u, i) => ({ ...u, keys: poolOf(upstreams[i].name).keysOpenNow() })), sessionRouting: { enabled: SNAP.routerOn, idleMinutes: SNAP.idleMinutes, peak: peakHours(Date.now()), force: SNAP.forceOn, forced: [...sessions.values()].filter(e => e.force).length }, refreshS: REFRESH_S, night: nightInfo(), modelUpstreams: Object.fromEntries([...registry.byModel].map(([id, ids]) => [id, ids[0]])), port: PORT, maxConcurrent: Number.isFinite(MAXC) ? MAXC : 'unlimited', inFlight: transport.inFlight, queued: transport.queued, fallbacks: SNAP.fallbacks, fallbackOpen: fbOpenNow(), recent: { max: RECENT_MAX, count: RECENT.length }, usage: { hours: usage.hours, step_min: usage.step_min, calls: usage.total, failed: usage.failed }, quota: { calls: usage.quota.total, combos: usage.quota.rows.length }, gzip: { level: SNAP.GZIP_LEVEL, minBytes: SNAP.GZIP_MIN, pausedUntil: primary.gzipUntil > Date.now() ? new Date(primary.gzipUntil).toISOString() : null }, stream: { on: SNAP.STREAM, pausedUntil: primary.streamUntil > Date.now() ? new Date(primary.streamUntil).toISOString() : null },
+  const body = { ok: true, build: BUILD, upstream: UP.origin, upstreams: usage.upstreams.map((u, i) => ({ ...u, keys: poolOf(upstreams[i].name).keysOpenNow() })), sessionRouting: { enabled: SNAP.routerOn, idleMinutes: SNAP.idleMinutes, peak: peakHours(Date.now()), force: SNAP.forceOn, forced: [...sessions.values()].filter(e => e.force).length }, refreshS: REFRESH_S, night: nightInfo(), modelUpstreams: Object.fromEntries([...registry.byModel].map(([id, ids]) => [id, ids[0]])), port: PORT, maxConcurrent: Number.isFinite(MAXC) ? MAXC : 'unlimited', inFlight: transport.inFlight, queued: transport.queued, fallbacks: SNAP.fallbacks, fallbackOpen: fbOpenNow(), recent: { max: RECENT_MAX, count: RECENT.length }, chat: { enabled: !!(SNAP.chat && SNAP.chat.enabled), models: SNAP.chat ? SNAP.chat.models.map(m => m.model) : [], activeTurns: chatService ? chatService.activeTurnCount : 0, activeCompactions: chatService ? chatService.activeCompactions() : 0, store: chatStore ? chatStore.stats() : null }, usage: { hours: usage.hours, step_min: usage.step_min, calls: usage.total, failed: usage.failed }, quota: { calls: usage.quota.total, combos: usage.quota.rows.length }, gzip: { level: SNAP.GZIP_LEVEL, minBytes: SNAP.GZIP_MIN, pausedUntil: primary.gzipUntil > Date.now() ? new Date(primary.gzipUntil).toISOString() : null }, stream: { on: SNAP.STREAM, pausedUntil: primary.streamUntil > Date.now() ? new Date(primary.streamUntil).toISOString() : null },
     keyPool: { file: SNAP.raw.key_pool_file || null, groupWeights: pool.GROUP_WEIGHTS, groupNotes: pool.GROUP_NOTES, keys: pool.keysOpenNow(), allowCount: pool.allow.length, pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000, sticky: SNAP.KEY_PICK === 'sticky' ? pool.holds() : {} },
     persist: persistInfo(), pid: process.pid, started: START.toISOString(),
     // 2026-12-17 起：跨模型策略、规则表、会话上限、资源预算、attempt 汇总、配置文件的热加载状态、能力注册表
@@ -5513,7 +5577,7 @@ async function saveSettingsNow(p) {
   const restart = [];                                     // 2026-12-24e 起所有设置均已支持热加载
   return { changed, restart };
 }
-// 查询页面上的写操作：POST /__relay_proxy_recent?force=1（强制模型）| ?note=1（会话备注）| ?priority=1（并发优先级）| ?settings=1（设置）| ?save=1（立刻存一份）| ?reset=1（清空熔断）。返回 true = 已经回应
+// 查询页面上的写操作：POST /__dashboard?force=1（强制模型）| ?note=1（会话备注）| ?priority=1（并发优先级）| ?settings=1（设置）| ?save=1（立刻存一份）| ?reset=1（清空熔断）。返回 true = 已经回应
 function serveWrite(req, res) {
   const kind = (/[?&](force|note|priority|settings|save|reset|go_free_refresh|upstream_check)=1(?:&|$)/.exec(req.url) || [])[1];
   if (kind === 'upstream_check') {
@@ -5606,7 +5670,7 @@ function serveWrite(req, res) {
     answer(200, { ok: true, session: id, model: pick ? pick.model : '', as: pick ? pick.as : '', ...(pick && eff ? { effort: eff } : {}), ...(pick && !fb ? { fallback: false } : {}), ...(pick && imm ? { immediate: true } : {}), at: entry.force ? entry.force.at : 0 });
   });
 }
-function serveRecent(req, res) {                          // 查询页面：?json=1 数据、?ajax=1 页面脚本用的三段 HTML、?settings=1 设置数据，其它 = 整页。返回 true
+function serveDashboard(req, res) {                       // 查询页面 /__dashboard：?json=1 数据、?ajax=1 页面脚本用的三段 HTML、?settings=1 设置数据，其它 = 整页。返回 true
   const q = req.url;
   if (/[?&](?:save|reset)=1(?:&|$)/.test(q)) {            // 旧的"本机直连 GET ?save=1"不再写盘：改变状态的动作一律要 POST
     res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', allow: 'POST', 'x-relay-proxy': BUILD });
@@ -5636,7 +5700,13 @@ const peakHours = time => { const local = new Date(time + 8 * 3600e3), day = loc
 
 const server = http.createServer((clientReq, clientRes) => {
   clientReq.url = targetPath(clientReq.url);
-  if (/^\/__relay_proxy/.test(clientReq.url)) return serveAdmin(clientReq, clientRes);   // 管理路径都在这里应答（不认识的回 404），绝不转给上游
+  if (/^\/__relay_proxy/.test(clientReq.url) || /^\/__dashboard(?:\?|$)/.test(clientReq.url)) return serveAdmin(clientReq, clientRes);   // 管理路径都在这里应答（不认识的回 404），绝不转给上游
+  if (clientReq.url === '/api/llm' || clientReq.url.startsWith('/api/llm/') || clientReq.url.startsWith('/api/llm?')) {   // 对话能力本进程内处理，绝不转给上游
+    let chatPath = '/api/llm';
+    try { chatPath = new URL(clientReq.url, 'http://127.0.0.1').pathname; } catch { /* 保持默认 */ }
+    chatHttp(clientReq, clientRes, chatPath);
+    return;
+  }
   const sidRaw = String(clientReq.headers['x-claude-code-session-id'] || '').trim().toLowerCase();
   const cliId = UUID_RE.test(sidRaw) ? sidRaw : '';
   const session = cliId ? sha256(cliId) : '';
@@ -5681,6 +5751,7 @@ process.on('uncaughtException', e => log('uncaughtException ' + (e.stack || e.me
 // 靠的是定时落盘（最多丢 persist_interval_s 秒）和发布脚本切换前调一次 POST ?save=1
 process.on('exit', () => {
   try { goFreePool?.stop(); } catch { /* ignore */ }
+  try { chatService?.close(); chatStore?.close(); } catch { /* ignore */ }   // 关掉 SQLite（WAL 落盘），正常退出不留句柄
   // 这一行日志不经过 log()：log() 会把待写内容交给异步写盘，进程马上就退了，等不到。这里直接同步追加
   const r = savePersist('退出', true, true), line = r.ok ? `统计已落盘（退出）：${r.bytes} 字节` : r.why !== 'skipped' && r.why !== 'off' ? `统计落盘失败（退出）：${r.why}` : '';
   if (logPending || line) { try { fs.appendFileSync(logFile, (line ? new Date().toISOString() + ' ' + line + '\n' : '') + logPending); } catch { /* 退出时日志写不进去就算了 */ } }

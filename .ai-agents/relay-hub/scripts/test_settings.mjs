@@ -95,21 +95,21 @@ const raw = (method, p, { headers = {}, body = '', port: p2 = port } = {}) => ne
   r.on('error', rej); r.end(body);
 });
 const get = async p => (await raw('GET', p)).body;
-const state = async () => JSON.parse(await get('/__relay_proxy_recent?json=1'));
+const state = async () => JSON.parse(await get('/__dashboard?json=1'));
 const health = async () => JSON.parse(await get('/__relay_proxy_health'));
-const html = tab => get('/__relay_proxy_recent?tab=' + tab);
-const page = () => get('/__relay_proxy_recent');
-const ajax = async tab => JSON.parse(await get('/__relay_proxy_recent?ajax=1&tab=' + tab));
+const html = tab => get('/__dashboard?tab=' + tab);
+const page = () => get('/__dashboard');
+const ajax = async tab => JSON.parse(await get('/__dashboard?ajax=1&tab=' + tab));
 const json = o => JSON.stringify(o);
 const parse = r => { try { return { status: r.status, j: JSON.parse(r.body), body: r.body }; } catch { return { status: r.status, j: null, body: r.body }; } };
-const getSettings = async (headers = {}) => parse(await raw('GET', '/__relay_proxy_recent?settings=1', { headers }));
-const setPost = async (patch, headers = {}) => parse(await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...headers }, body: typeof patch === 'string' ? patch : json(patch) }));
-const notePost = async (session, note, headers = {}) => parse(await raw('POST', '/__relay_proxy_recent?note=1', { headers: { 'content-type': 'application/json', ...headers }, body: json(note === undefined ? { session } : { session, note }) }));
-const forcePost = async (session, model) => parse(await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session, model }) }));
+const getSettings = async (headers = {}) => parse(await raw('GET', '/__dashboard?settings=1', { headers }));
+const setPost = async (patch, headers = {}) => parse(await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...headers }, body: typeof patch === 'string' ? patch : json(patch) }));
+const notePost = async (session, note, headers = {}) => parse(await raw('POST', '/__dashboard?note=1', { headers: { 'content-type': 'application/json', ...headers }, body: json(note === undefined ? { session } : { session, note }) }));
+const forcePost = async (session, model) => parse(await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session, model }) }));
 const cfgText = () => fs.readFileSync(cfgFile, 'utf8'), cfgObj = () => JSON.parse(cfgText());
 const tmpLeft = () => fs.readdirSync(root).filter(f => /\.tmp$/.test(f));
-const save = () => raw('POST', '/__relay_proxy_recent?save=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST
-const resetCool = () => raw('POST', '/__relay_proxy_recent?reset=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 清空熔断：这一套的假时钟会在各段之间往回拨，之前留下的冷却（按时刻算）不会再自己到期；2026-12-17 起全在熔断时是直接回错、不再强制试
+const save = () => raw('POST', '/__dashboard?save=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 2026-12-17 起 ?save=1 只认 POST
+const resetCool = () => raw('POST', '/__dashboard?reset=1', { headers: { 'content-type': 'application/json' }, body: '{}' });   // 清空熔断：这一套的假时钟会在各段之间往回拨，之前留下的冷却（按时刻算）不会再自己到期；2026-12-17 起全在熔断时是直接回错、不再强制试
 async function start(args = []) {
   child = spawn(process.execPath, ['--require', pc, script, ...args], { windowsHide: true, stdio: 'inherit' });
   for (let i = 0; i < 150; i++) { try { if ((await health()).build === BUILD) return; } catch { /* 还没起来 */ } await delay(40); }
@@ -291,7 +291,7 @@ try {
     try {
       const up = await waitOk(async () => { try { return (await raw('GET', '/__relay_proxy_health', { port: port2 })).status === 200; } catch { return false; } }, 6000);
       const hh = up ? JSON.parse((await raw('GET', '/__relay_proxy_health', { port: port2 })).body) : {}, n6 = hits.length;
-      const g6 = JSON.parse((await raw('GET', '/__relay_proxy_recent?settings=1', { port: port2 })).body), p6 = (await raw('GET', '/__relay_proxy_recent', { port: port2 })).body;
+      const g6 = JSON.parse((await raw('GET', '/__dashboard?settings=1', { port: port2 })).body), p6 = (await raw('GET', '/__dashboard', { port: port2 })).body;
       const x6 = await raw('POST', '/v1/messages?beta=true', { port: port2, headers: { 'content-type': 'application/json', authorization: 'Bearer client' }, body: json({ model: glm, messages: fresh }) });
       check('6a 没有 opencode 上游：健康检查和设置里 night.upstream 是空的、active 是 false；23:30 的 glm-5.4 照旧发 New API', up && hh.night?.upstream === '' && hh.night?.active === false && g6.night.upstream === '' && x6.status === 200 && hits.length === n6 + 1 && hits[n6].site === 'new-api', `up=${up} night=${json(hh.night)} status=${x6.status} site=${hits[n6]?.site}`);
       check('6b 这个实例的页面里没有「夜间规则」那一行；「设置」tab 和快捷操作照样在', !p6.includes('<span class="sk">夜间规则</span>') && p6.includes('href="?tab=settings"') && p6.includes('id="up_tog"'), '');
@@ -397,11 +397,11 @@ try {
   handWrite({ ...config, recent_page_user: '', recent_page_pass_sha256: '' });
   const off7 = await waitOk(async () => (await getSettings({ ...remote, ...auth(PW) })).status === 403, 5000);
   const x7 = (await call(null, glm)).status;
-  check('7u2 配置里去掉口令（热加载）：管理端点整个关闭 —— 带对口令也是 403（health / 设置 / 页面 / 写操作都一样），转发不受影响', off7 && (await raw('GET', '/__relay_proxy_health')).status === 403 && (await raw('GET', '/__relay_proxy_recent')).status === 403 && (await setPost({ refreshS: 13 })).status === 403 && x7 === 200, '');
+  check('7u2 配置里去掉口令（热加载）：管理端点整个关闭 —— 带对口令也是 403（health / 设置 / 页面 / 写操作都一样），转发不受影响', off7 && (await raw('GET', '/__relay_proxy_health')).status === 403 && (await raw('GET', '/__dashboard')).status === 403 && (await setPost({ refreshS: 13 })).status === 403 && x7 === 200, '');
   handWrite(config);
   await waitOk(async () => (await getSettings({ ...remote, ...auth(PW) })).status === 200, 5000);
   const big = 'x'.repeat(70000);
-  const a7v = [(await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'text/plain' }, body: '{}' })).status, (await setPost({ routing: { fallback_probe_ms: 5000 }, pad: 'x'.repeat(5000) })).status, (await setPost({ pad: big })).status, (await notePost(sid(n8), 'x'.repeat(5000))).status, (await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json' }, body: '{oops' })).status];
+  const a7v = [(await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'text/plain' }, body: '{}' })).status, (await setPost({ routing: { fallback_probe_ms: 5000 }, pad: 'x'.repeat(5000) })).status, (await setPost({ pad: big })).status, (await notePost(sid(n8), 'x'.repeat(5000))).status, (await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json' }, body: '{oops' })).status];
   check('7v 请求体不是 JSON → 415；设置里带 5000 字节的多余内容 → 照常（上限 64 KB）；超过 64 KB → 413；备注的请求体上限还是 4 KB → 413；JSON 写坏了 → 400', eq(a7v, [415, 200, 413, 413, 400]), a7v.join(','));
   await restart(['--key_hold_seconds=111', '--claude_session_routing=false', '--night_opencode_enabled=false']);
   const h7w = await health(), g7w = await getSettings(), s7w = await setPost({ pool: { holdSeconds: 120 } }), s7w2 = await setPost({ session: { routing: false } }), s7w3 = await setPost({ routing: { key_hold_seconds: 120 } }), s7w4 = await setPost({ routing: { key_pick: 'sticky' } }), t7w = cfgText();
@@ -467,7 +467,7 @@ try {
 
     // ---- 8 刷新间隔 ----
     await setPost({ refreshS: 3 });
-    await send('Page.navigate', { url: relay + '/__relay_proxy_recent' }); await delay(400);
+    await send('Page.navigate', { url: relay + '/__dashboard' }); await delay(400);
     const base8 = ajaxReqs; await delay(7600);
     const n8a = ajaxReqs - base8;
     check('8a 间隔设成 3 秒：页面打开后 8 秒里向 ?ajax=1 取了 2 ~ 3 次（页头引导脚本里带着间隔，第一次就按 3 秒）', n8a >= 2 && n8a <= 3, 'ajax=' + n8a);
@@ -479,7 +479,7 @@ try {
 
     // ---- 9 设置对话框 ----
     await setPost({ refreshS: 10 });
-    await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
+    await send('Page.navigate', { url: relay + '/__dashboard?tab=sessions' }); await delay(1500);
     await openDlg();
     const d9o = JSON.parse(await dlgState()), g9 = await getSettings(), d9x = await ev(`JSON.stringify({ nm: document.getElementById('s_nm').textContent, nstat: document.getElementById('s_nstat').textContent, route: document.getElementById('s_route').checked, force: document.getElementById('s_force').checked, idle: document.getElementById('s_idle').value, json: document.getElementById('s_json').value, modal: location.search === '?tab=settings' && !!document.querySelector('#tabs a[href="?tab=settings"].on'), gw: Array.from(document.querySelectorAll('#s_groups input.gw')).map(function (i) { return i.getAttribute('data-g') + '=' + i.value + '/' + i.placeholder; }), off: (document.getElementById('s_groups').textContent.match(/已停用的组：d/) || [''])[0] })`), d9y = JSON.parse(d9x);
     check('9a 点「设置」tab：切到 ?tab=settings（无整页刷新），表单里的值和代理里的一样；"各分组的负载"三个组各一个输入框和"已停用的组：d"；路由配置那一块是 settings.routing 的 JSON', d9o.open === true && d9y.modal === true && d9o.refresh === '10' && d9o.night === true && d9o.from === '23:00' && d9o.to === '08:59' && d9o.pick === 'session-sticky' && d9o.hold === '300' && d9y.route === true && d9y.force === true && d9y.idle === '10' && d9y.nm === flash && d9o.msg === '' && eq(JSON.parse(d9y.json), g9.j.routing) && eq(d9y.gw, ['a=2/1', 'c=4/1', 'b=/1']) && d9y.off === '已停用的组：d', d9x + ' ' + (await dlgState()));
@@ -611,7 +611,7 @@ try {
 
     // ---- 10 会话备注（页面） ----
     await setPost({ refreshS: 3 });
-    await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(400);
+    await send('Page.navigate', { url: relay + '/__dashboard?tab=sessions' }); await delay(400);
     const N1 = randomUUID(), N2 = randomUUID();
     await call(N1); await call(N2); await delay(3600);      // 等页面刷新出这两行
     const cellN = u => `td.nc[data-sid="${sid(u)}"]`;

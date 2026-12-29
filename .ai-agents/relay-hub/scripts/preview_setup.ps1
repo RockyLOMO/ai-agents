@@ -8,11 +8,11 @@ $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 # 截图清单：参数是"宽,高,名字[,tab]"；不给就截默认的几张。if 的外面套一层 @()：只给一个参数时 if 的输出会被拆成单个哈希表，后面 $shots += 会变成"合并哈希表"而报重复键
 $pvUser = 'preview'; $pvPass = 'preview-pass'   # 预览实例的管理口令（假的；2026-12-17a 起管理端点统一要 Basic Auth）
 $pvBase = "http://${pvUser}:${pvPass}@127.0.0.1:8421"
-$shots = @(if ($args.Count -gt 0) { @($args | ForEach-Object { $w, $h, $f, $tab = $_ -split ','; @{ w = $w; h = $h; f = $f; tab = $tab; file = "$p\shot-$f.png"; url = if ($tab) { "${pvBase}/__relay_proxy_recent?tab=$tab" } else { "$pvBase/__relay_proxy_recent" } } }) } else {
-    @(@{ w = 1400; h = 620; f = 'usage'; tab = ''; url = "${pvBase}/__relay_proxy_recent" },
-      @{ w = 1400; h = 1040; f = 'recent'; tab = 'recent'; url = "${pvBase}/__relay_proxy_recent?tab=recent" },
-      @{ w = 1400; h = 620; f = 'groups'; tab = 'groups'; url = "${pvBase}/__relay_proxy_recent?tab=groups" },
-      @{ w = 1100; h = 620; f = 'usage-1100'; tab = ''; url = "${pvBase}/__relay_proxy_recent" })
+$shots = @(if ($args.Count -gt 0) { @($args | ForEach-Object { $w, $h, $f, $tab = $_ -split ','; @{ w = $w; h = $h; f = $f; tab = $tab; file = "$p\shot-$f.png"; url = if ($tab) { "${pvBase}/__dashboard?tab=$tab" } else { "$pvBase/__dashboard" } } }) } else {
+    @(@{ w = 1400; h = 620; f = 'usage'; tab = ''; url = "${pvBase}/__dashboard" },
+      @{ w = 1400; h = 1040; f = 'recent'; tab = 'recent'; url = "${pvBase}/__dashboard?tab=recent" },
+      @{ w = 1400; h = 620; f = 'groups'; tab = 'groups'; url = "${pvBase}/__dashboard?tab=groups" },
+      @{ w = 1100; h = 620; f = 'usage-1100'; tab = ''; url = "${pvBase}/__dashboard" })
 })
 
 New-Item -ItemType Directory -Force $p | Out-Null
@@ -36,9 +36,9 @@ Start-Process node -ArgumentList "`"$p\relay-retry-proxy.mjs`"" -WindowStyle Hid
 Start-Sleep -Seconds 2
 node "$PSScriptRoot\preview_gen.mjs" $p
 if ($LASTEXITCODE -ne 0) { "preview_gen failed: $LASTEXITCODE" }
-foreach ($tab in 'usage', 'recent', 'groups') { $arr = @(curl.exe -s --noproxy '*' -m 5 -u "${pvUser}:${pvPass}" "http://127.0.0.1:8421/__relay_proxy_recent?tab=$tab"); "tab=$tab lines=$($arr.Count) chars=$(($arr -join "`n").Length)" }
+foreach ($tab in 'usage', 'recent', 'groups') { $arr = @(curl.exe -s --noproxy '*' -m 5 -u "${pvUser}:${pvPass}" "http://127.0.0.1:8421/__dashboard?tab=$tab"); "tab=$tab lines=$($arr.Count) chars=$(($arr -join "`n").Length)" }
 # 另存一份"鼠标停在某一日格上"的静态页面：无头浏览器没法悬停，就给倒数第 4 格加上悬停样式，用来看读数的排版
-$html = (curl.exe -s --noproxy '*' -m 5 -u "${pvUser}:${pvPass}" 'http://127.0.0.1:8421/__relay_proxy_recent') -join "`n"
+$html = (curl.exe -s --noproxy '*' -m 5 -u "${pvUser}:${pvPass}" 'http://127.0.0.1:8421/__dashboard') -join "`n"
 $hits = [regex]::Matches($html, '<g class="x">')
 if ($hits.Count -gt 4) { $i = $hits[$hits.Count - 4].Index; $html = $html.Substring(0, $i) + '<g class="x hov">' + $html.Substring($i + '<g class="x">'.Length); $html = $html.Replace('</style>', '.x.hov .hit{fill:rgba(255,255,255,.07)}.x.hov .ro{opacity:1}</style>'); [IO.File]::WriteAllText("$p\hover.html", $html, $utf8); $shots += @{ w = 1400; h = 620; f = 'usage-hover' } }
 foreach ($s in $shots) {

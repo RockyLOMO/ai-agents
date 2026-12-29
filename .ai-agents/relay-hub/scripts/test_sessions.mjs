@@ -37,7 +37,7 @@ const config = { upstream: mock.url, port, max_concurrent: 2, claude_session_rou
   model_upstreams: { opencode: { base_url: mock.url + '/go', models: [flash], token_file: sb.write('go.token', 'alternate-1234') } }, ...adminConfig() };
 sb.write('relay-proxy.config.json', config);
 let child, held, failed = false, poolSize = 1;                // poolSize = 主站 key 池里现在有几把 key（兜底到 Kimi 时用哪把由池子按权重选，只断言它在池子里）
-const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { connection: 'close' } })).json();
+const state = async () => (await fetch(relay + '/__dashboard?json=1', { headers: { connection: 'close' } })).json();
 async function start() {
   child = spawn(process.execPath, [...clock.args, sb.script], { windowsHide: true, stdio: 'inherit' });
   for (let i = 0; i < 100; i++) { try { if ((await state()).build) return; } catch { /* 还没起来 */ } await delay(40); }
@@ -177,7 +177,7 @@ try {
   assert.equal(row0.drops, 2); assert.equal(row0.averageMs, 600000); assert.equal(row0.peak, 51000);
   assert.equal(row0.input, 19000); assert.equal(data.usage.upstreams[0].quota, null);
   assert.equal(data.recent[0].session, row0.id); assert.equal(data.recent[0].cliId, tracked.toLowerCase()); assert.equal(row0.cliId, tracked.toLowerCase());
-  const view = await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json();
+  const view = await (await fetch(relay + '/__dashboard?ajax=1&tab=sessions')).json();
   assert.ok(view.pane.includes('10.0 分钟') && view.pane.includes(row0.id));
   assert.ok(view.head.includes('剩余额度') && view.head.includes('无官方数据') && !/undefined|null/.test(view.head + view.pane));
   assert.ok(view.pane.includes('疑似压缩次数') && view.pane.includes('平均压缩间隔'));
@@ -187,7 +187,7 @@ try {
   const oldest = randomUUID(); await call(oldest, glm);
   const oldestId = (await state()).sessions[0].id;
   const ids = async () => (await state()).sessions.map(s => s.id);
-  const sessionsPage = async () => (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
+  const sessionsPage = async () => (await (await fetch(relay + '/__dashboard?ajax=1&tab=sessions')).json()).pane;
   const setCfg = async patch => {                        // 改配置文件、等热加载生效（上限 / 过期 / 最近条数都按新值报出来了才算）
     sb.write('relay-proxy.config.json', { ...config, ...patch });
     const want = { max: patch.session_max ?? 50, ttl: patch.session_ttl_minutes ?? 4320, recent: patch.recent_page_count ?? 40 };
@@ -202,7 +202,7 @@ try {
   assert.ok((await sessionsPage()).includes('共 30 个（上限 30'));
   const keptForce = randomUUID(), f12 = sha12(keptForce);                           // 强制了模型的会话不被上限淘汰
   await call(keptForce, glm);
-  const fr = await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: f12, model: glm }) });
+  const fr = await fetch(relay + '/__dashboard?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: f12, model: glm }) });
   assert.equal(fr.status, 200, await fr.text());
   for (let i = 0; i < 40; i++) await call(randomUUID(), glm);
   kept = await ids();
@@ -301,7 +301,7 @@ try {
     const trRow = (pane, cls, sidText) => (pane.match(cls) || []).find(h => h.includes(sidText)) || '';
     await rawMsg({ output_config: { effort: 'max' } });
     const j1 = await state(), rec1 = j1.recent.find(r => r.session === e12), ses1 = j1.sessions.find(s => s.id === e12);
-    const rPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, sPane = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
+    const rPane = (await (await fetch(relay + '/__dashboard?ajax=1&tab=recent')).json()).pane, sPane = (await (await fetch(relay + '/__dashboard?ajax=1&tab=sessions')).json()).pane;
     const myR = trRow(rPane, /<tr class="r"[\s\S]*?<\/tr>/g, e12), myS = trRow(sPane, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
     assert.equal(rec1.cliId, eSid.toLowerCase()); assert.equal(ses1.cliId, eSid.toLowerCase());
     assert.ok(myR.includes(`data-copy="${eSid.toLowerCase()}"`) && myR.includes(`>${eSid.toLowerCase().slice(0, 8)}</code>`), '调用 tab 展示前 8 位 UUID 并带 data-copy：' + myR.slice(0, 400));
@@ -311,14 +311,14 @@ try {
     assert.ok(myS.includes('<span class="ef" title="最近一次请求的思考级别（客户端 output_config.effort）">max</span>'), '会话 tab 模型名右边有思考 max 标签：' + myS.slice(0, 400));
     // 设会话强制思考 low（模型不动）：还没发新请求，会话 tab 模型右边立刻变成高亮的强制 low
     const j0 = await state(), curAs = j0.sessions.find(s => s.id === e12).model;
-    const fp = await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: curAs, effort: 'low' }) });
+    const fp = await fetch(relay + '/__dashboard?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: curAs, effort: 'low' }) });
     assert.equal(fp.status, 200);
-    const sPane2 = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane, myS2 = trRow(sPane2, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
+    const sPane2 = (await (await fetch(relay + '/__dashboard?ajax=1&tab=sessions')).json()).pane, myS2 = trRow(sPane2, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + e12 + '"');
     assert.ok(myS2.includes('<span class="ef on" title="会话强制思考级别">low</span>'), '强制后会话 tab 立即显示高亮 low：' + myS2.slice(0, 400));
     // 客户端发 max + disabled，被网关强制改成 low + adaptive 发上游；调用 tab 记 low 且高亮
     await rawMsg({ output_config: { effort: 'max' }, thinking: { type: 'disabled' } });
     assert.equal(hits.at(-1).body.output_config.effort, 'low'); assert.equal(hits.at(-1).body.thinking.type, 'adaptive');
-    const j2 = await state(), rPane2 = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, myR2 = trRow(rPane2, /<tr class="r"[\s\S]*?<\/tr>/g, e12);
+    const j2 = await state(), rPane2 = (await (await fetch(relay + '/__dashboard?ajax=1&tab=recent')).json()).pane, myR2 = trRow(rPane2, /<tr class="r"[\s\S]*?<\/tr>/g, e12);
     assert.ok(j2.recent[0].effort === 'low' && j2.recent[0].effortForced === true && myR2.includes('<span class="ef on" title="会话强制思考级别">low</span>'), '调用 tab 强制后显示高亮 low：' + myR2.slice(0, 400));
     // 无 output_config 的请求：不显示标签、JSON 不带 effort 键
     const eNo = randomUUID();
@@ -332,12 +332,12 @@ try {
     assert.equal(rXh.status, 200); await rXh.text(); await delay(30);
     assert.equal(hits.at(-1).body.output_config.effort, 'xhigh');
     const jXh = await state(), recXh = jXh.recent.find(r => r.session === eXh12), sesXh = jXh.sessions.find(s => s.id === eXh12);
-    const rPaneXh = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=recent')).json()).pane, sPaneXh = (await (await fetch(relay + '/__relay_proxy_recent?ajax=1&tab=sessions')).json()).pane;
+    const rPaneXh = (await (await fetch(relay + '/__dashboard?ajax=1&tab=recent')).json()).pane, sPaneXh = (await (await fetch(relay + '/__dashboard?ajax=1&tab=sessions')).json()).pane;
     const myRXh = trRow(rPaneXh, /<tr class="r"[\s\S]*?<\/tr>/g, eXh12), mySXh = trRow(sPaneXh, /<tr class="sr[ "][\s\S]*?<\/tr>/g, 'data-sid="' + eXh12 + '"');
     assert.equal(recXh.effort, 'xhigh'); assert.ok(!('effortForced' in recXh)); assert.equal(sesXh.effort, 'xhigh');
     assert.ok(myRXh.includes('<span class="ef" title="本次请求的思考级别（output_config.effort）">xhigh</span>'), '调用 tab 渲染 xhigh 标签：' + myRXh.slice(0, 400));
     assert.ok(mySXh.includes('<span class="ef" title="最近一次请求的思考级别（客户端 output_config.effort）">xhigh</span>'), '会话 tab 渲染 xhigh 标签：' + mySXh.slice(0, 400));
-    await fetch(relay + '/__relay_proxy_recent?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: '' }) });
+    await fetch(relay + '/__dashboard?force=1', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: e12, model: '' }) });
   }
   console.log('PASS', hits.length, 'requests: weekdays, boundaries, resume, 179/180s + 599/600s idle + live reload, active stream, restart, quota in peak: GLM → Kimi by the ordinary chain (no Flash retreat, 2026-12-17b; Kimi takeover recorded on the same session) + return to GLM at the next safe point, 1:3 pool weights, body, count_tokens, 429 isolation; new session = no assistant turn (real [user, system] first request, single user, whitespace JSON, escaped role text, subagent follows parent); cross-model only at a safe point (idle alone never switches; deferred switch visible in the session list); session cap = session_max (default 10000) + session_ttl_minutes, forced sessions never evicted, decoupled from recent_page_count');
 } catch (e) { failed = true; throw e; }                                    // 没过时留着目录看日志

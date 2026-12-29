@@ -11,7 +11,7 @@ fs.mkdirSync(shotDir, { recursive: true });
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass) throw new Error('credential file format changed');
-const url = 'https://cloud.f-li.cn:6015/__relay_proxy_recent';
+const url = 'https://cloud.f-li.cn:6015/__dashboard';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass_n = 0, fail_n = 0;
 const check = (label, ok, detail = '') => { if (ok) pass_n++; else fail_n++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? '  (' + detail + ')' : ''}`); };
@@ -41,7 +41,7 @@ try {
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error('page script error: ' + ((r.exceptionDetails.exception || {}).description || r.exceptionDetails.text)); return r.result.value; };
   cdp = { send };
   await send('Page.enable'); await send('Runtime.enable'); await send('Network.enable');
-  await send('Page.navigate', { url: `https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/__relay_proxy_recent` });
+  await send('Page.navigate', { url: `https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/__dashboard` });
   for (let i = 0; i < 150 && !events.some(e => e.method === 'Page.loadEventFired'); i++) await sleep(200);
   await sleep(800);
   const s0 = await ev(`({ title: document.title, svg: !!document.querySelector('#pane svg'), on: (document.querySelector('#tabs a.on') || {}).getAttribute('href'), tabs: document.querySelectorAll('#tabs a[href^="?tab="]').length, rt: !!document.querySelector('.rt-strip'), upTog: !!document.getElementById('up_tog'), acts: ['bref','brst','bsav'].every(function(id){ return !!document.getElementById(id); }), head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, mark: (window.__mark = 2468), ri: window.__ri, night: ((document.getElementById('head').textContent.match(/夜间规则[^上]*/) || [''])[0]) })`);
@@ -53,7 +53,7 @@ try {
   await ev(`document.getElementById('up_tog').click(); 1`); await sleep(100);
   await sleep(11500);
   const s2 = await ev(`({ mark: window.__mark, head: document.getElementById('head').textContent, err: document.getElementById('err').textContent, ajax: performance.getEntriesByType('resource').filter(e => e.name.includes('ajax=1')).length, now: performance.now(), dcl: ((performance.getEntriesByType('navigation')[0]) || {}).domContentLoadedEventEnd || 0 })`);
-  const navs = events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.indexOf('/__relay_proxy_recent') > 0).length;
+  const navs = events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.indexOf('/__dashboard') > 0).length;
   // 页面脚本在页面加载完（DOMContentLoaded）前后开始计时，之后每隔一个间隔取一次、首屏不取（首屏是服务端拼好的）：到 s2 这一刻取的次数 = floor(离加载完的时长 / 间隔)。
   // 离下一个整间隔不到 0.4 秒时，定时器稍微早一点 / 晚一点都会差一次，这时多一次也算对（间隔是"设置"里能改的，不能按某一个固定秒数写死）
   const gapMs = s0.ri * 1000, pos = (s2.now - s2.dcl) / gapMs, wantAjax = Math.floor(pos), nearEdge = pos - wantAjax > 1 - 400 / gapMs;   // nearEdge（别叫 edge：外面那个 edge 是浏览器程序的路径，重名会让后面的 spawn 报"初始化前不能访问"）

@@ -95,10 +95,10 @@ const config = { upstream: base, port, host: '127.0.0.1', max_concurrent: 0, cla
 write('relay-proxy.config.json', config);
 let child;
 const get = async (p, headers = {}) => (await fetch(relay + p, { headers: { connection: 'close', ...ADMIN, ...headers } })).text();
-const state = async () => JSON.parse(await get('/__relay_proxy_recent?json=1'));
+const state = async () => JSON.parse(await get('/__dashboard?json=1'));
 const health = async () => JSON.parse(await get('/__relay_proxy_health'));
-const getSettings = async () => JSON.parse((await raw('GET', '/__relay_proxy_recent?settings=1', { headers: ADMIN })).body);
-const html = tab => get('/__relay_proxy_recent?tab=' + tab);
+const getSettings = async () => JSON.parse((await raw('GET', '/__dashboard?settings=1', { headers: ADMIN })).body);
+const html = tab => get('/__dashboard?tab=' + tab);
 async function start() {
   child = spawn(process.execPath, ['--require', pc, script], { windowsHide: true, stdio: 'ignore' });
   for (let i = 0; i < 100; i++) { try { if ((await state()).build) return; } catch { /* 还没起来 */ } await delay(40); }
@@ -111,8 +111,8 @@ const repool = async () => {                            // 重载 key 池：文�
   for (let i = 0; i < 100; i++) { if ((await health()).keyPool.allowCount === 2) return; await delay(100); }
   throw Error('pool reload timeout');
 };
-const resetCool = () => raw('POST', '/__relay_proxy_recent?reset=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });   // 清空熔断（2026-12-17 起只认 POST + 口令；假时钟不走，熔断不会自己到期）
-const save = () => raw('POST', '/__relay_proxy_recent?save=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });
+const resetCool = () => raw('POST', '/__dashboard?reset=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });   // 清空熔断（2026-12-17 起只认 POST + 口令；假时钟不走，熔断不会自己到期）
+const save = () => raw('POST', '/__dashboard?save=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: '{}' });
 async function reload(patch, ok) {                       // 改配置并等它热加载（按一个能观察到的结果等）
   write('relay-proxy.config.json', { ...config, ...patch });
   for (let i = 0; i < 100; i++) { if (await ok()) return; await delay(100); }
@@ -124,8 +124,8 @@ const raw = (method, p, { headers = {}, body = '' } = {}) => new Promise((res, r
   r.on('error', rej); r.end(body);
 });
 const json = o => JSON.stringify(o);
-const post = (session, model, headers = {}, effort = null, fallback = undefined, immediate = undefined) => raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, model, ...(effort === null ? {} : { effort }), ...(fallback === undefined ? {} : { fallback }), ...(immediate === undefined ? {} : { immediate }) }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
-const postPrio = (session, priority) => raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session, priority }) });
+const post = (session, model, headers = {}, effort = null, fallback = undefined, immediate = undefined) => raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, model, ...(effort === null ? {} : { effort }), ...(fallback === undefined ? {} : { fallback }), ...(immediate === undefined ? {} : { immediate }) }) });   // 默认带管理口令；要测不带 / 带错的在 headers 里自己给 authorization
+const postPrio = (session, priority) => raw('POST', '/__dashboard?priority=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session, priority }) });
 const remote = { host: 'relay.example' }, auth = pw => ({ authorization: 'Basic ' + Buffer.from(USER + ':' + pw).toString('base64') });
 // 真实 Claude Code 的第一条请求有两条消息：user、system；之后才出现 assistant
 const fresh = [{ role: 'user', content: 'hello' }, { role: 'system', content: '# Environment' }];
@@ -160,12 +160,12 @@ try {
   check('1f 「调用」tab 的说明一栏里没有"强制"字样', !/<td class="d">[^<]*强制/.test(await html('recent')));
 
   console.log('=== 2 POST ?force=1 的格式检查 ===');
-  check('2a 不带口令的 POST → 401（2026-12-17 起本机也一样），不会生效', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1), model: glm }) })).status === 401 && !sessionOf(await state(), S1).force);
-  check('2a2 请求体不是 JSON（content-type 是 text/plain）→ 415', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'text/plain', ...ADMIN }, body: json({ session: sid(S1), model: glm }) })).status === 415);
-  check('2b 不是 JSON 的请求体 → 400', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: 'nope' })).status === 400);
+  check('2a 不带口令的 POST → 401（2026-12-17 起本机也一样），不会生效', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1), model: glm }) })).status === 401 && !sessionOf(await state(), S1).force);
+  check('2a2 请求体不是 JSON（content-type 是 text/plain）→ 415', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'text/plain', ...ADMIN }, body: json({ session: sid(S1), model: glm }) })).status === 415);
+  check('2b 不是 JSON 的请求体 → 400', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: 'nope' })).status === 400);
   check('2c 没有这个会话 → 404；session 给成 UUID（不是 12 位摘要）→ 400', (await post('abcdef012345', glm)).status === 404 && (await post(S1, glm)).status === 400);
-  check('2d 缺 model → 400；模型不在可选范围 → 400', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S1) }) })).status === 400 && (await post(sid(S1), 'no-such-model')).status === 400);
-  check('2e 请求体太大 → 413', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S1), model: glm, pad: 'x'.repeat(5000) }) })).status === 413);
+  check('2d 缺 model → 400；模型不在可选范围 → 400', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S1) }) })).status === 400 && (await post(sid(S1), 'no-such-model')).status === 400);
+  check('2e 请求体太大 → 413', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S1), model: glm, pad: 'x'.repeat(5000) }) })).status === 413);
   check('2f 以上都没有生效', !sessionOf(await state(), S1).force && (await health()).sessionRouting.forced === 0);
 
   console.log('=== 3 强制 glm-5.4：走 New API 的 key 池，count_tokens 跟着，页面上处处对得上 ===');
@@ -270,9 +270,9 @@ try {
   check('9b 重启后读回：S1 还强制在 glm-5.4 上，请求照旧走 New API 的 glm-5.4', sessionOf(j9, S1)?.force?.model === glm && c9.sent[0].model === glm && c9.sent[0].site === 'new-api', models(c9));
   check('9c 强制成 DeepSeek（不在任何一条兜底链上）的 S3 重启后也还在：请求 minimax-m4 照旧改发 OpenCode 的 Flash', sessionOf(j9, S3)?.force?.model === flash && c9b.status === 200 && c9b.sent.length === 1 && c9b.sent[0].site === 'opencode' && c9b.sent[0].model === flash, json(sessionOf(j9, S3)?.force) + ' ' + models(c9b));
   check('9d 强制成 glm-5.4[1m] 的 S2：状态文件是 16f 写的（没存见过的写法），重启后 key 清单里也没有这种写法 → 强制记录里的写法照样算数：JSON 里的 as、下拉框、请求体都还是 glm-5.4[1m]（不会换成 glm-5.4）', sessionOf(j9, S2)?.force?.as === 'glm-5.4[1m]' && s9.includes('<option value="glm-5.4[1m]" selected>New API · glm-5.4[1m]</option>') && models(c9m) === json(['glm-5.4[1m]']) && c9m.sent[0].site === 'new-api', json(sessionOf(j9, S2)?.force) + ' ' + models(c9m));
-  check('9e 口令：本机直连不带口令 POST → 401、经入口（Host 不是本机）不带口令 → 401、错口令 → 401、对口令（从哪来都行）→ 200（取消成功）', (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1), model: '' }) })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth('') })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth('wrong') })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth(PW) })).status === 200 && !sessionOf(await state(), S1).force);
+  check('9e 口令：本机直连不带口令 POST → 401、经入口（Host 不是本机）不带口令 → 401、错口令 → 401、对口令（从哪来都行）→ 200（取消成功）', (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(S1), model: '' }) })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth('') })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth('wrong') })).status === 401 && (await post(sid(S1), '', { ...remote, ...auth(PW) })).status === 200 && !sessionOf(await state(), S1).force);
   await reload({ persist_file: statePath, recent_page_user: '', recent_page_pass_sha256: '' }, async () => (await raw('GET', '/__relay_proxy_health', { headers: ADMIN })).status === 403);
-  check('9e2 配置里去掉口令 = 管理端点整个关闭：health / 页面 / JSON / 写操作一律 403（带不带口令都一样），日志里提示一次；转发不受影响；把口令配回去就恢复', (await raw('GET', '/__relay_proxy_health', { headers: ADMIN })).status === 403 && (await raw('GET', '/__relay_proxy_recent', { headers: ADMIN })).status === 403 && (await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S3), model: '' }) })).status === 403 && (await call(S3)).status === 200 && !/管理端点没有配置口令[\s\S]*管理端点没有配置口令/.test(fs.readFileSync(path.join(root, 'proxy.log'), 'utf8').split('启动').at(-1)));
+  check('9e2 配置里去掉口令 = 管理端点整个关闭：health / 页面 / JSON / 写操作一律 403（带不带口令都一样），日志里提示一次；转发不受影响；把口令配回去就恢复', (await raw('GET', '/__relay_proxy_health', { headers: ADMIN })).status === 403 && (await raw('GET', '/__dashboard', { headers: ADMIN })).status === 403 && (await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(S3), model: '' }) })).status === 403 && (await call(S3)).status === 200 && !/管理端点没有配置口令[\s\S]*管理端点没有配置口令/.test(fs.readFileSync(path.join(root, 'proxy.log'), 'utf8').split('启动').at(-1)));
   await reload({ persist_file: statePath }, async () => (await raw('GET', '/__relay_proxy_health', { headers: ADMIN })).status === 200);
   await call(null, 'glm-5.4[1m]');                          // 这个实例里有客户端直接请求了一次 glm-5.4[1m]（记下这种写法）
   await post(sid(S2), '');                                  // 取消 S2 的强制：现在没有会话强制着这种写法
@@ -337,7 +337,7 @@ try {
       await send('Network.enable'); await send('Network.setExtraHTTPHeaders', { headers: ADMIN });   // 2026-12-17 起页面本身也要口令：这个标签页发的每个请求都带 上
       const U = randomUUID();
       await call(U);
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
+      await send('Page.navigate', { url: relay + '/__dashboard?tab=sessions' }); await delay(1500);
       const f11 = await ev(`(function () { var s = document.querySelector('${pick.replace('X', sid(U))}'); if (!s) return 'no-select'; s.focus(); window.__sel = s; return s.value + '|' + document.activeElement.tagName; })()`);
       check('12a 「会话」tab 里新会话那一行的下拉框能获得焦点', f11 === '|SELECT', f11);
       await call(U);                                       // 来一条新记录：数据变了，下一轮刷新本来会换 pane
@@ -381,7 +381,7 @@ try {
   const EF = randomUUID(); await call(EF);
   const pE1 = JSON.parse((await post(sid(EF), glm, {}, 'low')).body), sE1 = await html('sessions'), jE1 = await state();
   check('13a 设模型 + effort=low：200、JSON force 带 effort，「会话」tab 为 14 列（含「优先级」），多一个思考下拉框（.fe 选中 low 高亮、.fm 照旧选中 glm-5.4，两者各 N 个）', pE1.ok && pE1.effort === 'low' && sessionOf(jE1, EF).force.effort === 'low' && (sE1.match(/<th[ >]/g) || []).length === 14 && sE1.includes('>优先级</th>') && sE1.includes(`<select class="fe on" data-sid="${sid(EF)}"`) && sE1.includes('<option value="low" selected>思考 low</option>') && (sE1.match(/<select class="fe(?: on)?" data-sid="/g) || []).length === jE1.sessions.length && (sE1.match(/<select class="fm(?: on)?" data-sid="/g) || []).length === jE1.sessions.length, pE1.ok + ' ' + json(sessionOf(jE1, EF).force));
-  const badEff1 = await post(sid(EF), glm, {}, 'turbo'), badEff2 = await raw('POST', '/__relay_proxy_recent?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(EF), model: glm, effort: 123 }) }), badEff4 = await post(sid(EF), 'no-such-model-xyz', {}, 'low');
+  const badEff1 = await post(sid(EF), glm, {}, 'turbo'), badEff2 = await raw('POST', '/__dashboard?force=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ session: sid(EF), model: glm, effort: 123 }) }), badEff4 = await post(sid(EF), 'no-such-model-xyz', {}, 'low');
   check('13b 非法 effort（turbo / 数字 123）/ 模型不在清单里 → 全 400，原来的强制记录一个字不变', [badEff1, badEff2, badEff4].every(r => r.status === 400) && sessionOf(await state(), EF).force.effort === 'low' && sessionOf(await state(), EF).force.model === glm, [badEff1.status, badEff2.status, badEff4.status].join(','));
   const cancB = JSON.parse((await post(sid(EF), '', {}, 'max')).body);
   check('13b2 model 传空 = 取消强制：哪怕客户端把当前思考值 max 一起发上来，也是整体取消（200、force 清掉、响应不带 effort）', cancB.ok && cancB.model === '' && !('effort' in cancB) && !sessionOf(await state(), EF).force, json(cancB));
@@ -599,23 +599,23 @@ try {
     `order=${order15g.map(x => x === sHeavy ? 'A' : 'B').join(',')} statuses=${gBlk.status},${gA2.status},${gB1.status}`);
 
   // 15h：设置接口在 legacy → smooth（23c 稳态）→ adaptive（24a 压榨）间热切换
-  const swLeg = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'legacy', queueTimeoutS: 90 } }) });
+  const swLeg = await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'legacy', queueTimeoutS: 90 } }) });
   const hLeg = await health();
   Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
   const c15h = await call(randomUUID(), kimi);
   offConc();
   const adLeg = ((await health()).adaptiveConcurrency || []).length;
-  const swSm = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'smooth', queueTimeoutS: 90 } }) });
+  const swSm = await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'smooth', queueTimeoutS: 90 } }) });
   const hSm = await health();
   Object.assign(conc, { model: kimi, status: 403, times: 2, calls: 0, failAuths: null, stepMs: 0 });
   const c15hs = await call(randomUUID(), kimi);
   offConc();
   const adSm = ((await health()).adaptiveConcurrency || []).find(a => a.model === kimi);
-  const swAd = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'adaptive', queueTimeoutS: 90, boost: 2 } }) });
+  const swAd = await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { mode: 'adaptive', queueTimeoutS: 90, boost: 2 } }) });
   const hAd = await health();
-  const swB3 = await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 3 } }) });
+  const swB3 = await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 3 } }) });
   const hB3 = await health();
-  await raw('POST', '/__relay_proxy_recent?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 2 } }) });
+  await raw('POST', '/__dashboard?settings=1', { headers: { 'content-type': 'application/json', ...ADMIN }, body: json({ concurrent: { boost: 2 } }) });
   check('15h 设置热切换 legacy → smooth(23c) → adaptive(24a)：legacy 清空动态并发并走 22e 退避；smooth 启用 15s/boost=0 公平排队；adaptive 恢复 boost=2 且支持热改 boost=3',
     swLeg.status === 200 && hLeg.concurrentMode === 'legacy' && (hLeg.adaptiveConcurrency || []).length === 0 && c15h.status === 200 && c15h.sent.length === 3 && adLeg === 0
     && swSm.status === 200 && hSm.concurrentMode === 'smooth' && c15hs.status === 200 && adSm?.probeIntervalS === 15 && adSm?.boost === 0
@@ -666,11 +666,11 @@ try {
     `newApi=${na15k.join(',')} opencode=${oc15k.join(',')} directStatus=${pass15k.status}`);
 
   // 15l：24d 会话优先级 + Claude CLI Session ID 展示（data-copy 全量 UUID，前 8 位展示；POST ?priority=1 校验与排队插队）
-  const prioPost = (session, priority, headers = {}) => raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, priority }) });
+  const prioPost = (session, priority, headers = {}) => raw('POST', '/__dashboard?priority=1', { headers: { 'content-type': 'application/json', ...ADMIN, ...headers }, body: json({ session, priority }) });
   const P_NORM = randomUUID(), P_HIGH = randomUUID(), P_HOLD = randomUUID();
   await call(P_NORM, kimi); await call(P_HIGH, kimi); await call(P_HOLD, kimi);
-  const pBadAuth = await raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(P_HIGH), priority: 1 }) });
-  const pBadType = await raw('POST', '/__relay_proxy_recent?priority=1', { headers: { 'content-type': 'text/plain', ...ADMIN }, body: '{}' });
+  const pBadAuth = await raw('POST', '/__dashboard?priority=1', { headers: { 'content-type': 'application/json' }, body: json({ session: sid(P_HIGH), priority: 1 }) });
+  const pBadType = await raw('POST', '/__dashboard?priority=1', { headers: { 'content-type': 'text/plain', ...ADMIN }, body: '{}' });
   const pBadId = await prioPost('zzz', 1);
   const pBadVal = await prioPost(sid(P_HIGH), 2);
   const pNotFound = await prioPost('abcdef012345', 1);
@@ -933,7 +933,7 @@ try {
       const ev = async expr => { const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); return r.result?.result?.value; };
       await send('Page.enable'); await send('Runtime.enable');
       await send('Network.enable'); await send('Network.setExtraHTTPHeaders', { headers: ADMIN });
-      await send('Page.navigate', { url: relay + '/__relay_proxy_recent?tab=sessions' }); await delay(1500);
+      await send('Page.navigate', { url: relay + '/__dashboard?tab=sessions' }); await delay(1500);
       const readSel = () => ev(`(function(){ var fm=document.querySelector('select.fm[data-sid="${sid(E17)}"]'), fe=document.querySelector('select.fe[data-sid="${sid(E17)}"]'); return { fm: fm.value, fe: fe.value, opts: Array.from(fe.options).map(function(o){ return o.value; }), err: document.getElementById('err').textContent }; })()`);
       const st0 = await readSel();
       await ev(`(function(){ var s=document.querySelector('select.fm[data-sid="${sid(E17)}"]'); s.focus(); s.value='${flash}'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);

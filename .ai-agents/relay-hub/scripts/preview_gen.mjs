@@ -43,7 +43,7 @@ for (let i = 0; i < hours.length; i++) {
     await batch(part);
     if (s === steps - 1 && m4DownFrom > 0) await set('m4=up');
   }
-  const u = await (await fetch(`${base}/__relay_proxy_recent?json=1`, { headers: { authorization: AUTH } })).json();
+  const u = await (await fetch(`${base}/__dashboard?json=1`, { headers: { authorization: AUTH } })).json();
   console.log(`${hours[i]}  n=${n}  累计 ${u.usage.total} 次，没成功 ${u.usage.failed}`);
 }
 // 最后 20 多条：正常 / 兜底 / 错误 / 中断 都有，收尾时留几个 key 处于"暂不用于 minimax-m4"
@@ -55,5 +55,5 @@ await batch([['minimax-m4'], ['minimax-m4']]);
 await setAll('slowstream'); await call('minimax-m4', 400); await setAll('up');
 await set('m4=up'); await batch([['minimax-m4'], ['minimax-m4'], ['glm-5.4'], ['minimax-m4'], ['minimax-m4'], ['minimax-m4'], ['MiniMax-M3.1-Flash'], ['minimax-m4']]);
 await set('m4=down'); await batch([['minimax-m4'], ['minimax-m4']]);
-const u = await (await fetch(`${base}/__relay_proxy_recent?json=1`, { headers: { authorization: AUTH } })).json();
+const u = await (await fetch(`${base}/__dashboard?json=1`, { headers: { authorization: AUTH } })).json();
 console.log(`完成：共发 ${sent} 个请求；24h 用量 ${u.usage.total} 次 ≈ $${u.usage.cost.toFixed(2)}，没成功 ${u.usage.failed}；格数 ${u.usage.buckets.length}，单组峰值 ${Math.max(...u.usage.series.map(s => s.peak))}；最近 ${u.recent.length} 条`);

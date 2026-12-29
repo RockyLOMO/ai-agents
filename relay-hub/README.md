@@ -1,8 +1,8 @@
 # relay-hub（原 `relay-dashboard`，入口版）
 
-> **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、管理路径 `/__relay_proxy*` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容。
+> **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板 + 对话服务。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、健康检查 `/__relay_proxy_health` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容；看板页面路径自 `2026-12-29a` 起改为 `/__dashboard`（原 `/__relay_proxy_recent` 退役、本地回 404）。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 九个模块，新增 `core\go-free-pool.mjs`，复制时整份一起；开发母本当前构建 `2026-12-25c`，线上版本和开关以健康接口为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2026-12-29a`，线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -15,6 +15,96 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → 默认 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 2026-12-29a 对话能力 `/api/llm/**` 迁入 relay-hub + 看板网址改为 `/__dashboard`（本地完成，待批准发布）
+
+- **起因**：原来链路是 `xiaowang → xiaofan-home-hub → relay-hub`，chat 会话存储、上下文预算、滚动摘要压缩（V1）和关键词历史召回（V2）都在 Java hub 里。现改为把这套 chat 能力整体迁到 `relay-hub`（Node 24 原生 ESM、`node:sqlite`、零第三方依赖），`xiaowang` 和 `xiaofan-home-hub` 都直接调 `relay-hub`。
+- **调用链变化**：
+  - `xiaowang`（`game-server/src/phone/chat.ts` `RelayChatClient` + `chatRelay.ts` `readChatRelayConfig`）：直连 `relay-hub` `/api/llm/**`，带长期 Bearer 凭证，不再调 hub 的 `/api/auth/login`。天气仍走 hub `/api/weather`（`phone/hub.ts` 不变）。
+  - `xiaofan-home-hub`（`LlmChatController` → `RelayLlmChatService`）：保留 hub 登录 token 鉴权（`CamAuthInterceptor`）和对外 HTTP/SSE 契约，内部转发到 `relay-hub`。hub 本地旧 `LlmChatService` **注释保留**（只注释 `@Service` 与构造器 `@Autowired`、控制器调用点，类体、实体、上下文/召回类与纯单测全部保留未删）。
+- **看板改名**：看板路由由 `/__relay_proxy_recent` 改为 `/__dashboard`（`serveDashboard`），旧路径本地 404 不转发上游；切换模板 `deploy-switch.tpl.ps1` 的停前静默（QUIET）、落盘保存（SAVE）和本机看板检查（LOCAL_PAGE）均先认新地址、自动回退旧地址，保证从旧版平滑切换。
+- **模型调用不另起路由**：chat 内部模型调用（`createModelCaller`）以回环 HTTP 打本进程 `http://127.0.0.1:<PORT>/v1/messages`（`x-api-key` 取 `primary.pool.allow[0]`，没有则取池里第一把 key），完整复用现有 key 池、分组、免费池 `go-free-chat`、兜底链、并发与遥测，不复制 provider 路由逻辑。
+- **测试与发布状态**：新增 `test_chat.mjs`（130 断言，`run_all.ps1` 已收录，`-Only test_chat.mjs` 可单跑）；HEAD 基线 `PASS=2 FAIL=44`、新构建 `PASS=130 FAIL=0`。全量 `run_all.ps1`、`tplcheck.mjs`、`guardtest.mjs`、`mirror_local.mjs` 按锁定规则未跑（需用户批准）。**尚未 push、未部署到 AnZhi、未改任何线上配置或凭证**，上线步骤见本节末尾「上线顺序」。
+
+### 对话接口 `/api/llm/**` 完整说明（能力目录）
+
+- **用途 / 关键词**：LLM 多轮对话、SSE 流式聊天、`/api/llm/chat`、会话列表与历史查询、删除会话、上下文 token 预算、滚动摘要压缩（compaction V1）、关键词倒排索引历史召回（recall V2）。
+- **真实调用方与测试**：
+  - `xiaowang` `game-server`：`src/phone/chat.ts` `RelayChatClient`（手机居民聊天，只转发 `meta`/`delta`/`done`/`error` 给游戏客户端，忽略 `context`/`thinking`；遇 `会话不存在` 自动丢弃 `phone_chats` 旧映射重发一次）；测试 `game-server/tests/phone/chatTts.test.ts`。
+  - `xiaofan-home-hub`：`controller/LlmChatController.java` → `service/llm/RelayLlmChatService.java`（对 Android / 桌面端暴露原 hub 契约，hub 登录 token 鉴权）；测试 `RelayLlmChatServiceTest`、`LlmChatApiTest`、`LlmChatSseServerTest`，本地注释保留的旧引擎单测（`LlmChatServiceTest`、`LlmContextManagerTest`、`LlmContextCompactorTest` 等）全部保留。
+  - relay-hub 自测：`.ai-agents/relay-hub/scripts/test_chat.mjs`（A1–A4 纯函数、B1–B3 存储/轮次/压缩召回集成、C1–C8 真实进程 HTTP/SSE/看板路径端到端），`test_persist.mjs` 与 `test_routing_core.mjs` J 段覆盖构建清单与依赖 DAG。
+
+#### 源码位置与符号
+
+全部位于 `relay-hub/` 下，入口装配在 `relay-retry-proxy.mjs`（`syncChatRuntime`、`chatHttp`、`loopbackChatKey`、`compile()` 的 `chat` 键、`serveAdmin`/`serveDashboard`）。10 个 `core/chat-*.mjs` 各司其职：
+
+| 模块（`relay-hub/core/`） | 关键导出符号 | 职责与边界 |
+| --- | --- | --- |
+| `chat-config.mjs` | `validateChatConfig`、`validateChatContext`、`CHAT_CONTEXT_DEFAULTS`、`CHAT_DEFAULTS`、`effectiveProviderKey`、`modelLabel`、`SUMMARY_FORMAT_VERSION`、`INDEX_VERSION` | `chat` 配置默认值与范围校验（纯函数），字段名/默认值与 Java `LlmChatContextConfig` 一致；校验报错只含键名、范围和标识 |
+| `chat-tokens.mjs` | `estimateText`、`estimateMessages`、`estimateRequest`、`computeBudget`、`budgetForCompaction`、`scaleBudget`、`unavailabilityReason`、`UsageCalibration` | token 估算（ASCII/非 ASCII 分档）、输入预算 B = `min(inputTokenBudget, 窗口 − 输出预留 − 安全余量)`、usage 实测校准系数 |
+| `chat-summary.mjs` | `SUMMARY_FIELDS`、`parseSummary`、`summaryFromFields`、`summaryToJson`、`summaryCodePoints`、`summaryTokens`、`fitSummary`、`stripFences` | 摘要 8 字段严格 JSON 校验（拒重复键/未知字段/尾随内容/空条目，缺字段按空数组记 `missingOut`）与按条裁剪 |
+| `chat-store.mjs` | `ChatStore`、`ChatConflictError`、`emptySnapshot`、`hasSummary`、`pairRows` | `node:sqlite` 持久化（5 张表：会话、消息、上下文快照、召回索引、召回词表；WAL），乐观锁版本+游标提交，删除会话同事务清 5 表 |
+| `chat-recall.mjs` | `RecallService`、`tokenize`、`queryTerms`、`indexTerms`、`withoutTemplate`、`scoreGroups` | 关键词/CJK bigram 倒排索引与打分召回；只索引游标之前已完成轮次，后台 `setImmediate` 分批补索引不卡事件循环 |
+| `chat-compactor.mjs` | `Compactor`、`COMPACT_SYSTEM_PROMPT`、`MIN_SAVING`、`MAX_BATCH_TURNS`、`compactionInput` | 滚动摘要压缩执行器：批内二分（≤100 轮）、`compactRetries` 重试、节省 <10% 判低收益停止、`fitSummary` 裁剪、并发许可控制、可取消 |
+| `chat-context.mjs` | `ContextManager`、`ContextPrepareError`、`makeContextStatus`、`DATA_RULES`、`DATA_ACK` | 单次请求上下文组装：历史截断/摘要快照/召回注入（`historyData` JSON + 数据规则提示）、触发压缩与 `CONTEXT_LIMIT` 降预算重试准备 |
+| `chat-upstream.mjs` | `createModelCaller`、`AnthropicSseParser`、`LlmCallError`、`buildAnthropicRequestBody`、`isContextLimit`、`classifyHttpError` | 回环 Anthropic `/v1/messages` 流式调用与 SSE 解析（`node:http`），`disableThinking=true` 时显式发 `thinking:{type:'disabled'}`，区分上下文超限与可见输出 |
+| `chat-service.mjs` | `ChatService`、`ChatInputError`、`pickAttempts`、`chatTitle`、`errorMessageOf` | 轮次编排：chatId 租约（防同会话并发）、`chat.models` 按权重选首选 + 失败切换（仅限无任何可见输出前）、取消不落库、先落库后释放租约再发 `done` |
+| `chat-http.mjs` | `createChatHttpHandler` | `/api/llm/**` HTTP/SSE 协议层：Bearer 鉴权、事件帧序列化、流前 JSON 失败、404/405/401 本地应答不转发上游 |
+
+#### HTTP / SSE 契约（与旧 hub 字节兼容）
+
+鉴权：`/api/llm/**` 只认 `Authorization: Bearer <token>`（或 `x-api-key`），token 必须在 key 池文件 `keys.json` 的 `keys` 或 `allow` 里（与代理客户端凭证同一口径 `clientKeyAllowed`）。**不认看板 Basic Auth**。无凭证或凭证不对 → HTTP `401` JSON `{code:2,msg,data:null}`（带 `WWW-Authenticate: Bearer`）。
+
+| 接口 | 成功响应 | 失败响应 |
+| --- | --- | --- |
+| `POST /api/llm/chat` | `Content-Type: text/event-stream;charset=UTF-8`、`X-Accel-Buffering: no`；帧格式 `event:<name>\ndata:<json>\n\n`，顺序 `meta` → `context`（0..n）→ `thinking`（0..n）→ `delta`（0..n）→ `done` \| `error` | 流开始前（参数空/超长、`providerIndex` 越界、会话不存在、同会话正在回复）回 HTTP `200` `application/json` `{"code":2,"msg":"…","data":null}`；流开始后失败发 `event:error`。请求体非 JSON/空回 200 `code:2 请求体不能为空`，>256 KiB 回 413 |
+| `GET /api/llm/chats` | `{code:1,msg:null,data:[{chatId,title,messageCount,createdAt,updatedAt}]}`（最多 200 条，`updated_at` 倒序，ISO 时间） | 未授权 401 |
+| `GET /api/llm/chats/{id}` | `{code:1,msg:null,data:[{role,content,model,createdAt}]}`（原始消息含摘要前原文，按时间正序） | 会话不存在 → HTTP 200 `{code:2,msg:"会话不存在: <id>",data:null}` |
+| `DELETE /api/llm/chats/{id}` | `{code:1,msg:null,data:null}`（连同摘要与召回索引删除） | 正在回复 → HTTP 200 `code:2` `msg="CHAT_BUSY: ..."`；不存在 → `会话不存在: <id>` |
+
+- `chat` 请求体字段：`chatId`（空 = 新建 UUID 会话；非空必须已存在）、`text`（必填非空，默认上限 `maxInputChars=4000` 字符）、`thinking`（可选布尔，默认 `null` 由模型 `disableThinking` 决定）、`providerIndex`（可选整数，指定 `chat.models` 下标只试该模型不做失败切换）；扩展可选字段 `model`（覆盖本次模型名）、`system`（追加系统提示）。
+- `done` data：`{chatId, reply, model, thinking, truncated, messageCount, finishReason}`；`model` 形如 `provider/model`（默认 `relay/go-free-chat`）；`finishReason` ∈ `STOP` / `LENGTH` / `LOCAL_LIMIT`（达到 `maxReplyChars` 本地截断并已取消上游）/ `UNKNOWN`。
+- `context` data（9 键，只有数字和状态，绝不含原文或摘要文本）：`{chatId, phase, estimatedInputTokens, inputBudgetTokens, usagePercent, compactCount, recalledTurns, reasonCode, estimate}`；`phase` ∈ `preparing` / `compacting` / `compacted` / `recalling` / `ready` / `degraded`。首次请求可能收到 `reasonCode=CONTEXT_LIMIT_RETRY` 的 `preparing`（上游报上下文超限时同模型缩预算 0.8 强制压缩重试一次）。
+- 未匹配路径/方法：未知 `/api/llm/*` → 本地 404 `code:2`；方法不对 → 本地 405 `code:2`（带 `Allow`）；全部**不转发上游**。
+
+#### `chat` 配置（支持热加载）
+
+位置：`relay-proxy.config.json` 顶层 `"chat": { ... }`（或设置热键 `chat`，`config-store.mjs` `HOT_KEYS` 已含 `chat`，改配置文件自动重载生效，非法值拒绝并保留旧配置）。改 `chat.dbFile` 或首次启用会重建 `ChatStore`；其余 `chat.*` 通过 `settingsProvider` 每次请求实时读取，无需重建连接。
+
+顶层字段（`CHAT_DEFAULTS`）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | `/api/llm/**` 总开关；`false` 时接口报 `聊天服务未启用` |
+| `dbFile` | `<运行目录>/data/relay-chat.sqlite`（线上即 `D:\relay-dashboard\data\relay-chat.sqlite`，不在 Temp） | SQLite 文件路径；**不自动迁移旧 hub 的 H2 聊天记录** |
+| `systemPrompt` | `""` | 全局默认系统提示（模型自带 `systemPrompt` 时优先模型自己的） |
+| `maxInputChars` / `maxReplyChars` | `4000` / `4000` | 单条输入字数上限 / 单次回答字数上限（超出截断并取消上游） |
+| `maxHistoryMessages` / `maxHistoryChars` | `20` / `12000` | 仅 `context.enabled=false` 时按条数/字数截断历史用 |
+| `models` | `[{provider:'relay', model:'go-free-chat', weight:1, maxTokens:4096, contextWindowTokens:131072, timeoutMillis:120000, firstTokenTimeoutMillis:30000, disableThinking:false, compactAllowed:false, systemPrompt:'', providerKey:''}]` | 候选模型数组；元素也可直接写字符串简写（默认走 `relay` 模型名）。`provider` 决定 `done.model` 前缀与上游格式（走回环均为 Anthropic `/v1/messages` 格式）；`contextWindowTokens:0` 表示未知窗口按 `unknownContextWindowTokens` 保守估 |
+| `context` | 见 `CHAT_CONTEXT_DEFAULTS` | V1 压缩与 V2 召回参数（与 Java `llmChatContext.*` 同名同默认值） |
+
+`chat.context` 关键默认值与范围（`validateChatContext` 强校验）：
+- `enabled:true`、`recallEnabled:true`、`inputTokenBudget:16384`（512–262144）、`triggerPercent:80`（55–95）、`targetPercent:50`（20–70，且至少比 `triggerPercent` 小 10）。
+- `summaryMaxTokens:2048`（128–8192 且 ≤ `inputTokenBudget` 的 1/4）、`summaryMaxChars:12000`（512–48000）、`keepRecentTurns:4`（1–20）。
+- `outputReserveTokens:8192`、`safetyMarginTokens:512`、`unknownContextWindowTokens:8192`（窗口不够扣预留时判 `CONTEXT_WINDOW_TOO_SMALL` 降级截断）。
+- `compactTimeoutMillis:30000`（1000–60000）、`compactRetries:1`（0–1）、`maxCompactBatches:3`（1–5）、`compactMaxConcurrent:2`（1–8，并发满直接降级不排队）、`compactProviderKey:''`（非空时必须且只能匹配一个 `models[i].providerKey` 且该模型 `compactAllowed:true`）。
+- 召回：`recallMaxTokens:2048`、`recallMaxTurns:4`（1–8）、`recallMaxQueryTerms:12`、`recallCandidateLimit:80`、`recallTimeoutMillis:250`、`indexBatchTurns:50`、`indexMaxTermsPerTurn:256`、`indexMaxQueryChars:1024`。
+- `requestTimeoutMillis:240000`（30000–270000，全链路超时）。
+
+#### 行为约束、边界与扩展点
+
+- **租约与取消**：同一 `chatId` 同时只允许一个进行中的轮次（或删除）。客户端中途断开 SSE → 立即关闭回环上游流、释放租约、停止回调且**本轮半截消息不入库**。正常完成顺序固定为：`commitTurn` 落库 → 释放租约 → 发 `done`，因此客户端收到 `done` 后立刻拉 `messages` 一定看得到本轮。
+- **失败切换边界**：只在**还没有任何可见输出**（thinking 或 delta 都算可见输出，因为 chat `switchAfterThinking=false`）前换下一个候选模型；一旦吐过字再失败只发 `error`，绝不换模型重说一遍。收到上游上下文超限且未见可见输出时，先在当前模型缩预算 80% 强压重试一次，再考虑切换。
+- **摘要一致性**：摘要游标 = 已提交批次的最后一条 assistant 消息 ID，提交用 `version + cursor` 乐观锁（冲突抛 `ChatConflictError` → 重新读已提交快照，不覆盖并发写入）。存储里摘要 JSON 损坏时按无摘要处理（游标归零重来），不让会话卡死。
+- **召回边界**：`withoutTemplate` 只在公共前后缀剥掉后差异 ≥2 个 UTF-16 码元时剥离模板（`wrapForHub` 这类每条重复人设包装不会干扰检索）；客套短句（`isSmallTalk`）无历史意图不召回；只索引 `assistantId <= compactedThroughMessageId` 的完整轮次；过宽常见词不计分；召回失败/超时静默降级不影响主对话。
+- **扩展点**：改候选模型/专用压缩模型 → 改 `chat.models` / `chat.context.compactProviderKey`（热加载）；换存储位置 → `chat.dbFile`；改摘要字段或提示词 → 同步改 `chat-summary.mjs`（`SUMMARY_FIELDS` 与校验）和 `chat-compactor.mjs`（`COMPACT_SYSTEM_PROMPT`），并同步 `SUMMARY_FORMAT_VERSION` 与测试 A3/B3；新增 HTTP 路由 → `chat-http.mjs` 与入口 `/api/llm` 前缀分支。新增 `core/*.mjs` 模块要同步 `test_routing_core.mjs` 的 `CORE` 列表与 `J3c` 静态依赖边表（构建清单由 `lib/relay-build.mjs` 自动取全部 `core/*.mjs`）。
+
+#### 上线顺序与兼容性提醒（执行前需用户批准）
+
+1. **凭证与配置**：往 `D:\home\.envKeys\relay-retry\keys.json` 的 `allow`（或复用 `keys`）加一把供程序调用的 token；在 `D:\home\.envKeys\services.json` 增加 `"relay-hub": { "defaults": { "baseUrl": "https://cloud.f-li.cn:6015" }, "projects": { "xiaowang": { "token": "<同一 token>" } } }`（或在 AnZhi `D:\xiaowang\production.env` 设 `CHAT_RELAY_BASE_URL` / `CHAT_RELAY_TOKEN`）。可选在 AnZhi `D:\relay-dashboard\relay-proxy.config.json` 写 `chat` 节（不写也有默认值）。xiaofan-hub 侧默认 `llmChatRelay.apiKey` 为空时会取第一个可用 `llmProviders.apiKey`——该 key 若是 new-api 的 key 而非 relay-hub `keys ∪ allow` 里的凭证，必须在 Apollo `app.voiceAI.llmChatRelay.apiKey` 或 `env.bat` 的 `LLM_CHAT_RELAY_API_KEY` 显式配 relay-hub 认可的 token。
+2. **先上 relay-hub 并验证**：发布 relay-hub（`deploy_anzhi.ps1` 或 CI），确认 `/__relay_proxy_health` 的 `build=2026-12-29a` 且 `chat.enabled=true`，并用上面 token 实测一次 `POST /api/llm/chat` SSE 与 `/__dashboard?json=1` Basic Auth。注意看板旧书签/外部脚本要改成 `/__dashboard`（旧路径已 404）。
+3. **再上 xiaofan-home-hub**：发新 hub jar 并重启（`deploy\xiaofan-home-deploy.bat hub`）。**旧 H2 聊天历史不迁移**：旧 `chatId` 在 relay-hub 回 `会话不存在`，客户端重新建会话即可。
+4. **最后上 xiaowang**：push 触发部署（确保 `services.json` 的 `relay-hub` 节已同步到 AnZhi `D:\home\.envKeys\services.json`）。`xiaowang` 对旧 `chatId` 有 `missing-chat` 自动重发兜底，用户无感开新会话；回滚顺序相反（先回 xiaowang 配置或代码，再回 hub）。
 
 ## 2026-12-25c 统一 5 档思考级别 + OpenCode 目录驱动按模型限制与就近映射
 
@@ -41,7 +131,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - **起因（2026-12-25 10:06 线上排查）**：AnZhi-PC 切到 `Cowell_Lobby_Guest` 且 Cisco AnyConnect VPN 断开时，请求 `new-api.gaojihealth.cn` 触发 `HTTP 502 relay-retry-proxy upstream error: ENOTFOUND`，看板页面无显眼提醒。
 - **改了什么（仅改 `relay-retry-proxy.mjs`，9 个 core 模块与 DAG、`ROUTING_KEYS` 27 项不变）**：
   - **被动即时告警 + 60s TCP 连通性探针**：维护 `upstreamHealth` 状态表（经 `recentData()` 与 `/__relay_proxy_health` 透出）；流量成功/失败即时更新，同时启动 1500ms 后每 60s 主动 TCP 探测一次（非强制探测首次失败后 800ms 复核，避免抖动误报；单飞合并并发探测）；夜间窗口跳过 `new-api` 主动探测。
-  - **502 文案与手动重测接口**：502 错误信息与 `tr.errMsg` 附加原因排查提示（如 DNS 解析失败/连接被拒绝/超时）；新增 `POST /__relay_proxy_recent?upstream_check=1`（需 Basic Auth、`application/json`、`{}`）。
+  - **502 文案与手动重测接口**：502 错误信息与 `tr.errMsg` 附加原因排查提示（如 DNS 解析失败/连接被拒绝/超时）；新增 `POST /__dashboard?upstream_check=1`（需 Basic Auth、`application/json`、`{}`）。
   - **看板实时条红色告警**：`.rt-strip` 在任意上游 `state === 'down'` 时渲染红色脉冲胶囊按钮 `.rt-pill.rt-up-err`（含上游名、错误码、排查提示与持续分钟数），点击触发 `POST ?upstream_check=1` 立即重测；`#up_drawer` 卡片同步显示 `不可达 <code>` 或探测 RTT（`<rttMs>ms`）。
 - **版本 / 快照**：`BUILD = '2026-12-25a'`，入口 SHA-256 前 16 位 `D21650BF9D2FB8B8`，快照 `builds\relay-retry-proxy.2026-12-25a\`（2026-12-25 11:13:52 已发布上线）。
 
@@ -97,7 +187,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
   - `core/telemetry.mjs`：`recentOf()` 校验并保留合法 UUID 格式的 `cliId`（转小写）。
   - `core/transport.mjs`：`AdaptiveConcurrency` 支持动态 `priorityOf(session)`（已入队请求调优先级立即生效），基准槽严格按 `1 > 0 > -1` 排队（同级保持会话公平），超发快路径与 `_boostWaiterIndex` 不允许低优请求偷走可超发高优队头的槽（饱和态队头 `>512 KiB` 不可超发时仍允许小请求探针）。
   - `core/model-router.mjs`：`switchOk` 支持强制 `go-free`（工具循环中退让等安全点）；`outerHasGoFree` 放行强制 `go-free` 的已绑定续接；夜间 `whenUnavailable` 与 `providerAllowed` 识别 `go-free → opencode`。
-  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24d'`；① **会话 ID 展示**：捕获 `x-claude-code-session-id` 为 `cliId`（`调用` / `会话` 表头改为「会话 ID」，展示前 8 位、悬停看全量、点击复制完整 36 位 UUID，内部键/接口/`data-sid`/备注仍用 12 位摘要兼容历史数据，无 `cliId` 的旧条目回退显示 12 位摘要）；② **会话优先级**：「会话」tab 新增第 14 列「优先级」（`优先` / `普通` / `低优`，位于「强制模型」前），新增 `POST /__relay_proxy_recent?priority=1`（不受 `claude_session_force` 限制），「调用」tab 会话 ID 旁显示 `优先`/`低优` 徽章，搜索支持前 8 位/全量 UUID/12 位摘要与「已调优先级」筛选；③ **强制模型加入 `go-free`**：`go_free.enabled` 时 `forceModels` 自动加入 `OpenCode · go-free`（不触发套餐兜底）；④ **动态并发常驻行**：未限流时 New API 卡片也常驻显示 `动态并发（压榨） <在途模型> · 未限流（不限，超发 +N）`。
+  - `relay-retry-proxy.mjs`：`BUILD = '2026-12-24d'`；① **会话 ID 展示**：捕获 `x-claude-code-session-id` 为 `cliId`（`调用` / `会话` 表头改为「会话 ID」，展示前 8 位、悬停看全量、点击复制完整 36 位 UUID，内部键/接口/`data-sid`/备注仍用 12 位摘要兼容历史数据，无 `cliId` 的旧条目回退显示 12 位摘要）；② **会话优先级**：「会话」tab 新增第 14 列「优先级」（`优先` / `普通` / `低优`，位于「强制模型」前），新增 `POST /__dashboard?priority=1`（不受 `claude_session_force` 限制），「调用」tab 会话 ID 旁显示 `优先`/`低优` 徽章，搜索支持前 8 位/全量 UUID/12 位摘要与「已调优先级」筛选；③ **强制模型加入 `go-free`**：`go_free.enabled` 时 `forceModels` 自动加入 `OpenCode · go-free`（不触发套餐兜底）；④ **动态并发常驻行**：未限流时 New API 卡片也常驻显示 `动态并发（压榨） <在途模型> · 未限流（不限，超发 +N）`。
 - **版本 / 快照**：`BUILD = '2026-12-24d'`，入口 SHA-256 前 16 位 `7B0B7D2E5FBE110B`，快照 `builds\relay-retry-proxy.2026-12-24d\`（保留 `24c` / `24b` / `24a` / `23c` / `23b` / `23a` 快照未改）。
 
 ## 2026-12-24c 补 kimi-k3.2-flash 能力表 + 4 模型过滤 + API/实际速率 + 40/50 上限 + 饿态超发续命
@@ -503,7 +593,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
   | 路由配置（JSON 文本域） | `fallbacks`、`fallback_error_pattern`、`fallback_cooldown_ms`、`fallback_probe_ms`、`retry_waits_ms`、`key_probes_per_level`、`key_probe_budget_ms`、`key_error_pattern`、`model_upstreams` | 文本域里是这几项现在在配置文件里的 JSON。只认这几项；某一项写 `null` = 删掉它、回到默认值。保存时整份校验——热加载会查的那几项、重启以后起不起得来、兜底链不能跨上游、`glm-5.4` 不能离开主站——不通过就不写入，原因写在对话框底栏 |
 
   - 保存 = 合并进配置文件里**现有的内容**（别的项和注释项原样留着，新项加在最后；值和默认值一样、文件里又没写的，不往文件里写）→ 校验 → 写文件（先写 `.tmp` 再改名）→ 立刻热加载；热加载没通过就把原来的文件写回去。口令的哈希、监听端口、日志 / 落盘文件的路径不在对话框里，页面既看不到也改不了。日志里每次保存记一行。
-  - 接口（口令和看页面是同一套）：`GET /__relay_proxy_recent?settings=1` 是对话框里的那一份数据（没有 key、没有口令的哈希）；`POST` 同一个网址、JSON：`{ "refreshS": 10, "night": { "enabled": true, "from": "23:00", "to": "08:59" }, "session": { "routing": true, "force": true, "idleMinutes": 10 }, "pool": { "pick": "sticky", "holdSeconds": 300 }, "groups": { "weights": { "a": 2, "b": 4 } }, "routing": { "fallbacks": { … } } }`，每一块都可以只带一部分。回 `{ ok, changed: [真正改了的项], restart: [], settings: { … } }`；校验不过 `400`（原因在 `error` 里）、不是 JSON `415`、没带口令 `401`。
+  - 接口（口令和看页面是同一套）：`GET /__dashboard?settings=1` 是对话框里的那一份数据（没有 key、没有口令的哈希）；`POST` 同一个网址、JSON：`{ "refreshS": 10, "night": { "enabled": true, "from": "23:00", "to": "08:59" }, "session": { "routing": true, "force": true, "idleMinutes": 10 }, "pool": { "pick": "sticky", "holdSeconds": 300 }, "groups": { "weights": { "a": 2, "b": 4 } }, "routing": { "fallbacks": { … } } }`，每一块都可以只带一部分。回 `{ ok, changed: [真正改了的项], restart: [], settings: { … } }`；校验不过 `400`（原因在 `error` 里）、不是 JSON `415`、没带口令 `401`。
   - 配置文件和 key 池文件都在 Syncthing 的同步目录里：页面上保存以后，另一台机器上那一份约 1 分钟后跟着变（正常的同步，不用管）。
 - **夜间规则**（默认开）：配置 `night_opencode_enabled`、`night_opencode_from` / `night_opencode_to`（默认 `"23:00"` / `"08:59"`），都热加载。
   - 时段：默认 **23:00 – 08:59**，按北京时间算（和会话分流的口径一样，不看机器的时区），"到"那一分钟算在内；"从"晚于"到"就是跨零点，两头相同 = 全天。
@@ -513,7 +603,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
   - 时段内也不去问 New API 每个 key 的中转分组和模型清单（「分组负载」里已经问到的照旧显示；时段内启动的代理要等时段过了才问，最多晚 5 分钟）。OpenCode 自己报错（429 等）时原样交回客户端，**不会**拿 New API 的模型来兜底。
   - 关掉：对话框里取消「开启」，或配置里写 `"night_opencode_enabled": false`。没有叫 `opencode` 的模型上游时规则不生效（页头那一行也不显示）。
   - 页面和数据：页头多一行「夜间规则」——`关` / `未到时段 · 23:00–08:59 · New API 的请求改发 deepseek-v4.1-flash` / `生效中 · …`。JSON 顶上的 `night`（`{ enabled, from, to, active, model, upstream }`）、`recent[].night`（0 不是；1 普通改发；2 这个会话强制了别的模型；3 这个会话按规则该走 GLM），健康检查的 `night`。日志里这类请求带 `[夜间规则]`。
-- **会话备注**：「会话」tab 的会话摘要后面有个 ✎，点开变成输入框：回车保存、Esc 取消，最长 40 个字。「调用」tab 的会话摘要一栏也跟着显示（灰色）。备注单独记（会话摘要 → 文字）：会话被上限淘汰了备注还留着，同一个会话再出现照样显示；跟着落盘（状态文件的 `notes`），重启不丢；最多 300 条，满了淘汰最早写的。接口：`POST /__relay_proxy_recent?note=1`，`{"session":"<12 位会话摘要>","note":"<文字；空字符串 = 删除>"}`；没有这个会话 `404`（备注只能写给已有的会话，会话不在了还能删）。JSON：`sessions[].note` 和顶上的 `notes`（会话摘要 → 文字）。
+- **会话备注**：「会话」tab 的会话摘要后面有个 ✎，点开变成输入框：回车保存、Esc 取消，最长 40 个字。「调用」tab 的会话摘要一栏也跟着显示（灰色）。备注单独记（会话摘要 → 文字）：会话被上限淘汰了备注还留着，同一个会话再出现照样显示；跟着落盘（状态文件的 `notes`），重启不丢；最多 300 条，满了淘汰最早写的。接口：`POST /__dashboard?note=1`，`{"session":"<12 位会话摘要>","note":"<文字；空字符串 = 删除>"}`；没有这个会话 `404`（备注只能写给已有的会话，会话不在了还能删）。JSON：`sessions[].note` 和顶上的 `notes`（会话摘要 → 文字）。
 - **额度那一栏的标签**：「官方剩余额度」的数据超过 75 秒（刚打开页面、正在重新查）时写「更新中…」，上一次没查成时写「更新失败，显示上次数据」（以前这两种都写「旧数据」）。
 
 ## 查询页面改版（2026-12-16b）
@@ -539,7 +629,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
   - 兜底链的口径：配置 `fallbacks` 里给这个模型写了的照用；没写、但它是某条链上的成员的，用它在那条链里排在后面的部分（`glm-5.4` 没写链，它在 `minimax-m4` 的 `[glm-5.4, kimi-k3]` 里 → 兜底 `kimi-k3`）。**这一条只对强制的会话生效**，没强制的请求兜底链还是只认配置里写的那几条。
   - 被强制的会话不被会话上限淘汰（全是强制的才淘汰最久的）；强制跟着落盘，重启不丢（读回时只核对「像个模型名」，不核对可选清单——刚启动时 key 清单还没探测回来）。配置或上游变了以后，模型不在可选范围里的，下拉框里会标「已不在可选范围」，选回「跟随规则」即可。
   - 见过的写法跟着落盘（build `2026-12-16g` 起；16g 没有单独发布，随 16h 一起于 2026-12-16 23:44 发布）：状态文件多一项 `models`（只有模型名），重启后下拉框里照样有这些写法；强制记录里的写法也算进清单，代理重启不会把强制成 `glm-5.4[1m]` 的会话换成 `glm-5.4`。
-  - 页面脚本走 `POST /__relay_proxy_recent?force=1`，请求体 `{"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>"}`；口令和看页面是同一套，只收 JSON。`model` 给清单里的原文最好，手写归一名字（小写）也认，按清单里这个模型的写法发。JSON：`forceModels` 每项 `{ model, as, via, chain }`（`as` = 原文）、`sessions[].force = { model, as, at }`。
+  - 页面脚本走 `POST /__dashboard?force=1`，请求体 `{"session":"<12 位会话摘要>","model":"<模型名，空字符串 = 取消>"}`；口令和看页面是同一套，只收 JSON。`model` 给清单里的原文最好，手写归一名字（小写）也认，按清单里这个模型的写法发。JSON：`forceModels` 每项 `{ model, as, via, chain }`（`as` = 原文）、`sessions[].force = { model, as, at }`。
   - 配置 `claude_session_force`（默认 `true`，热加载）设成 `false` 可以整个关掉：已设置的强制留着、不生效，下拉框变成禁用。
 - 仅比较同上游、同模型、没有重叠的成功请求。输入减少至少 40% 且至少 16,000 token、请求体减少至少 25%，下一轮输入和体积仍低于原来的 80% 和 90% 才计一次。间隔按两次下降请求到达的时间差计算，包含空闲时间，至少两次才显示。切换分支或回退也可能造成下降。
 - 监控 JSON 的 `usage.upstreams`、`groups[].upstream`、`groups[].inFlight`、`groups[].keys[].inFlight`、`recent[].requested` 分别表示上游汇总、分组归属、组并发、key 并发、客户端请求的模型。实际处理模型见 `via || model`。本地健康检查的 `sessionRouting` 展示开关、窗口和空闲分钟数；16f 起还有强制模型的开关（`force`）和强制中的会话数（`forced`）。
@@ -548,7 +638,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 - 默认上游由 `upstream` 指定。New API 使用 9 个活动 key，a/b/c/e 权重 2/4/4/4。原 d 组保存在 `keys.json` 的 `disabled_groups.d`，不参与鉴权、探测和请求。e 组现为 #9，旧记录按末四位辨认。
 - `model_upstreams.opencode` 指定 `base_url`、`models` 和 `token_file`。`deepseek-v4.1-flash` 的消息与计数请求默认使用 OpenCode Go，保留查询参数及 Claude 原生会话头。客户端需提供活动池或 allow 中的凭据。专用令牌仅从 `.envKeys/relay-retry/opencode.token` 读取，使用 Bearer 转发。会话限额回退见上文，连接池及压缩退避独立。新增路由需重启。
-- `/__relay_proxy_recent` 默认每 10 秒刷新（build `2026-12-16h` 起，以前是 5 秒；配置 `recent_refresh_s`，「设置」里能改）。页头按上游卡片列出成功调用次数、当前并发（达到 `max_concurrent` 上限后等空位的请求才多显示「排队」）、活动 key 数、限额错误次数和剩余额度（OpenCode 显示官方剩余额度，New API 显示「无官方数据」）；右侧小卡片是会话分流状态（16h 起下面多一行「夜间规则」；实时并发 16d 起挪进了用量图例的「并发」栏）。每次上游尝试从发送阶段计到响应结束，排队、退避、后台探测不计入；自带凭据合并显示。分组页 × 数字为当前并发。最近记录按上游区分。JSON 见 `usage.upstreams`、`concurrency`、`recent[].upstream`、`goQuota`。
+- `/__dashboard` 默认每 10 秒刷新（build `2026-12-16h` 起，以前是 5 秒；配置 `recent_refresh_s`，「设置」里能改）。页头按上游卡片列出成功调用次数、当前并发（达到 `max_concurrent` 上限后等空位的请求才多显示「排队」）、活动 key 数、限额错误次数和剩余额度（OpenCode 显示官方剩余额度，New API 显示「无官方数据」）；右侧小卡片是会话分流状态（16h 起下面多一行「夜间规则」；实时并发 16d 起挪进了用量图例的「并发」栏）。每次上游尝试从发送阶段计到响应结束，排队、退避、后台探测不计入；自带凭据合并显示。分组页 × 数字为当前并发。最近记录按上游区分。JSON 见 `usage.upstreams`、`concurrency`、`recent[].upstream`、`goQuota`。
 - OpenCode 额度来自 [Go 官方接口](https://opencode.ai/docs/console/go/#usage)，表示账号的 5 小时、周、月剩余百分比，悬停看重置时间。打开监控页后按需更新，缓存 60 秒；上一次没查成时标「更新失败，显示上次数据」（16h 起，以前标「旧数据」；数据超过 75 秒、正在重新查时写「更新中…」）。调用费用仍为原页面固定单价估算，不能用来推算订阅剩余额度。
 
 ## 默认上游处理流程
@@ -611,7 +701,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 
 ## 查询页面
 
-`https://cloud.f-li.cn:6015/__relay_proxy_recent`
+`https://cloud.f-li.cn:6015/__dashboard`
+
+> **网址改名（`2026-12-29a` 起）**：看板及全部看板写接口从 `/__relay_proxy_recent` 迁到 `/__dashboard`（查询参数 `?json=1` / `?ajax=1` / `?settings=1` / `?force=1` / `?note=1` / `?priority=1` / `?settings=1` / `?save=1` / `?reset=1` / `?go_free_refresh=1` / `?upstream_check=1` 不变，Basic Auth 与 realm 不变）。旧地址 `/__relay_proxy_recent` **本地回 404、绝不转发给上游**；`/v1/*` 客户端调用路径和 `/__relay_proxy_health`、响应头 `x-relay-proxy*` 都不变。收藏夹或外部脚本里的旧网址请改到 `/__dashboard`。部署切换模板 `deploy-switch.tpl.ps1` 同时兼容切换前旧进程（先试 `/__dashboard` 再回退 `/__relay_proxy_recent`）。
 
 页面分四个 tab：**用量 / 调用 / 会话 / 分组负载**，tab 记在网址里（`?tab=usage` / `?tab=recent` / `?tab=sessions` / `?tab=groups`）。**刷新不整页重载**：页面带一小段脚本，每隔 `recent_refresh_s` 秒（默认 10 秒；16h 起，以前 5 秒，「设置」里能改、改了不用重新打开页面）取一次 `?ajax=1`（JSON，里面是拼好的头部、tab 条和内容三段 HTML），哪一段内容变了才换哪一段，所以不会白屏闪，数据没变时页面完全不动；切 tab 也不跳页。页面最上面一行是版本、在途、排队、「近 24h 数据 仅内存」和刷新时间；下面是各上游的卡片（成功调用次数、并发、key 数、限额错误、剩余额度）和会话分流小卡片（16h 起多一行「夜间规则」）；tab 栏右边的「设置」按钮见上面 16h 那一节。浏览器禁用脚本时退回每 30 秒整页刷新。页面在后台时不取数据，切回来立刻取一次。**代理换过版本后页面自己整页重载一次**（build `2026-12-11f` 起）：ajax 的 JSON 里带 `build`，和载入时记在 `window.__rb` 的不一样就 `location.reload()`——不然开着不走的旧页面会拿旧样式套新 HTML，排出没法看的版（2026-12-11 出过一次）。数据默认只放内存，代理重启后清空（配了 `persist_file` 的落盘、重启后读回，build `2026-12-16d` 起）；页面上没有 key 本身。
 
@@ -641,7 +733,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 怎么打开：
 
 - **经入口打开要输入用户名和口令**（浏览器会弹框）。用户名和口令在 `D:\home\.envKeys\relay-retry\recent-page-password.txt`。
-- 在 AnZhi-PC 本机打开也要口令（build 2026-12-17a 起没有"本机直连免口令"；`curl.exe -u 用户名:口令 http://127.0.0.1:6016/__relay_proxy_recent`）。16h 及以前本机直连不用口令。
+- 在 AnZhi-PC 本机打开也要口令（build 2026-12-17a 起没有"本机直连免口令"；`curl.exe -u 用户名:口令 http://127.0.0.1:6016/__dashboard`）。16h 及以前本机直连不用口令。
 - 要 JSON 就在地址后加 `?json=1`（`groups` 分组、`colors` / `palettes` 配色、`recent` 最近记录、`usage` 近 24 小时的 144 个 10 分钟格；16h 起还有 `refreshS` 刷新间隔、`night` 夜间规则此刻的样子、`notes` 会话备注，`sessions[].note`、`recent[].night`）。`usage.series` 是按组的合计（每项带 `note` = 组的备注），`usage.models` 是按模型的合计（`calls` / `peak` / `fallbacks` 其中兜底的次数 / `state` 当前状态），每格里 `g` 是各组的次数、`m` 是各模型的次数、`fb` 是各模型其中兜底的次数。`usage.quota` 是额度限制：`total`（次数）和 `rows`，每项 `{ group, key, relayGroup, model, calls, last, codes: { 错误码或"额度" / "限额": 次数 }, slots: [[格子起点, 次数]…], msgs: [{ at, code, msg }…] }`，按组 → key → 模型排好；`key` 是"序号(*末 4 位)"，客户端自带凭证的请求 `group` / `key` / `relayGroup` 是空串，`msgs` 留最新 1 条窗口内脱敏后的报错原文。`usage.tokens` 是近 24 小时的 token 用量 `{ read, create, input, output }`（缓存读、写进缓存、普通输入、输出），`usage.models[].tokens` 是每个模型同样的四项（没有数据的是 null）；`usage.tps` / `tpsOut` / `tpsMs` 与 `usage.models[].tps` / `tpsOut` / `tpsMs` 是近 24 小时的流式输出加权平均速率与分子分母，每格 `usage.buckets[].tps` 是该 10 分钟格各模型的平均速率。`groups[].keys[]` 每项带 `relayGroup`（中转那边的分组）、`models`（它能用的模型清单）、`infoAt`（什么时候问到的）。`recent` 每条带 `relayGroup`（这个 key 在中转那边的分组，字符串）、`err`（非 2xx 报错原文，脱敏，成功为空串）、`tokens`（本次调用的 `{ read, create, input, output }`，失败或流中断没读到时为 `null`）、`tps` / `gen`（输出速率 tok/s 与流式生成毫秒数，非流式/单包 `gen` 为 0）、`kb` / `gz`（请求体大小、gzip 后大小，KB）、`read`（收完请求体用了多久）、`ttfb`（中转多久开始应答）。
 - 右上角出现"刷新失败（…），N 秒后重试"（N = 当前的刷新间隔）：取数据失败了（代理在重启、网络断），旧内容留着，下一轮自动重试。出现"口令不对或已经换过"：点旁边的"重新打开页面"重新输口令。
 - 日志里出现「中转没收分块上传的请求体（…），改用整份重发」：中转这次没接受不带 `Content-Length` 的上传，同一个请求已经自动改回"收完再发"重发，之后 10 分钟内都走"收完再发"，到时自动恢复；要立刻恢复就重启代理，或者把 `upstream_stream` 设成 `false` 一直走老路。出现「中转没解开 gzip 压缩的请求体…」同理，是压缩那一层被暂停 10 分钟。

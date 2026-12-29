@@ -1,4 +1,4 @@
-﻿# test_recent.ps1 - tests for the query page /__relay_proxy_recent (isolated copy + mock upstream; the live proxy is not touched).
+﻿# test_recent.ps1 - tests for the query page /__dashboard (isolated copy + mock upstream; the live proxy is not touched).
 $ErrorActionPreference = 'Continue'
 $t = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\')) 'ai\relay-retry-proxy\dev'; New-Item -ItemType Directory -Force $t | Out-Null   # 工作目录：临时文件、测试副本、日志
 $mockDir = $PSScriptRoot
@@ -10,7 +10,7 @@ $ClientOk = 'client-ok'; $Stranger = 'stranger'
 $User = 'tester'; $Pw = 's3cret'                  # 注意：PowerShell 变量不分大小写，不能叫 $Pass（会和计数器 $script:pass 撞名）
 $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($User + ':' + $Pw))).Replace('-', '').ToLower()
 $Au = @('-u', "${User}:${Pw}")                 # 管理端点的口令（2026-12-17 起一律要：本机也没有豁免，没配口令 = 管理端点关闭）
-$PageUrl = 'http://127.0.0.1:8420/__relay_proxy_recent'
+$PageUrl = 'http://127.0.0.1:8420/__dashboard'
 
 function Check($label, $cond, $detail) {
     if ($cond) { $script:pass++; "PASS  $label" } else { $script:fail++; "FAIL  $label"; "      detail: " + ([string]$detail).Substring(0, [Math]::Min(420, ([string]$detail).Length)) }
@@ -22,9 +22,9 @@ function Start-Proxy { Start-Process node -ArgumentList "`"$t\relay-retry-proxy.
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function Get-Health { curl.exe -s --noproxy '*' -m 3 @Au http://127.0.0.1:8420/__relay_proxy_health | ConvertFrom-Json }
 function Mock { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__state | ConvertFrom-Json }
-function Get-Recent { curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8420/__relay_proxy_recent?json=1' | ConvertFrom-Json }
+function Get-Recent { curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8420/__dashboard?json=1' | ConvertFrom-Json }
 function Get-Html([string]$tab) { $u = $PageUrl; if ($tab) { $u += "?tab=$tab" }; return ((curl.exe -s --noproxy '*' -m 5 @Au $u) -join "`n") }
-function Page([string[]]$extra, [string]$url = 'http://127.0.0.1:8420/__relay_proxy_recent?json=1') {
+function Page([string[]]$extra, [string]$url = 'http://127.0.0.1:8420/__dashboard?json=1') {
     foreach ($f in 'page.hdr', 'page.out') { if (Test-Path "$t\$f") { Remove-Item "$t\$f" -Force } }
     $code = curl.exe -s --noproxy '*' -m 8 -w '%{http_code}' -D "$t\page.hdr" -o "$t\page.out" @extra $url
     $h = ''; $b = ''; if (Test-Path "$t\page.hdr") { $h = [IO.File]::ReadAllText("$t\page.hdr", [Text.Encoding]::UTF8) }; if (Test-Path "$t\page.out") { $b = [IO.File]::ReadAllText("$t\page.out", [Text.Encoding]::UTF8) }
@@ -46,7 +46,7 @@ function New-Cfg($count, $user, $hash) {
     [IO.File]::WriteAllText("$t\relay-proxy.config.json", ($o | ConvertTo-Json -Depth 5), $utf8)
 }
 function Reload-Keys { (Get-Item "$t\keys.json").LastWriteTime = Get-Date; Start-Sleep -Seconds 3; Reset-Cool }   # 触发 key 池热加载，再用管理接口清空熔断（2026-12-17 起热加载按稳定 ID 保留熔断，不再顺带清）
-function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Au 'http://127.0.0.1:8420/__relay_proxy_recent?reset=1' | Out-Null }
+function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Au 'http://127.0.0.1:8420/__dashboard?reset=1' | Out-Null }
 # 24h 用量按 10 分钟分桶：测试副本在脚本末尾追加了一段"Date.now() 改读同目录的 now.txt"，这里把时钟拨到指定时刻（没有 now.txt = 真实时间）
 function Set-Now([DateTime]$at) { [IO.File]::WriteAllText("$t\now.txt", [string]([DateTimeOffset]::new($at).ToUnixTimeMilliseconds()), $utf8) }
 function Clear-Now { if (Test-Path "$t\now.txt") { Remove-Item "$t\now.txt" -Force } }
@@ -76,7 +76,7 @@ Check 'R1a 本机 GET 页面：200，HTML，四个 tab 的名字都在、默认�
 $j = Get-Recent
 $ga = @($j.groups | Where-Object { $_.group -eq 'a' })[0]
 Check 'R1b JSON：三组权重 2/4/4（占比 20/40/40%），成员 #1 #2 / #3 / #4，顺序同配置' (@($j.groups).Count -eq 3 -and $j.groups[0].group -eq 'a' -and $j.groups[1].group -eq 'b' -and $j.groups[2].group -eq 'c' -and $ga.weight -eq 2 -and [math]::Abs($ga.share - 0.2) -lt 0.001 -and (($ga.keys | ForEach-Object { $_.label }) -join ',') -eq '#1(…k1),#2(…k2)' -and (($j.groups[2].keys | ForEach-Object { $_.label }) -join ',') -eq '#4(…k4)') ($j.groups | ConvertTo-Json -Compress -Depth 4)
-Check 'R1c JSON 里不出现 key 明文' (-not ((curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8420/__relay_proxy_recent?json=1') -join '' -match '"key"\s*:\s*"k[1-5]"')) 'found plain key'
+Check 'R1c JSON 里不出现 key 明文' (-not ((curl.exe -s --noproxy '*' -m 5 @Au 'http://127.0.0.1:8420/__dashboard?json=1') -join '' -match '"key"\s*:\s*"k[1-5]"')) 'found plain key'
 Check 'R1d JSON：usage 有 144 个 10 分钟格（共 24 小时）、还没有调用、没有失败的' (@($j.usage.buckets).Count -eq 144 -and $j.usage.step_min -eq 10 -and $j.usage.hours -eq 24 -and $j.usage.total -eq 0 -and $j.usage.cost -eq 0 -and $j.usage.failed -eq 0 -and @($j.usage.series).Count -eq 0 -and $j.usage.price -eq 0.01) ($j.usage | ConvertTo-Json -Compress -Depth 4)
 Check 'R1e 还没有任何系列时：两张图各 144 格的读数都只有一行（时间 + 合计 0 次），不留空行' (@([regex]::Matches($p.Body, '<text class="ro" x="42" y="27"><tspan x="42">\d+/\d+ \d\d:\d\d(（进行中）)?  合计 0 次</tspan></text>')).Count -eq 288 -and -not $p.Body.Contains('dy="15"></tspan>')) "oneLine=$(@([regex]::Matches($p.Body, '<text class="ro" x="42" y="27"><tspan x="42">')).Count)"
 
@@ -97,7 +97,7 @@ Check 'T5 tab 的顺序是 用量 → 调用 → 会话 → 分组负载 → 设
 Check 'T5b 页面里的脚本能通过 node --check；里面没有反引号和美元号加花括号（它嵌在服务端脚本的模板字符串里）' ($jx -eq 0 -and -not $js.Contains([string][char]96) -and -not $js.Contains('${')) (($jc -join ' ') + ' len=' + $js.Length)
 
 "=== A 页面脚本用的接口 ?ajax=1：返回拼好的三段 HTML（JSON） ==="
-function Get-Ajax([string]$tab) { $u = 'http://127.0.0.1:8420/__relay_proxy_recent?ajax=1'; if ($tab) { $u += "&tab=$tab" }; return (((curl.exe -s --noproxy '*' -m 5 @Au $u) -join '') | ConvertFrom-Json) }
+function Get-Ajax([string]$tab) { $u = 'http://127.0.0.1:8420/__dashboard?ajax=1'; if ($tab) { $u += "&tab=$tab" }; return (((curl.exe -s --noproxy '*' -m 5 @Au $u) -join '') | ConvertFrom-Json) }
 $a = Get-Ajax ''
 Check 'A1 ?ajax=1：JSON 有 tab / build / refreshS / notes / head / tabs / pane 七项（refreshS = 刷新间隔、notes = 有备注的会话，2026-12-16h），tab=usage；head 是标题 + 状态行，tabs 是四个 tab 的链接（选中的是用量），pane 是走势图和图例；三段里没有 <script>、<html>' ((@($a.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') -eq 'tab,build,refreshS,notes,head,tabs,pane' -and $a.refreshS -eq 10 -and $a.tab -eq 'usage' -and $a.head.Contains('<h1>relay-hub 中转看板</h1><div class="stats">') -and $a.head.Contains('（每 10 秒自动刷新）') -and $a.head.Contains('刷新于') -and $a.tabs.Contains('<a class="on" href="?tab=usage">用量</a>') -and ([regex]::Matches($a.tabs, 'href="\?tab=')).Count -eq 4 -and $a.pane.Contains('<svg') -and $a.pane.Contains('class="ut"') -and -not ($a.head + $a.tabs + $a.pane).Contains('<script') -and -not ($a.head + $a.tabs + $a.pane).Contains('<html')) ((@($a.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') + ' tab=' + $a.tab + ' paneLen=' + $a.pane.Length)
 $tf = Page $Au $PageUrl; $a = Get-Ajax ''

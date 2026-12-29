@@ -212,7 +212,7 @@ try {
     check('4a 前置：先正常切到新 build', /SWITCH_END ok/.test(r.out));
     await health(true);                                   // 先用一次 GET 换掉连接池里那条已经死掉的 keep-alive 连接（POST 不会自动重试）
     await call('glm-5.4');
-    const saved = await fetch(`http://127.0.0.1:${PORT}/__relay_proxy_recent?save=1`, { method: 'POST', headers: { authorization: AUTH } }).then(x => x.json()).catch(() => null);
+    const saved = await fetch(`http://127.0.0.1:${PORT}/__dashboard?save=1`, { method: 'POST', headers: { authorization: AUTH } }).then(x => x.json()).catch(() => null);
     const disk = JSON.parse(read(s.state));
     check('4b 新 build 已经把自己的状态写盘（v2）', !!saved && saved.ok === true && disk.v === 2 && disk.build === WANT, saved ? `save ok bytes=${saved.bytes} v=${disk.v} build=${disk.build}` : 'save failed');
     // 沙箱里备份目录和 relay 目录是并列的（线上它在 D:\relay-dashboard 下面），所以 $bk 直接给绝对路径

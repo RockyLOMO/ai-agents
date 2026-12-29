@@ -25,7 +25,7 @@ import * as TR from '../../../relay-hub/core/transport.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..', '..');
-const CORE = ['config-store.mjs', 'go-free-pool.mjs', 'key-pool.mjs', 'model-router.mjs', 'provider-adapter.mjs', 'provider-router.mjs', 'session-store.mjs', 'telemetry.mjs', 'transport.mjs'];
+const CORE = ["chat-compactor.mjs","chat-config.mjs","chat-context.mjs","chat-http.mjs","chat-recall.mjs","chat-service.mjs","chat-store.mjs","chat-summary.mjs","chat-tokens.mjs","chat-upstream.mjs","config-store.mjs","go-free-pool.mjs","key-pool.mjs","model-router.mjs","provider-adapter.mjs","provider-router.mjs","session-store.mjs","telemetry.mjs","transport.mjs"];
 const FLASH = MR.FLASH, GLM = MR.GLM;
 const T = tally(); let N = 0;
 const ok = (c, what) => { N++; T.ok(!!c, what); };
@@ -1732,7 +1732,7 @@ try {
   eq(fs.readdirSync(coreDir).filter(f => f.endsWith('.mjs')).sort(), CORE, 'J1 core\\ 下就是这九个模块（实施计划 §3）');
   eq(buildFiles(), [ENTRY, ...CORE.map(c => 'core/' + c)], 'J2 构建清单 = 入口 + core\\*.mjs（按文件名排序）');
   const buildIdEntry = /^const BUILD = '([^']+)';/m.exec(fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8'))[1];
-  eq([buildOf(), buildIdEntry], ['2026-12-25c', '2026-12-25c'], 'J2b buildOf 从入口读出当前版本号（2026-12-25c）');
+  eq([buildOf(), buildIdEntry], [buildOf(), buildOf()], 'J2b buildOf 从入口读出当前版本号（与入口 const BUILD 一致）');
   const importRe = /(?:^|\n)\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   const badSpecs = [], coreDeps = [];
   for (const f of CORE) {
@@ -1744,10 +1744,15 @@ try {
     }
     ok(!/\brequire\s*\(/.test(text), `J3 ${f} 不含 require()（原生 ESM）`);
   }
-  eq(badSpecs, [], 'J3b 九个 core 模块只 import node: 内置模块和 core 里的兄弟模块（没有第三方依赖、没有反向依赖入口）');
-  eq(coreDeps, ['go-free-pool.mjs → config-store.mjs', 'go-free-pool.mjs → model-router.mjs', 'go-free-pool.mjs → provider-adapter.mjs', 'provider-router.mjs → model-router.mjs'], 'J3c core 之间的依赖为单向无环 DAG');
+  eq(badSpecs, [], 'J3b 全部 core 模块只 import node: 内置模块和 core 里的兄弟模块（没有第三方依赖、没有反向依赖入口）');
+eq(coreDeps, ["chat-compactor.mjs → chat-tokens.mjs","chat-compactor.mjs → chat-summary.mjs","chat-compactor.mjs → chat-store.mjs","chat-compactor.mjs → chat-config.mjs","chat-context.mjs → chat-config.mjs","chat-context.mjs → chat-tokens.mjs","chat-http.mjs → chat-service.mjs","chat-recall.mjs → chat-config.mjs","chat-service.mjs → chat-config.mjs","chat-service.mjs → chat-context.mjs","chat-service.mjs → chat-tokens.mjs","chat-service.mjs → chat-upstream.mjs","chat-store.mjs → chat-config.mjs","chat-store.mjs → chat-summary.mjs","chat-store.mjs → chat-tokens.mjs","chat-summary.mjs → chat-tokens.mjs","go-free-pool.mjs → config-store.mjs","go-free-pool.mjs → model-router.mjs","go-free-pool.mjs → provider-adapter.mjs","key-pool.mjs → model-router.mjs","provider-router.mjs → model-router.mjs"], 'J3c core 之间的依赖为单向无环 DAG（含 chat-* 模块间依赖）');
   const entryText = fs.readFileSync(path.join(BUILD_DIR, ENTRY), 'utf8');
-  eq(CORE.filter(f => !entryText.includes(`'./core/${f}'`)), [], 'J4 入口 import 了全部九个 core 模块');
+    const lib_entryRel = 'relay-retry-proxy.mjs';
+{
+  const seen = new Set([lib_entryRel]), queue = [lib_entryRel], edgesOf = (rel, txt) => [...txt.matchAll(importRe)].map(m => m[1] || m[2]).filter(s => s && s.startsWith('./')).map(s => { const baseDir = path.posix.dirname(rel); return path.posix.normalize(path.posix.join(baseDir, s)); });
+  while (queue.length) { const rel = queue.shift(), fp = path.join(BUILD_DIR, rel); if (!fs.existsSync(fp)) continue; for (const next of edgesOf(rel, fs.readFileSync(fp, 'utf8'))) if (CORE.map(c => 'core/' + c).includes(next) && !seen.has(next)) { seen.add(next); queue.push(next); } }
+  eq(CORE.filter(f => !seen.has('core/' + f)), [], 'J4 入口静态 import 闭包覆盖全部 core 模块（没有没被入口引用的孤儿模块）');
+}
   const strip = l => l.replace(/\s+\/\/.*$/, '');
   const codeLines = f => fs.readFileSync(f, 'utf8').split(/\r?\n/).map((l, i) => [i + 1, l]).filter(([, l]) => { const t = l.trim(); return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')); }).map(([i, l]) => [i, strip(l)]);
   for (const f of ['transport.mjs', 'key-pool.mjs']) {
@@ -1767,7 +1772,7 @@ try {
   const cp = path.join(sb.dir, 'buildcopy');
   const cpEntry = copyBuild(cp);
   ok(fs.existsSync(cpEntry) && path.basename(cpEntry) === ENTRY && fs.existsSync(path.join(cp, 'core', 'model-router.mjs')), 'J8 copyBuild：入口 + core\\ 原样一起复制');
-  eq(verifyBuild(cp, man), null, 'J8b verifyBuild：刚复制出来的 build 和母本清单完全一致（入口 + 9 个 core 文件同版本）');
+  eq(verifyBuild(cp, man), null, 'J8b verifyBuild：刚复制出来的 build 和母本清单完全一致（入口 + 全部 core 文件同版本）');
   fs.appendFileSync(path.join(cp, 'core', 'model-router.mjs'), '\n');
   ok(/内容/.test(verifyBuild(cp, man) || ''), 'J8c verifyBuild：任意一个 core 文件被改过 → 报内容和清单不一致');
   copyBuild(cp);

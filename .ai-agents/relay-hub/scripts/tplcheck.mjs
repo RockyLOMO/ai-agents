@@ -164,7 +164,7 @@ try {
   for (let i = 0; i < 3; i++) await call(6026);
   await fetch('http://127.0.0.1:6026/v1/messages', { method: 'POST', headers: { authorization: 'Bearer client', 'content-type': 'application/json', 'user-agent': 'claude-cli/2.1.347 (external, sdk-cli)', 'x-claude-code-session-id': '11111111-2222-3333-4444-555555555555' }, body: JSON.stringify({ model: 'glm-5.4', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }) }).then(r => r.text());   // 第 4 条带会话 ID：会话 tab 里才有行、有下拉框
   await delay(200);
-  fs.writeFileSync(path.join(rh, 'page.json'), await (await adminGet(6026, '/__relay_proxy_recent?json=1')).text());   // 模板里更早那一步取的那份
+  fs.writeFileSync(path.join(rh, 'page.json'), await (await adminGet(6026, '/__dashboard?json=1')).text());   // 模板里更早那一步取的那份
   const i0 = all.findIndex(l => l.startsWith('# PERSIST (2026-12-16d')), i1 = all.findIndex(l => l.includes('"PERSIST recent before='));
   const block = all.slice(i0, i1 + 1);
   const pre = `[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $node = '${node}'; $u = 'tester'; $pw = 's3cret'\n$o2 = [IO.File]::ReadAllText("$rh\\page.json", [Text.Encoding]::UTF8) | ConvertFrom-Json\n`;
@@ -222,7 +222,7 @@ try {
   fs.writeFileSync(rhCfgFile, JSON.stringify({ ...JSON.parse(cfgText0), night_opencode_enabled: true, night_opencode_from: hm(new Date(Date.now() - 20 * 60e3)), night_opencode_to: hm(new Date(Date.now() + 20 * 60e3)) }));   // 像夜里的彩排副本：规则开着（时段覆盖此刻，和模板末尾那段要存的"前后各 10 分钟"不是同一组字样）
   const hn0 = await start(rh, 6026);
   await delay(2500);
-  const pj = await (await adminGet(6026, '/__relay_proxy_recent?json=1')).json();
+  const pj = await (await adminGet(6026, '/__dashboard?json=1')).json();
   const keyList = pj.groups.flatMap(g => g.keys || []).filter(k => k.upstream !== 'opencode');   // 只看发往主站的那一站的 key（OpenCode 那一站同组同 key 另列一条，它的模型清单是配置里写的、不是探测来的）
   check('N2 规则开着（在时段内）重启：没有任何 key 探测发到上游（白天那几次启动是有的，计数器数得到）、健康检查 night.active=true、页面里每个 key 的模型清单是空的', hn0.night?.enabled === true && hn0.night?.active === true && probes - probes0 === 0 && probes0 >= 2 && keyList.length === 1 && keyList.every(k => !(k.models || []).length && !k.infoAt), `probes before=${probes0} after restart=${probes} active=${hn0.night?.active} keys=${keyList.length} models=${keyList.map(k => (k.models || []).length).join(',')} infoAt=${keyList.map(k => !!k.infoAt).join(',')}`);
   const f2 = await ps51(`[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$rh = '${rh}'; $tok = 'main-1234'; $u = 'tester'; $pw = 's3cret'\n` + reqLine + '\n$c = Get-Content "$rh\\relay-proxy.config.json" -Raw -Encoding UTF8 | ConvertFrom-Json\n' + all.slice(i2, i3 + 1).join('\n') + '\n');

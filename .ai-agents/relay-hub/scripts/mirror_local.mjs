@@ -125,8 +125,8 @@ const child = spawn(process.execPath, [script], { windowsHide: true, stdio: 'ign
 const AUTH = 'Basic ' + Buffer.from(USER + ':' + PW).toString('base64');   // 管理端点统一口令（2026-12-17a）：health / json / POST 都要带
 const pageAuth = 'http://' + encodeURIComponent(USER) + ':' + encodeURIComponent(PW) + '@127.0.0.1:' + port;
 const health = async () => (await fetch(relay + '/__relay_proxy_health', { headers: { authorization: AUTH } })).json();
-const json = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { authorization: AUTH } })).json();
-const post = (p, body) => fetch(relay + '/__relay_proxy_recent' + p, { method: 'POST', headers: { authorization: AUTH, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const json = async () => (await fetch(relay + '/__dashboard?json=1', { headers: { authorization: AUTH } })).json();
+const post = (p, body) => fetch(relay + '/__dashboard' + p, { method: 'POST', headers: { authorization: AUTH, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const sid = uuid => sha(uuid.toLowerCase()).slice(0, 12);
 let out = '', prep = '';
 try {
@@ -160,8 +160,8 @@ try {
   const src = fs.readFileSync(path.join(here, 'verify_page.mjs'), 'utf8');
   const a = src.indexOf('const lines = fs.readFileSync('), b = src.indexOf('const CRLF2 =');
   if (a < 0 || b < 0) throw Error('verify_page.mjs 头部变了，改写点找不到');
-  const patched = src.slice(0, a) + `const user = '${USER}', pass = '${PW}';\nconst base = '${stub}/__relay_proxy_recent';\n` + src.slice(b);
-  if (/envKeys|cloud\.f-li\.cn:6015\/__relay_proxy_recent'/.test(patched)) throw Error('改写后仍然带着线上入口或口令文件');
+  const patched = src.slice(0, a) + `const user = '${USER}', pass = '${PW}';\nconst base = '${stub}/__dashboard';\n` + src.slice(b);
+  if (/envKeys|cloud\.f-li\.cn:6015\/__dashboard'/.test(patched)) throw Error('改写后仍然带着线上入口或口令文件');
   const file = path.join(root, 'verify_page_copy.mjs');
   fs.writeFileSync(file, patched);
   const pages = path.join(root, 'pages'); fs.mkdirSync(pages, { recursive: true });
@@ -174,7 +174,7 @@ try {
     const a2 = src2.indexOf('const lines = fs.readFileSync('), b2 = src2.indexOf('const url = ');
     if (a2 < 0 || b2 < 0) throw Error('test_live.mjs 头部变了，改写点找不到');
     const viaGate = 'http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@127.0.0.1:' + stubPort + '/';
-    const p2 = src2.slice(0, a2) + `const user = '${USER}', pass = '${PW}';\n` + src2.slice(b2).replace("const url = 'https://cloud.f-li.cn:6015/__relay_proxy_recent';", `const url = '${stub}/__relay_proxy_recent';`).replace('https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/', () => viaGate);
+    const p2 = src2.slice(0, a2) + `const user = '${USER}', pass = '${PW}';\n` + src2.slice(b2).replace("const url = 'https://cloud.f-li.cn:6015/__dashboard';", `const url = '${stub}/__dashboard';`).replace('https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/', () => viaGate);
     if (/envKeys|cloud\.f-li\.cn/.test(p2)) throw Error('test_live 副本里还有线上入口或口令文件');
     const file2 = path.join(root, 'test_live_copy.mjs'); fs.writeFileSync(file2, p2);
     const r2 = await run([file2]);
@@ -196,20 +196,20 @@ try {
       const shot = async name => { const x = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(path.join(shotDir, `${variant}-${name}.png`), Buffer.from(x.result.data, 'base64')); };
       await send('Page.enable'); await send('Runtime.enable');
       await send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent' }); await delay(2000); await shot('usage');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard' }); await delay(2000); await shot('usage');
       await ev(`document.getElementById('gear').click(); 1`); await delay(1200); await shot('dialog');
       await ev(`(function () { var els = document.querySelectorAll('#dlg, #dlg .db, #dlg .dcard'); for (var i = 0; i < els.length; i++) els[i].scrollTop = els[i].scrollHeight; return 1; })()`); await delay(400); await shot('dialog-bottom');
       await ev(`document.getElementById('dgx').click(); 1`); await delay(400);
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard?tab=sessions' }); await delay(2000); await shot('sessions');
       await ev(`(function () { var b = document.querySelector('#pane button.nb'); if (b) b.click(); return 1; })()`); await delay(500); await shot('sessions-note-edit');
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=recent' }); await delay(2000); await shot('recent');
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=groups' }); await delay(2000); await shot('groups');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard?tab=recent' }); await delay(2000); await shot('recent');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard?tab=groups' }); await delay(2000); await shot('groups');
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 760, deviceScaleFactor: 2, mobile: true });   // 手机排版（≤ 720 px）：tab 栏可横向滑动、设置按钮固定在右边
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent' }); await delay(2000); await shot('usage-mobile');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard' }); await delay(2000); await shot('usage-mobile');
       await ev(`document.getElementById('gear').click(); 1`); await delay(1200); await shot('dialog-mobile');
       await ev(`(function () { var els = document.querySelectorAll('#dlg, #dlg .db, #dlg .dcard'); for (var i = 0; i < els.length; i++) els[i].scrollTop = els[i].scrollHeight; return 1; })()`); await delay(400); await shot('dialog-mobile-bottom');
       await ev(`document.getElementById('dgx').click(); 1`); await delay(300);
-      await send('Page.navigate', { url: pageAuth + '/__relay_proxy_recent?tab=sessions' }); await delay(2000); await shot('sessions-mobile');
+      await send('Page.navigate', { url: pageAuth + '/__dashboard?tab=sessions' }); await delay(2000); await shot('sessions-mobile');
       await send('Emulation.clearDeviceMetricsOverride');
       out += `\nshots: exceptions=${exceptions} -> ${shotDir}`;
     } catch (e) { out += '\nshots exception: ' + (e && e.stack || e); }

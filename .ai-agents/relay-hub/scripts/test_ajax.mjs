@@ -17,7 +17,7 @@ import { createGoFreeFixture, publicFree, GF_A, GF_B, GF_GLM, GF_KIMI } from './
 const here = path.dirname(fileURLToPath(import.meta.url)), t = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev').replace(/\\/g, '/'), mock = path.join(here, 'mock_chain.mjs').replace(/\\/g, '/');   // t = 工作目录（%TEMP%\ai\relay-retry-proxy\dev）；mock_chain.mjs 和本脚本在同一个目录
 fs.mkdirSync(t, { recursive: true });
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const base = 'http://127.0.0.1:8420', url = base + '/__relay_proxy_recent', A1 = 'http://127.0.0.2:8421/__relay_proxy_recent', A2 = 'http://127.0.0.2:8423/__relay_proxy_recent';
+const base = 'http://127.0.0.1:8420', url = base + '/__dashboard', A1 = 'http://127.0.0.2:8421/__dashboard', A2 = 'http://127.0.0.2:8423/__dashboard';
 const USER = 'tester', PW = 's3cret', ADMIN = 'Basic ' + Buffer.from(`${USER}:${PW}`).toString('base64');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -67,7 +67,7 @@ try {
   });
   ws.addEventListener('message', ev2 => { const m = JSON.parse(ev2.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); (m.error ? p.rej(new Error(m.error.message)) : p.res(m.result)); } else if (m.method) events.push(m); });
   const ev = async expression => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error('page script error: ' + ((r.exceptionDetails.exception || {}).description || r.exceptionDetails.text)); return r.result.value; };
-  const navsAll = () => events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.includes('__relay_proxy_recent')).length;
+  const navsAll = () => events.filter(e => e.method === 'Page.frameNavigated' && !e.params.frame.parentId && e.params.frame.url.includes('__dashboard')).length;
   const ajaxStatuses = from => events.slice(from).filter(e => e.method === 'Network.responseReceived' && e.params.response.url.includes('ajax=1')).map(e => e.params.response.status);
   const ajaxCount = () => ev(`performance.getEntriesByType('resource').filter(e => e.name.includes('ajax=1')).length`);
   const errors = () => events.filter(e => e.method === 'Runtime.exceptionThrown').map(e => (e.params.exceptionDetails.exception || {}).description || e.params.exceptionDetails.text);
@@ -269,7 +269,7 @@ try {
   await authHeaders(false);                               // J12 / J11 测的是浏览器自己的两种口令路径：先把额外请求头里的口令拿掉
   console.log('=== J12 网址里自带口令打开（http://用户:口令@…/，8421 那个实例要口令）：页面打得开，之后的自动刷新也拿得到数据 ===');
   let evFrom = events.length;
-  await navigate(`http://${USER}:${PW}@127.0.0.2:8421/__relay_proxy_recent`);
+  await navigate(`http://${USER}:${PW}@127.0.0.2:8421/__dashboard`);
   const opened12 = await waitPage('127.0.0.2:8421');
   const href12 = String(await ev('location.href')).replace(`:${PW}@`, ':<pw>@');
   const user12 = await ev(`String(typeof location.username) + ':' + location.username`);

@@ -8,7 +8,7 @@ const [tab = '', w = '1400', h = '900', out = ''] = process.argv.slice(2);
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass || !out) throw new Error('usage / credential file format');
-const url = `https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/__relay_proxy_recent${tab ? '?tab=' + tab : ''}`;
+const url = `https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/__dashboard${tab ? '?tab=' + tab : ''}`;
 const profile = path.join(os.tmpdir(), 'ai', 'relay-retry-proxy', 'dev', 'edge-cdp-profile-live');
 const r = spawnSync('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', ['--headless=new', '--disable-gpu', '--no-first-run', '--hide-scrollbars', `--user-data-dir=${profile}`, `--screenshot=${out}`, `--window-size=${w},${h}`, '--virtual-time-budget=6000', url], { encoding: 'utf8', timeout: 60000 });
 console.log('edge exit=' + r.status + ' file=' + out + ' bytes=' + (fs.existsSync(out) ? fs.statSync(out).size : 0));

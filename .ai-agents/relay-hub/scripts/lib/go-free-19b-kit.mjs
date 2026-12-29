@@ -198,8 +198,8 @@ export async function createGoFreeFixture(name = 'go-free-19b', { patchBuild = n
     if (!ok) throw Error('go-free 19b fixture not ready: ' + JSON.stringify((await fx.health()).routing?.goFree));
   };
   fx.health = async () => (await fetch(fx.relay + '/__relay_proxy_health', { headers: { authorization: ADMIN_AUTH, connection: 'close' } })).json();
-  fx.manage = (q, { post = false, body } = {}) => fetch(fx.relay + '/__relay_proxy_recent?' + q, { method: post ? 'POST' : 'GET', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: post ? JSON.stringify(body ?? {}) : undefined }).then(async r => ({ status: r.status, json: await r.json().catch(() => null), text: '' }));
-  fx.state = async () => (await fetch(fx.relay + '/__relay_proxy_recent?json=1', { headers: { authorization: ADMIN_AUTH, connection: 'close' } })).json();
+  fx.manage = (q, { post = false, body } = {}) => fetch(fx.relay + '/__dashboard?' + q, { method: post ? 'POST' : 'GET', headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' }, body: post ? JSON.stringify(body ?? {}) : undefined }).then(async r => ({ status: r.status, json: await r.json().catch(() => null), text: '' }));
+  fx.state = async () => (await fetch(fx.relay + '/__dashboard?json=1', { headers: { authorization: ADMIN_AUTH, connection: 'close' } })).json();
   fx.recent = async () => (await fx.state()).recent;
   fx.tele = async () => (await fx.state()).tele;
   fx.refresh = async ({ force = false } = {}) => {

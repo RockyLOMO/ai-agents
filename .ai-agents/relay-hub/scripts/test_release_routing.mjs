@@ -129,11 +129,11 @@ const reconfigBad = async (patch, re, what) => {
 const setT = async (hm, day = 17) => { await delay(40); nowMs = Number(clock.set(hm, day)); };   // 让上一条应答的收尾（记 lastCompleted）先落定再拨表
 const bump = ms => { nowMs += ms; fs.writeFileSync(nowFile, String(nowMs)); };                  // 在退避 / 排队这些真实等待里把假时钟往前拨
 const H = () => health(relay);
-const state = async () => (await fetch(relay + '/__relay_proxy_recent?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
+const state = async () => (await fetch(relay + '/__dashboard?json=1', { headers: { ...ADMIN, connection: 'close' } })).json();
 const post = (p, body) => fetch(relay + p, { method: 'POST', headers: { 'content-type': 'application/json', ...ADMIN, connection: 'close' }, body: JSON.stringify(body) });
 const recent = async () => (await state()).recent;
 const row = async id => (await state()).sessions.find(s => s.id === sha12(id));
-const reset = async () => { const r = await post('/__relay_proxy_recent?reset=1', {}); if (r.status !== 200) throw Error('reset failed ' + r.status); };
+const reset = async () => { const r = await post('/__dashboard?reset=1', {}); if (r.status !== 200) throw Error('reset failed ' + r.status); };
 const req = (model, messages = FRESH, extra = {}) => ({ model, max_tokens: 256, messages, ...extra });
 const up = r => r.headers.get('x-relay-proxy-upstream'), viaHeader = r => r.headers.get('x-relay-proxy-model');
 const total = name => hits[name].length, since = (name, n) => hits[name].slice(n).map(h => h.model);   // since = 第 n 个请求之后主站 / opencode 收到的模型顺序
@@ -361,7 +361,7 @@ try {
   const P = sid(), Q = sid();
   eq(up(await call(relay, req(FLASH), { session: P })), 'opencode', 'M21 会话 P 绑在 Flash → OpenCode');
   eq([up(await call(relay, req(KIMI), { session: P })), up(await call(relay, req(GLM), { session: Q }))], ['new-api', 'new-api'], 'M21b 会话 P 再请求 kimi、会话 Q 请求 glm：都绑在主站');
-  eq((await post('/__relay_proxy_recent?force=1', { session: sha12(P), model: KIMI })).status, 200, 'M21c 给 P 指定强制模型 kimi');
+  eq((await post('/__dashboard?force=1', { session: sha12(P), model: KIMI })).status, 200, 'M21c 给 P 指定强制模型 kimi');
   await setT('10:30:00', 17);                              // 周四 10:30：既在"夜间"窗里、也在高峰窗里
   { const n0 = total('new-api'), r = await call(relay, req(FLASH, LOOP_DONE), { session: P });
     eq([r.status, up(r), viaHeader(r), since('new-api', n0), (await row(P))?.force?.model], [200, 'opencode', null, [], KIMI], 'M21d 夜间 + 高峰 + 手动指定叠在一起：夜间最高 —— P 这条请求走夜间模型 flash → OpenCode；高峰分流、强制 kimi 都暂不生效（强制没有丢）');
@@ -470,7 +470,7 @@ try {
     eq([r.status, r.headers.get('x-relay-proxy-reject'), /夜间规则生效中/.test(r.text), total('new-api') - n0, hits.opencode.length - nO], [400, 'context', true, 0, 0], 'M28b 截止后老会话 w 的新请求：夜间目标的上下文放不下这段历史（已知硬能力不足）→ 400 + x-relay-proxy-reject: context，说明里写着夜间规则生效中；既不打 New API，也不往 OpenCode 发'); }
   await reconfig({ model_capabilities: {} });
   // M29：强制截止可以配置
-  eq((await post('/__relay_proxy_recent?settings=1', { night: { graceSeconds: 30 } })).status, 200, 'M29 设置接口保存夜间宽限 30 秒');
+  eq((await post('/__dashboard?settings=1', { night: { graceSeconds: 30 } })).status, 200, 'M29 设置接口保存夜间宽限 30 秒');
   { const h = await H(), ns = h.routing.rules.filter(r => r.id === 'night-limit' || r.id === 'night-switch');
     eq([h.night.graceSeconds, ns.map(r => r.switch.forceAfterSeconds)], [30, [30, 30]], 'M29b 健康检查：宽限 30 秒，夜间两条规则的 forceAfterSeconds 都是 30'); }
   await setT('22:59:00');
@@ -482,7 +482,7 @@ try {
   { const n0 = total('new-api'), r = await call(relay, req(GLM, LOOP_OPEN), { session: g30 });
     eq([r.status, up(r), viaHeader(r), since('new-api', n0)], [200, 'opencode', FLASH, []], 'M29e 23:00:30 整（30 秒的截止到了）：g30 还在工具循环里也迁到 OpenCode（主站 0 个新请求）'); }
   await setT('22:59:30');
-  eq((await post('/__relay_proxy_recent?settings=1', { night: { graceSeconds: 0 } })).status, 200, 'M29f 设置接口把宽限改成 0');
+  eq((await post('/__dashboard?settings=1', { night: { graceSeconds: 0 } })).status, 200, 'M29f 设置接口把宽限改成 0');
   { const h = await H(); eq([h.night.graceSeconds, h.routing.rules.find(r => r.id === 'night-switch').switch.forceAfterSeconds], [0, 0], 'M29g 宽限 0：规则生效即强制'); }
   { const n0 = total('new-api');
     await setT('23:00:00');
@@ -520,7 +520,7 @@ try {
   acts['opencode|' + FLASH] = 'hold';
   { const r1 = call(relay, req(FLASH, LOOP_OPEN), { session: X }); r1.catch(() => {});
     ok(!!(await waitUntil(() => held.length === 1, { timeoutMs: 3000, stepMs: 10 })), 'M31b 14:30（高峰）会话 X 的一个请求（工具循环中）留在 OpenCode 并被压着');
-    eq((await post('/__relay_proxy_recent?force=1', { session: sha12(X), model: GLM })).status, 200, 'M31c 给 X 强制 GLM');
+    eq((await post('/__dashboard?force=1', { session: sha12(X), model: GLM })).status, 200, 'M31c 给 X 强制 GLM');
     await reconfig({ recent_refresh_s: 7 });
     { const h = await H(); eq([h.config.state, h.refreshS], ['ok', 7], 'M31d 中间做一次无关的热加载：整份生效，没有半生效的状态'); }
     await setT('14:30:05');
@@ -530,7 +530,7 @@ try {
     await setT('14:30:10');
     const r2 = await call(relay, req(FLASH, LOOP_DONE), { session: X });
     eq([r2.status, up(r2), hits['new-api'].at(-1).model], [200, 'new-api', GLM], 'M31f X 到了安全点：按强制切到 GLM（主站）并确认新绑定');
-    eq((await post('/__relay_proxy_recent?force=1', { session: sha12(X), model: '' })).status, 200, 'M31g 取消 X 的强制：后面只看绑定');
+    eq((await post('/__dashboard?force=1', { session: sha12(X), model: '' })).status, 200, 'M31g 取消 X 的强制：后面只看绑定');
     await setT('12:45:00');
     eq([up(await call(relay, req(FLASH, LOOP_DONE), { session: X })), viaHeader(await call(relay, req(FLASH, LOOP_DONE), { session: X }))], ['new-api', GLM], 'M31h 午休时 X 仍然走主站 GLM（绑定没被别的请求盖回去）');
     eq(up(await call(relay, req(FLASH, LOOP_DONE), { session: Y })), 'opencode', 'M31i 另一个会话 Y 没受影响（午休，仍绑在 OpenCode）');
@@ -606,7 +606,7 @@ try {
   await setT('17:50:00');
   { const ps = sid(), pk = sid();
     eq([up(await call(relay, req(FLASH), { session: ps })), up(await call(relay, req(KIMI), { session: pk }))], ['new-api', 'new-api'], 'M34 高峰末尾：ps 分流到 GLM、pk 绑在 Kimi');
-    eq((await post('/__relay_proxy_recent?save=1', {})).status, 200, 'M34b 立刻存一份（POST ?save=1）');
+    eq((await post('/__dashboard?save=1', {})).status, 200, 'M34b 立刻存一份（POST ?save=1）');
     const raw = fs.readFileSync(path.join(sb.dir, 'state.json'), 'utf8'), o = JSON.parse(raw);
     ok(raw.length > 100 && !raw.includes('main-1111') && !raw.includes('main-2222') && !raw.includes('alt-1234'), 'M34c 状态文件里有内容，但没有 key 明文');
     eq(o.v, 2, 'M34d 状态文件是 v2');
@@ -616,7 +616,7 @@ try {
     await setT('18:20:00');
     eq([(await call(relay, req(FLASH, LOOP_DONE), { session: ps })).headers.get('x-relay-proxy-upstream'), (await call(relay, req(KIMI), { session: pk })).headers.get('x-relay-proxy-upstream')], ['new-api', 'new-api'], 'M34f 重启后两个会话的绑定仍然有效（ps 继续 GLM、pk 继续 Kimi）');
     const plain = p => fetch(relay + p, { headers: { connection: 'close' } }), wrong = p => fetch(relay + p, { headers: { authorization: basicAuth(ADMIN_USER, 'nope'), connection: 'close' } });
-    eq([(await plain('/__relay_proxy_health')).status, (await plain('/__relay_proxy_recent')).status, (await wrong('/__relay_proxy_health')).status, (await fetch(relay + '/__relay_proxy_recent?save=1', { headers: { ...ADMIN, connection: 'close' } })).status, (await post('/__relay_proxy_recent?force=1', { session: 'abcdef012345', model: GLM, pad: 'x'.repeat(9000) })).status], [401, 401, 401, 405, 413], 'M34g 管理端点：不带口令 / 口令错 = 401；带着口令用 GET ?save=1 = 405（改变状态只认 POST）；请求体太大 = 413');
+    eq([(await plain('/__relay_proxy_health')).status, (await plain('/__dashboard')).status, (await wrong('/__relay_proxy_health')).status, (await fetch(relay + '/__dashboard?save=1', { headers: { ...ADMIN, connection: 'close' } })).status, (await post('/__dashboard?force=1', { session: 'abcdef012345', model: GLM, pad: 'x'.repeat(9000) })).status], [401, 401, 401, 405, 413], 'M34g 管理端点：不带口令 / 口令错 = 401；带着口令用 GET ?save=1 = 405（改变状态只认 POST）；请求体太大 = 413');
     ok(!/main-1111|main-2222|main-3333|alt-1234/.test(JSON.stringify(await state())), 'M34h 页面 JSON 里没有 key 明文');
     ok((await call(relay, req(GLM), { session: sid() })).status === 200, 'M34i 管理端点要口令不影响转发'); }
   await boot({ fallbacks: CHAINS, recent_page_user: '', recent_page_pass_sha256: '' }, async () => (await fetch(relay + '/__relay_proxy_health', { headers: { connection: 'close' } })).status === 403);
@@ -770,7 +770,7 @@ try {
 
   // C12 / C13 / C14：恢复失败保持实际绑定与目标；count_tokens 只读；当前版 save / restart 后仍可恢复；成功才确认
   const c12File = sb.dir + '/c12-state.json', E12 = { fallbacks: {}, night_opencode_enabled: true, persist_file: c12File };
-  const save12 = async () => { const r = await post('/__relay_proxy_recent?save=1', {}); if (r.status !== 200) throw Error('save failed ' + r.status); return JSON.parse(fs.readFileSync(c12File, 'utf8')); };
+  const save12 = async () => { const r = await post('/__dashboard?save=1', {}); if (r.status !== 200) throw Error('save failed ' + r.status); return JSON.parse(fs.readFileSync(c12File, 'utf8')); };
   const bind12 = o => { const s = o.sessions.find(x => x[0] === sha256(rg12)); return s && s[1] && Array.isArray(s[1].bindings) ? s[1].bindings.find(b => b[0] === GLM) : null; };
   await boot(E12);
   await setT('22:59:00', 17);
@@ -807,7 +807,7 @@ try {
   console.log('=== F ===');
   if (ONLY.includes('F')) {
   const FD = { fallbacks: CHAINS, night_opencode_enabled: true };
-  const saveF = async file => { const r = await post('/__relay_proxy_recent?save=1', {}); if (r.status !== 200) throw Error('save failed ' + r.status); return JSON.parse(fs.readFileSync(file, 'utf8')); };   // 存一份并把状态文件读回来（看真实绑定 / 恢复目标，不只看客户端的状态码）
+  const saveF = async file => { const r = await post('/__dashboard?save=1', {}); if (r.status !== 200) throw Error('save failed ' + r.status); return JSON.parse(fs.readFileSync(file, 'utf8')); };   // 存一份并把状态文件读回来（看真实绑定 / 恢复目标，不只看客户端的状态码）
   const bindOf = (o, id) => { const s = o.sessions.find(x => x[0] === sha256(id)); return s && s[1] && Array.isArray(s[1].bindings) ? s[1].bindings.find(b => b[0] === GLM) : null; };   // 这个会话对 GLM 的绑定：[请求的模型, 实际模型, provider, 尾号, 组, since, by, want?, 恢复目标?]
   const rawPost = (body, session) => {                     // 原始连接发一条 /v1/messages（上游中途断开时 fetch 直接抛错；这里把收到的部分留下来）。ended = 客户端这头是正常收完的
     const data = JSON.stringify(body), r = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/v1/messages?beta=true', agent: false, headers: { 'content-type': 'application/json', authorization: 'Bearer client', 'user-agent': 'claude-cli/2.1.347 (external, cli)', 'x-claude-code-session-id': session, 'content-length': String(Buffer.byteLength(data)) } });

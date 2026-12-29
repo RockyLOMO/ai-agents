@@ -23,7 +23,7 @@ if (-not $keys.ContainsKey('group_notes') -or $keys.group_notes.Count -ne 5) {
 "build=$alive  notes=" + ((Get-Content "$p\keys.json" -Raw | ConvertFrom-Json -AsHashtable).group_notes | ConvertTo-Json -Compress)
 # "鼠标停在某格上"的静态页面：无头浏览器没法悬停，就给某一格加上 hov 类（和 :hover 同样式）。两个参数：第几张图（0 / 1）、倒数第几格
 function Save-HoverPage([int]$chart, [int]$fromEnd, [string]$file) {
-    $html = (curl.exe -s --noproxy '*' -m 8 -u "${pvUser}:${pvPass}" 'http://127.0.0.1:8421/__relay_proxy_recent') -join "`n"
+    $html = (curl.exe -s --noproxy '*' -m 8 -u "${pvUser}:${pvPass}" 'http://127.0.0.1:8421/__dashboard') -join "`n"
     $html = $html.Replace('</style>', '.x.hov .hit{fill:rgba(255,255,255,.07)}.x.hov .ro{opacity:1}</style>')
     $ms = [regex]::Matches($html, '<g class="x">')
     $i = $ms[$chart * 144 + (144 - $fromEnd)].Index
@@ -39,7 +39,7 @@ foreach ($s in $specs) {
     if ($extra) {
         $c, $from = $extra.Split(':'); Save-HoverPage ([int]$c) ([int]$from) "$p\hover-$f.html"
         $url = "file:///$($p.Replace('\', '/'))/hover-$f.html"
-    } else { $url = "http://${pvUser}:${pvPass}@127.0.0.1:8421/__relay_proxy_recent" }
+    } else { $url = "http://${pvUser}:${pvPass}@127.0.0.1:8421/__dashboard" }
     Start-Process -FilePath $edge -Wait -WindowStyle Hidden -ArgumentList @('--headless=new', '--disable-gpu', '--no-first-run', '--hide-scrollbars', "--user-data-dir=$p\edge-profile-$i", "--screenshot=$file", "--window-size=$w,$h", $url)
     $i++
     if (Test-Path $file) { "shot: $f  ${w}x${h}  $((Get-Item $file).Length) bytes" } else { "shot FAILED: $f" }

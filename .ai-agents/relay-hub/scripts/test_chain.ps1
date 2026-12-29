@@ -12,7 +12,7 @@ function Check($label, $cond, $detail) {
 function Get-TestProcs { $c = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'mock_chain|ai\\relay-retry-proxy' }; return @($c) }
 function Stop-TestProcs { Get-TestProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }; Start-Sleep -Milliseconds 500 }
 $Auth = @('-u', 'admin:kit-pass-2026')   # 管理端点 2026-12-17 起一律要口令（假口令在 scripts/lib/relay-test-kit.mjs 里）
-function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__relay_proxy_recent?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载不再顺带清熔断）
+function Reset-Cool { curl.exe -s --noproxy '*' -m 5 -X POST -H 'content-type: application/json' -d '{}' @Auth 'http://127.0.0.1:8419/__dashboard?reset=1' | Out-Null }   # 清空熔断：改用管理接口（热加载不再顺带清熔断）
 function Get-State { curl.exe -s --noproxy '*' -m 3 http://127.0.0.1:4018/__state | ConvertFrom-Json }
 function Set-Mock($q) { curl.exe -s --noproxy '*' -m 3 "http://127.0.0.1:4018/__set?$q" | Out-Null }
 function New-Hits([int]$n0) { $h = @((Get-State).hits); if ($h.Count -gt $n0) { ($h[$n0..($h.Count - 1)]) -join ',' } else { '' } }
