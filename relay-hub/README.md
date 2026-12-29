@@ -24,7 +24,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
   - `xiaofan-home-hub`（`LlmChatController` → `RelayLlmChatService`）：保留 hub 登录 token 鉴权（`CamAuthInterceptor`）和对外 HTTP/SSE 契约，内部转发到 `relay-hub`。hub 本地旧 `LlmChatService` **注释保留**（只注释 `@Service` 与构造器 `@Autowired`、控制器调用点，类体、实体、上下文/召回类与纯单测全部保留未删）。
 - **看板改名**：看板路由由 `/__relay_proxy_recent` 改为 `/__dashboard`（`serveDashboard`），旧路径本地 404 不转发上游；切换模板 `deploy-switch.tpl.ps1` 的停前静默（QUIET）、落盘保存（SAVE）和本机看板检查（LOCAL_PAGE）均先认新地址、自动回退旧地址，保证从旧版平滑切换。
 - **模型调用不另起路由**：chat 内部模型调用（`createModelCaller`）以回环 HTTP 打本进程 `http://127.0.0.1:<PORT>/v1/messages`（`x-api-key` 取 `primary.pool.allow[0]`，没有则取池里第一把 key），完整复用现有 key 池、分组、免费池 `go-free-chat`、兜底链、并发与遥测，不复制 provider 路由逻辑。
-- **测试与发布状态**：新增 `test_chat.mjs`（130 断言，`run_all.ps1` 已收录，`-Only test_chat.mjs` 可单跑）；HEAD 基线 `PASS=2 FAIL=44`、新构建 `PASS=130 FAIL=0`。全量 `run_all.ps1`、`tplcheck.mjs`、`guardtest.mjs`、`mirror_local.mjs` 按锁定规则未跑（需用户批准）。**尚未 push、未部署到 AnZhi、未改任何线上配置或凭证**，上线步骤见本节末尾「上线顺序」。
+- **测试与发布状态**：新增 `test_chat.mjs`（130 断言，`run_all.ps1` 已收录，`-Only test_chat.mjs` 可单跑）；HEAD 基线 `PASS=2 FAIL=44`、新构建 `PASS=130 FAIL=0`。全量 `run_all.ps1`、`tplcheck.mjs`、`guardtest.mjs`、`mirror_local.mjs` 按锁定规则未跑（需用户批准）。**relay-hub 本身已于 2026-12-29 经 CI（run `52510051821`）部署到 AnZhi 并实测上线（线上 `build=2026-12-29a`，公网 `/api/llm/chat` 两轮对话与看板 `/__dashboard` 验证通过）**；下游 xiaofan-home-hub 与 xiaowang 尚未切流，上线顺序见本节末尾。
 
 ### 对话接口 `/api/llm/**` 完整说明（能力目录）
 
