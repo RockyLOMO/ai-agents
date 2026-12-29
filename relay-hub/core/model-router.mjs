@@ -731,9 +731,17 @@ export class ModelRouter {
         binding = { forModel: ctx.requested, model: restoreRec.model, providerId: restoreRec.providerId, keyId: '', keyTail: restoreRec.keyTail || '', group: restoreRec.group || '', since: restoreRec.since || 0, by: restoreRec.by || '', want: restoreRec.want || '', trusted: false, lastOk: 0, gen: 0 };
       } else st.add('night-migrated');
     }
+    const isOverflowBound = actualBinding?.by === 'concurrent-overflow' && !!actualBinding.want;
+    const overflowIdleMs = snap.concOverflowIdleMs ?? 5 * MIN;
+    const overflowIdleOk = isOverflowBound && !ctx.count && idleMs !== null && idleMs >= overflowIdleMs;
+    const overflowOriginBusy = overflowIdleOk && !(s?.priority > 0) && typeof ctx.modelAtCeiling === 'function' && !!ctx.modelAtCeiling(actualBinding.want, now);
+    const overflowNeedHistory = overflowIdleOk && !overflowOriginBusy;
+    if (overflowNeedHistory && !h) d.needHistory = true;
+    const overflowReturn = overflowNeedHistory && !!h && h.safe;
+    if (overflowReturn && !restoreEligible) binding = null;
     if (h) st.add(h.safe ? 'safe-point' : 'mid-loop'); else st.add('unknown-history');
     d.currentModel = actualBinding ? actualBinding.model : ctx.requested;
-    const sourceProvider = actualBinding ? actualBinding.providerId : (reg.providersOf(ctx.requested)[0] || reg.primaryId);
+    const sourceProvider = binding ? binding.providerId : (reg.providersOf(ctx.requested)[0] || reg.primaryId);
     const base = { ...ctx, now, binding, sourceProvider, force, weekday: bjWeekday(now), states: st, idleMinutes: idleMin, idleMs, active: s?.active || 0, lastCompleted: s?.lastCompleted || 0, failureKinds: null };
 
     // ---- constraint：全部评估，允许的 provider 取交集，最早的硬截止生效 ----
@@ -764,12 +772,6 @@ export class ModelRouter {
     // ---- intent：取最高优先级的那条有效意图。"和约束配套的"规则（夜间 night-switch / whenUnavailable）排在最前面，优先级也必须最高 ----
     const rules = snap.rules.intent, linked = r => r.id === 'night-switch' || !!r.action.whenUnavailable, skip = id => !!ctx.skip && ctx.skip === id;   // ctx.skip = 这条"尽量切"的规则这次让步了（见 resolveIntent）
     let schedPending = null;
-    const isOverflowBound = actualBinding?.by === 'concurrent-overflow' && !!actualBinding.want;
-    const overflowIdleMs = snap.concOverflowIdleMs ?? 5 * MIN;
-    const overflowIdleOk = isOverflowBound && !ctx.count && idleMs !== null && idleMs >= overflowIdleMs;
-    const overflowOriginBusy = overflowIdleOk && !(s?.priority > 0) && typeof ctx.modelAtCeiling === 'function' && !!ctx.modelAtCeiling(actualBinding.want, now);
-    const overflowNeedHistory = overflowIdleOk && !overflowOriginBusy;
-    const overflowReturn = overflowNeedHistory && !!h && h.safe;
     const back = isOverflowBound ? overflowReturn : (!!binding?.want && binding.want === ctx.requested);   // 这个会话现在是兜底模型在答（限额 / 故障 / 并发溢出），到了策略允许的时机让出意图、回到原模型
     if (isNestedFreeActual && h && !h.safe && !ctx.count && !force?.immediate) {
       const stillInOuter = outerHasGoFree();
@@ -901,6 +903,31 @@ export class ModelRouter {
     const intentProv = (actualBinding && actualBinding.model === d.intentModel) ? actualBinding.providerId : (reg.providersOf(d.intentModel)[0] || reg.primaryId);
     const seenRefs = new Set([d.intentModel, `${d.intentModel}@${intentProv}`]);
     const intentBase = { ...base, requested: d.intentModel, failureKinds: null };
+    const activeSchedRules = snap.rules.intent.filter(sr => sr.enabled && sr.isScheduleSwitch && sr.action?.type === 'preferModel' && inScheduledWindows(sr.match.scheduledWindows, now));
+    const remapFallbackBySchedule = (m, fp, fe) => {
+      let curM = m, curP = fp, curE = fe;
+      const visited = new Set(), matched = [];
+      for (let hop = 0; hop < 4; hop++) {
+        const effP = curP || (reg.providersOf(curM)[0] || reg.primaryId);
+        const hopKey = `${curM}@${effP}`;
+        if (visited.has(hopKey)) break;
+        visited.add(hopKey);
+        const hit = activeSchedRules.find(sr =>
+          (!sr.match.logicalModels || sr.match.logicalModels.includes(curM))
+          && (!sr.match.sourceProviders || sr.match.sourceProviders.includes(effP))
+        );
+        if (!hit) break;
+        const nextM = canon(hit.action.model);
+        if (!nextM) break;
+        const nextP = hit.action.provider || '';
+        const nextE = curE || hit.action.effort || '';
+        const nextEffP = nextP || (reg.providersOf(nextM)[0] || reg.primaryId);
+        if (nextM === curM && nextEffP === effP) break;
+        curM = nextM; curP = nextP; curE = nextE;
+        matched.push(hit.id);
+      }
+      return { model: curM, provider: curP, effort: curE, matched };
+    };
     for (const r of snap.rules.fallback) {
       if (!r.enabled || !this.matches(r, intentBase)) continue;
       const a = r.action;
@@ -921,18 +948,21 @@ export class ModelRouter {
           d.matchedRuleIds.push(r.id);
           continue;
         }
-        if (fp && !reg.hasProvider(fp)) continue;
-        const refKey = fp ? `${m}@${fp}` : m;
-        if (refKey === (fp ? `${d.intentModel}@${intentProv}` : d.intentModel) || seenRefs.has(refKey)) continue;
-        if (fp) {
-          if (allowed && !allowed.includes(fp) && !(d.grace && fp === d.grace.provider && m === d.grace.model)) continue;
-        } else if (allowed && !reg.providersOf(m).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && m === d.grace.model))) continue;
+        const remapped = remapFallbackBySchedule(m, fp, fe);
+        const fm = remapped.model, fprov = remapped.provider, feff = remapped.effort;
+        if (fprov && !reg.hasProvider(fprov)) continue;
+        const refKey = fprov ? `${fm}@${fprov}` : fm;
+        if (refKey === (fprov ? `${d.intentModel}@${intentProv}` : d.intentModel) || seenRefs.has(refKey)) continue;
+        if (fprov) {
+          if (allowed && !allowed.includes(fprov) && !(d.grace && fprov === d.grace.provider && fm === d.grace.model)) continue;
+        } else if (allowed && !reg.providersOf(fm).some(p => allowed.includes(p) || (d.grace && p === d.grace.provider && fm === d.grace.model))) continue;
         if (noForceFb) { d.forceHasConfiguredChain = true; continue; }
         seenRefs.add(refKey);
-        d.orderedModels.push(m);
-        d.orderedTargets.push({ model: m, provider: fp, effort: fe });
-        d.fallbacks.push({ model: m, provider: fp, effort: fe, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
+        d.orderedModels.push(fm);
+        d.orderedTargets.push({ model: fm, provider: fprov, effort: feff });
+        d.fallbacks.push({ model: fm, provider: fprov, effort: feff, ruleId: r.id, kinds: r.match.failureKinds || ['any'] });   // kinds = 这一层候选只在什么失败之后才用（规则的 match.failureKinds；没写 = 任何失败），入口放弃上一层时核对
         d.matchedRuleIds.push(r.id);
+        for (const sid of remapped.matched) if (!d.matchedRuleIds.includes(sid)) d.matchedRuleIds.push(sid);
       }
     }
     return d;

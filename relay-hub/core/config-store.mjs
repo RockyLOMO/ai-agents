@@ -23,6 +23,7 @@ export const DEFAULTS = Object.freeze({
   key_pick: 'session-sticky', key_hold_seconds: 300,             // 组内选 key 的策略；sticky 的保持时长
   concurrent_limit_mode: 'adaptive', adaptive_queue_timeout_s: 90, adaptive_concurrency_boost: 2,   // 2026-12-24a：New API 并发限流模式（adaptive=压榨公平动态并发 / smooth=稳态少错 23c / legacy=传统换 key 退避）；单次排队上限（秒）；压榨超发槽位（0–16）
   concurrent_overflow_fallback: false, concurrent_overflow_idle_minutes: 5,   // 2026-12-24e：动态并发触顶时新对话/空闲旧对话直接溢出走兜底（默认关，按需开启）；旧对话空闲阈值（分钟，默认 5）
+  concurrent_overflow_force_fallback: true, concurrent_overflow_wait_s: 10,    // 超额强制切换兜底（默认开）：未强制会话等待满秒数且无更低优先级会话占槽时强制切兜底（含热会话与工具循环）
   session_max: 50, session_ttl_minutes: 4320, recent_page_count: 40, // 路由里的会话最多留多少个（2026-12-24c 起默认 50）、多久没活动算过期（默认 4320 分钟 = 3 天）；最近调用记录默认 40 条（与 session_max 无关）
   model_switch_policy: 'aggressive',                             // strict / compatible / aggressive
   max_request_bytes: 64 * 1024 * 1024, max_buffered_bytes: 512 * 1024 * 1024,   // 单个请求体上限；全局留住的 Buffer 预算（请求体、改写副本、gzip 副本都算）
@@ -245,10 +246,10 @@ export function validateGoFreeConfig(raw) {
   return out;
 }
 // 命令行里写 --xxx=false 是真的 false（其它项按字符串处理）
-export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled', 'concurrent_overflow_fallback']);
-const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_idle_minutes', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
+export const BOOL_KEYS = new Set(['upstream_stream', 'claude_session_force', 'claude_session_routing', 'night_opencode_enabled', 'concurrent_overflow_fallback', 'concurrent_overflow_force_fallback']);
+const NUM_KEYS = new Set(['port', 'max_concurrent', 'fallback_cooldown_ms', 'night_switch_grace_seconds', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'recent_page_count', 'persist_interval_s', 'recent_refresh_s', 'key_hold_seconds', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_idle_minutes', 'concurrent_overflow_wait_s', 'claude_session_idle_minutes', 'final_retry_after_s', 'idle_timeout_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'fallback_probe_ms', 'upstream_gzip_level', 'upstream_gzip_min_bytes']);
 // 能热加载的配置项（改完保存 2 秒内生效，不用重启）。2026-12-24e 起所有设置项（含 model_upstreams / model_providers / idle_timeout_ms / max_concurrent / upstream）都支持热加载；仅 port / host / log_file 仍是启动时读取。
-export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'upstream_weights', 'upstream_schedules', 'extra_group_weights', 'extra_group_notes', 'group_schedules', 'key_weights', 'key_schedules', 'schedule_switches',
+export const HOT_KEYS = ['claude_session_idle_minutes', 'fallbacks', 'primary_models', 'fallback_error_pattern', 'fallback_cooldown_ms', 'retry_waits_ms', 'key_probes_per_level', 'key_probe_budget_ms', 'key_error_pattern', 'key_pool_file', 'fallback_probe_ms', 'recent_page_count', 'recent_page_user', 'recent_page_pass_sha256', 'upstream_gzip_level', 'upstream_gzip_min_bytes', 'upstream_stream', 'persist_file', 'persist_interval_s', 'key_pick', 'key_hold_seconds', 'concurrent_limit_mode', 'adaptive_queue_timeout_s', 'adaptive_concurrency_boost', 'concurrent_overflow_fallback', 'concurrent_overflow_idle_minutes', 'concurrent_overflow_force_fallback', 'concurrent_overflow_wait_s', 'claude_session_force', 'claude_session_routing', 'recent_refresh_s', 'night_opencode_enabled', 'night_opencode_from', 'night_opencode_to', 'night_opencode_days', 'upstream_weights', 'upstream_schedules', 'extra_group_weights', 'extra_group_notes', 'group_schedules', 'key_weights', 'key_schedules', 'schedule_switches',
   // 2026-12-17 起
   'model_switch_policy', 'night_switch_grace_seconds', 'night_model', 'night_providers', 'session_max', 'session_ttl_minutes', 'max_request_bytes', 'max_buffered_bytes', 'max_queued', 'queue_timeout_ms', 'upload_idle_timeout_ms', 'retry_budget_ms', 'max_attempts', 'retry_jitter', 'final_retry_after_s', 'routing_rules', 'model_capabilities', 'fallback_force', 'go_free',
   // 2026-12-24e 起：全部设置热加载
@@ -308,6 +309,8 @@ export function validateConfig(c) {
   int('adaptive_concurrency_boost', DEFAULTS.adaptive_concurrency_boost, 0, 16, '要是 0 ~ 16 之间的整数');
   bool('concurrent_overflow_fallback', DEFAULTS.concurrent_overflow_fallback);
   int('concurrent_overflow_idle_minutes', DEFAULTS.concurrent_overflow_idle_minutes, 0, 1440, '要是 0 ~ 1440 之间的整数（分钟）');
+  bool('concurrent_overflow_force_fallback', DEFAULTS.concurrent_overflow_force_fallback);
+  int('concurrent_overflow_wait_s', DEFAULTS.concurrent_overflow_wait_s, 0, 600, '要是 0 ~ 600 之间的整数（秒）');
   int('max_concurrent', 3, 0, 100000, '要是 0 ~ 100000 之间的整数（0 = 不限制）');
   if (c.upstream === undefined || c.upstream === null) n.upstream = '';
   else {

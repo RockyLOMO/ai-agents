@@ -531,6 +531,7 @@ function compile(c, reg = registryFor(c)) {
     GZIP_LEVEL: n.upstream_gzip_level, GZIP_MIN: n.upstream_gzip_min_bytes, STREAM: n.upstream_stream, KEY_PICK: n.key_pick, KEY_HOLD_MS: n.key_hold_seconds * 1000,
     CONC_MODE: n.concurrent_limit_mode, CONC_QUEUE_TIMEOUT_MS: n.adaptive_queue_timeout_s * 1000, CONC_BOOST: n.adaptive_concurrency_boost,
     CONC_OVERFLOW: n.concurrent_overflow_fallback, CONC_OVERFLOW_IDLE_MIN: n.concurrent_overflow_idle_minutes, concOverflowIdleMs: n.concurrent_overflow_idle_minutes * 60000,
+    CONC_OVERFLOW_FORCE: n.concurrent_overflow_force_fallback, CONC_OVERFLOW_WAIT_S: n.concurrent_overflow_wait_s, CONC_OVERFLOW_WAIT_MS: n.concurrent_overflow_wait_s * 1000,
     IDLE_MS: n.idle_timeout_ms, MAXC: n.max_concurrent > 0 ? n.max_concurrent : Infinity, UPSTREAM: n.upstream || cfg.upstream,
     modelUpstreams: n.model_upstreams, modelProviders: n.model_providers,
     limits: { maxRequestBytes: n.max_request_bytes, maxBufferedBytes: n.max_buffered_bytes, maxQueued: n.max_queued, queueTimeoutMs: n.queue_timeout_ms, uploadIdleTimeoutMs: n.upload_idle_timeout_ms },
@@ -604,10 +605,10 @@ const effectivePriorityOf = (sid, scopeKey = '') => {
   if (!SNAP.forceOn || !sid) return base;
   const f = store.forceOf(sid);
   if (!f) return base;
-  if (!scopeKey) return base + 1;
   const sep = scopeKey.indexOf('|');
   const scopeModel = sep >= 0 ? scopeKey.slice(sep + 1) : scopeKey;
-  return scopeModel === f.model ? base + 1 : base;
+  const forcedMatch = !scopeKey || scopeModel === f.model;
+  return forcedMatch ? 3 + base : base;
 };
 const adaptive = new AdaptiveConcurrency({ now: () => Date.now(), log, priorityOf: effectivePriorityOf });
 const rgBusyUntil = new Map();                            // 2026-12-23a：共享 3 秒软繁忙提示（provider|model|relayGroup → 到期毫秒），只用来优先挑没刚撞限流的中转分组，不熔断
@@ -776,7 +777,7 @@ function hotReload() {                                    // 返回 true = 内�
     checkModelUpstreams(c);
     const reg = registryFor(c), next = compile(c, reg);   // 先全部算完、都合法了才换：任何一项不合法都在这里抛出，这时内存里的配置一样都还没动
     applyConfig(next, reg);
-    log(`配置已热加载 policy=${next.policy} sessionIdle=${next.idleMinutes}min fallbacks=${JSON.stringify(next.fallbacks)} cooldown=${next.FB_COOLDOWN_MS}ms waits=${next.WAITS.join('/')} keyProbes=${next.KEY_PROBES}/${next.KEY_PROBE_BUDGET_MS}ms probe=${next.PROBE_MS}ms gzip=${next.GZIP_LEVEL ? `level ${next.GZIP_LEVEL}（≥ ${next.GZIP_MIN} 字节）` : 'off'} stream=${next.STREAM ? 'on' : 'off'} persist=${PERSIST.file ? `${PERSIST.file}（有变化时每 ${PERSIST.everyMs / 1000} 秒存）` : 'off'} keyPick=${next.KEY_PICK}${next.KEY_PICK === 'sticky' ? `（每个组盯住一个 key 用满 ${next.KEY_HOLD_MS / 1000} 秒再换）` : ''} concMode=${next.CONC_MODE}${next.CONC_MODE === 'adaptive' ? `(+${next.CONC_BOOST}/${next.CONC_QUEUE_TIMEOUT_MS / 1000}s)` : next.CONC_MODE === 'smooth' ? `(${next.CONC_QUEUE_TIMEOUT_MS / 1000}s)` : ''}${next.CONC_OVERFLOW ? ` overflow=${next.CONC_OVERFLOW_IDLE_MIN}m` : ''}${next.forceOn ? '' : ' 强制模型=关'}${next.routerOn ? '' : ' 会话分流=关'} refresh=${next.REFRESH_S}s night=${next.night.on ? `夜间规则 ${nightLabel()}` : '夜间规则=关'} sessions=${next.SESSION_MAX}/${next.SESSION_TTL_MS / 60000}min upstreams=${Object.keys(next.modelUpstreams || {}).join(',') || '-'}`);
+    log(`配置已热加载 policy=${next.policy} sessionIdle=${next.idleMinutes}min fallbacks=${JSON.stringify(next.fallbacks)} cooldown=${next.FB_COOLDOWN_MS}ms waits=${next.WAITS.join('/')} keyProbes=${next.KEY_PROBES}/${next.KEY_PROBE_BUDGET_MS}ms probe=${next.PROBE_MS}ms gzip=${next.GZIP_LEVEL ? `level ${next.GZIP_LEVEL}（≥ ${next.GZIP_MIN} 字节）` : 'off'} stream=${next.STREAM ? 'on' : 'off'} persist=${PERSIST.file ? `${PERSIST.file}（有变化时每 ${PERSIST.everyMs / 1000} 秒存）` : 'off'} keyPick=${next.KEY_PICK}${next.KEY_PICK === 'sticky' ? `（每个组盯住一个 key 用满 ${next.KEY_HOLD_MS / 1000} 秒再换）` : ''} concMode=${next.CONC_MODE}${next.CONC_MODE === 'adaptive' ? `(+${next.CONC_BOOST}/${next.CONC_QUEUE_TIMEOUT_MS / 1000}s)` : next.CONC_MODE === 'smooth' ? `(${next.CONC_QUEUE_TIMEOUT_MS / 1000}s)` : ''}${next.CONC_OVERFLOW ? ` overflow=${next.CONC_OVERFLOW_IDLE_MIN}m` : ''}${next.CONC_OVERFLOW_FORCE ? ` forceOverflow=${next.CONC_OVERFLOW_WAIT_S}s` : ''}${next.forceOn ? '' : ' 强制模型=关'}${next.routerOn ? '' : ' 会话分流=关'} refresh=${next.REFRESH_S}s night=${next.night.on ? `夜间规则 ${nightLabel()}` : '夜间规则=关'} sessions=${next.SESSION_MAX}/${next.SESSION_TTL_MS / 60000}min upstreams=${Object.keys(next.modelUpstreams || {}).join(',') || '-'}`);
   });
 }
 for (const d of upstreams) refreshPool(d);
@@ -1357,7 +1358,7 @@ async function handle(clientReq, clientRes, rawBody) {
       return replyJson(clientRes, 400, errorBody('invalid_request_error', 'messages array is required.'), { 'x-relay-proxy-reject': 'go-free-bad-request' });
     }
   }
-  const modelAtCeiling = (m, ts) => snap.CONC_OVERFLOW && snap.CONC_MODE !== 'legacy' && adaptive.isAtCeiling((registry.providersOf(m)[0] || PRIMARY) + '|' + canon(m), ts);
+  const modelAtCeiling = (m, ts) => (snap.CONC_OVERFLOW || snap.CONC_OVERFLOW_FORCE) && snap.CONC_MODE !== 'legacy' && adaptive.isAtCeiling((registry.providersOf(m)[0] || PRIMARY) + '|' + canon(m), ts);
   const decide = async now => {
     if (isGoSpecial) {
       const h = inspectHistory(await loadHistory());
@@ -1390,13 +1391,13 @@ async function handle(clientReq, clientRes, rawBody) {
   };
   noteDecision();
   let lastCheck = '';                                     // 最近一次跨模型校验没通过的原因（页面"说明"和日志用）
-  const crossCheck = (to, h = decision.history) => {                    // 跨模型：目标的能力、上下文 / 输出上限、历史里的视觉 / 工具 / 推理块、工具循环 —— 硬校验，过不了就不发
+  const crossCheck = (to, h = decision.history, { forceMidLoop = false } = {}) => {                    // 跨模型：目标的能力、上下文 / 输出上限、历史里的视觉 / 工具 / 推理块、工具循环 —— 硬校验，过不了就不发
     const fm = decision.fromModel, st = entryNow?.stats;
     const fromProv = binding?.model === fm ? binding.providerId : registry.providersOf(fm)[0];
     const fromCaps = binding?.via === GO_FREE_ALIAS && binding.model === fm
       ? (goFreePool?.snapshot.byModel.get(fm)?.caps || goFreePool?.snapshot.unavailable.find(u => u.id === fm)?.caps || registry.caps(fm, fromProv))
       : registry.caps(fm, fromProv);
-    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: fromCaps }, policy: snap.policy, forced: !!(decision.forcedByDeadline || decision.forceImmediate),
+    const v = validateSwitch({ to, from: { logicalModel: fm, providerId: fromProv, caps: fromCaps }, policy: snap.policy, forced: !!(decision.forcedByDeadline || decision.forceImmediate || concOverflowForced || forceMidLoop),
       midLoop: isMsg && !!h && !h.safe, estimate: h ? estimateContext(h, st) || 0 : 0, maxTokens: count ? 0 : (h?.maxTokens || 0), needs: count ? {} : needsFor(h), toolChoice: count ? '' : (h?.toolChoice || ''), imageMimes: count ? [] : (h?.imageMimes || []) });
     if (!v.ok) { lastCheck = (v.code + '：' + v.reason).slice(0, 160); log(`跨模型校验没有通过：${fm} → ${to.logicalModel}@${to.providerId}（${v.code}）${v.reason} ${clientReq.url}`); }
     return v;
@@ -1437,7 +1438,7 @@ async function handle(clientReq, clientRes, rawBody) {
   let fatalFreeReject = null;                             // 嵌套段全组认证拒绝时终止整条请求
   let halfOpenTokens = null;                              // 本请求持有的半开冷却令牌（惰性分配，finish 幂等释放）
   let wsProbeTokens = null;                               // 本请求持有的工作区 429 恢复试请求令牌（惰性分配，finish 幂等释放）
-  let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '', concOverflowed = false;   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403；是否触发触顶溢出兜底
+  let concurrentGaveUp = false, lastErrConcurrent = false, concurrentMsg = '', concOverflowed = false, concOverflowForced = false, forceOverflowBlocked = false;   // 并发限流：这一层是不是因为退避耗尽让给了下一层；最近一次上游报错是不是并发限流的 403；是否触发触顶溢出兜底/超额强切兜底
   const isOverflowEligible = async model => {
     if (force && decision.intentRuleId === 'manual-force' && force.model === model) return false;
     if (hasSession && sKey && store.priorityOf(sKey) > 0) return false;
@@ -1453,7 +1454,7 @@ async function handle(clientReq, clientRes, rawBody) {
     return !!hist?.safe;
   };
   const lv = model => decision.intentModel + '|' + model; // "级"的键：整级 503 下线 / 回探节奏按"源模型|这一级的模型"记（同一条链上的位置，和直接请求这个模型互不影响）
-  const crossCheckNow = async to => { const o = parseRequest(await whole()); return crossCheck(to, o ? inspectHistory(o) : inspectHistory(null)); };
+  const crossCheckNow = async (to, opts) => { const o = parseRequest(await whole()); return crossCheck(to, o ? inspectHistory(o) : inspectHistory(null), opts); };
   const graceBinding = () => { const g = decision.grace, b = g && store.peek(sKey)?.bindings.get(requested); return b && b.providerId === g.provider && b.model === g.model && b.trusted ? { provider: b.providerId, model: b.model, since: b.since, trusted: b.trusted } : null; };   // 夜间宽限：同一 requested 在窗口开始前确认过的那个不在名单里的实际绑定
   // 由池子出 key 的请求：/v1/messages 一律是；count_tokens 只在"这个请求被规则改了道"的时候是（改发专用上游、夜间改发、会话分流 / 强制改到别的模型），
   // 客户端直接要主站模型的 count_tokens 照旧用它自己的凭证（同 16h：pooled = … && (isMsg || target || night)）
@@ -1754,7 +1755,7 @@ async function handle(clientReq, clientRes, rawBody) {
       const fromProv = binding?.model === fm ? binding.providerId : registry.providersOf(fm)[0];
       const seg = goFreePool.buildFreeSegment({
         mode: 'pool', entry: 'fallback', history: h, calib: entryNow?.stats,
-        policy: snap.policy, binding: binding?.via === GO_FREE_ALIAS ? binding : null,
+        policy: snap.policy, forced: !!(decision.forcedByDeadline || decision.forceImmediate || concOverflowForced), binding: binding?.via === GO_FREE_ALIAS ? binding : null,
         fromCaps: registry.caps(fm, fromProv), attemptedFreeIds, now: Date.now(), count,
       });
       const idx = units.findIndex(x => x.lv === l);
@@ -1787,7 +1788,7 @@ async function handle(clientReq, clientRes, rawBody) {
     return false;
   };
   // 当前这一层之后还有没有能用的候选：同一层的别的 provider，或者后面某一层（纯预看，不消耗槽位/不修改 visitedSegments/不永久置 checked）
-  const nextCandidate = async () => {
+  const nextCandidate = async ({ forceMidLoop = false } = {}) => {
     if (units.slice(ui + 1).some(x => x.lv === units[ui].lv && !x.done)) return true;
     const hasConcurrent = yielded.has('concurrent') || outerConcurrent;
     for (const l of levels.slice(levels.indexOf(units[ui].lv) + 1)) {
@@ -1801,7 +1802,7 @@ async function handle(clientReq, clientRes, rawBody) {
       if (l.checked) { if (units.some(x => x.lv === l && !x.done)) return true; continue; }
       const model = l.model, fb = decision.fallbacks.find(f => f.model === model);
       const on = !fb || fb.kinds.includes('any') || fb.kinds.some(k => k === 'exhausted' ? quotaGaveUp.has(decision.intentModel) || outerExhausted || modelExhausted(decision.intentModel, Date.now()) : (k === 'concurrent' || hasConcurrent || yielded.has(k)));
-      if (on && (model === decision.fromModel || (decision.history ? crossCheck(l.targets[0]) : await crossCheckNow(l.targets[0])).ok)) return true;
+      if (on && (model === decision.fromModel || (decision.history ? crossCheck(l.targets[0], decision.history, { forceMidLoop }) : await crossCheckNow(l.targets[0], { forceMidLoop })).ok)) return true;
     }
     return false;
   };
@@ -2048,10 +2049,15 @@ async function handle(clientReq, clientRes, rawBody) {
               concOverflowed = true; outerConcurrent = true; yielded.add('concurrent'); u.done = true; ui++; haveKey = false; waits = 0;
               tr.reason = '并发触顶，溢出兜底';
               log(`动态并发 [${scopeNow}] 已达压榨上限（在途 ${adaptive.inFlightOf(scopeNow)}/${adaptive.limitOf(scopeNow)}），${!preBinding ? '新对话' : '空闲旧对话'}溢出直走兜底 ${nextU ? nextU.t.logicalModel + '@' + nextU.t.providerId : '下一层'} ${clientReq.url}`);
+              releaseEndpoint();
               continue;
             }
           }
         }
+        const isForcedOnModel = !!(force && decision.intentRuleId === 'manual-force' && force.model === model);
+        const hasNextUnit = units.slice(ui + 1).some(x => !x.done);
+        const canForceOverflow = u.lv === levels[0] && snap.CONC_OVERFLOW_FORCE && !isForcedOnModel && !decision.forceFallbackDisabled && !forceOverflowBlocked && hasNextUnit;
+        const overflowWaitMs = canForceOverflow ? Math.max(0, snap.CONC_OVERFLOW_WAIT_MS - (Date.now() - t0)) : null;
         let preWarmCancelled = false;
         if (adaptive.wouldQueue(modelScopeKey, { allowBoost, bodyBytes: knownBytes, session: modelSession }) && !desiredEffort && u.t.wireModel === clientModelRaw) {
           const preBuf = body instanceof Buffer ? body : (wholeBuf || (!live && Buffer.isBuffer(rawBody) ? rawBody : null));
@@ -2070,9 +2076,25 @@ async function handle(clientReq, clientRes, rawBody) {
         }
         let aq;
         try {
-          aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost, bodyBytes: knownBytes, getBytes });
+          aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: waitTimeout, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost, bodyBytes: knownBytes, getBytes, overflowWaitMs });
         } finally {
           preWarmCancelled = true;
+        }
+        if (aq.overflowed) {
+          if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
+          if (await nextCandidate({ forceMidLoop: true })) {
+            const nextU = units.slice(ui + 1).find(x => !x.done);
+            adaptive.noteOverflow(scopeNow);
+            concOverflowed = true; concOverflowForced = true; outerConcurrent = true; yielded.add('concurrent');
+            u.done = true; ui++; haveKey = false; waits = 0;
+            tr.reason = '并发超额，强制切兜底';
+            log(`动态并发 [${scopeNow}] 超额等待 ${((Date.now() - t0) / 1000).toFixed(1)}s 仍满载（在途 ${adaptive.inFlightOf(scopeNow)}/${adaptive.limitOf(scopeNow)}），强制切换兜底 ${nextU ? nextU.t.logicalModel + '@' + nextU.t.providerId : '下一层'} ${clientReq.url}`);
+            releaseEndpoint();
+            continue;
+          }
+          forceOverflowBlocked = true;
+          const retryWait = Math.max(0, waitTimeout - (aq.waitedMs || 0));
+          aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: retryWait, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost, bodyBytes: knownBytes, getBytes });
         }
         modelSlot = true; modelProbedUp = !!aq.probedUp; modelBoosted = !!aq.boosted; modelEnteredAt = aq.enteredAt || Date.now();
         if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
@@ -2213,10 +2235,11 @@ async function handle(clientReq, clientRes, rawBody) {
         const isForcedFree = isGoUnit && u.lv.entry === 'forced';
         const keepTarget = decision.restore && decision.restoreTarget && decision.intentRuleId === 'existing-binding' && decision.intentModel === decision.restoreTarget.model ? decision.restoreTarget : null;
         const keep = decision.intentRuleId === 'existing-binding' ? (keepTarget || binding) : null;   // 历史是它答的，下一次跨模型校验要以它为来源；want = 规则想要的模型，到了安全点再回去（同 16h 的"GLM 会话暂时在 Flash 上"）
-        const want = isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : isForcedFree ? '' : (model !== decision.intentModel ? decision.intentModel : keep?.want || '');   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
+        const keepOverflow = binding?.by === 'concurrent-overflow' && !!binding.want && decision.intentRuleId?.startsWith('sched-') && model !== binding.want;
+        const want = isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : isForcedFree ? '' : (model !== decision.intentModel ? decision.intentModel : keep?.want || (keepOverflow ? binding.want : ''));   // 这次是"延续绑定"：规则的来源、想回去的模型沿用原来的（不然"时段分流想回 GLM"一次就被冲掉）
         const clearRestore = !!decision.restorePending && model === decision.intentModel && (!!decision.restore || (decision.crossModel && (decision.intentRuleId === 'manual-force' || decision.intentRuleId === 'weekday-peak')));
         const extraBind = (isNestedFree || isForcedFree) ? { via: GO_FREE_ALIAS, parentIntent: isNestedFree ? (decision.nestedFreeBinding?.parentIntent || decision.intentModel) : GO_FREE_ALIAS } : {};
-        const bindBy = concOverflowed && model !== decision.intentModel ? 'concurrent-overflow' : (keep?.by || decision.intentRuleId);
+        const bindBy = concOverflowed && model !== decision.intentModel ? 'concurrent-overflow' : (keep?.by || (keepOverflow ? 'concurrent-overflow' : decision.intentRuleId));
         if (store.confirm(sKey, requested, { model, providerId, keyId: key?.id || '', keyTail: key ? tail4(key.label) : '', group: key?.group || '', by: bindBy, ...(want && want !== model ? { want } : {}), ...(clearRestore ? { clearRestore: true } : {}), ...extraBind }, binding?.gen || 0, Date.now(), decision.nightRestore || null) && (decision.crossModel ? model === decision.intentModel : model !== decision.fromModel)) {
           const e = store.peek(sKey); if (e) { e.switchPending = true; delete e.deferred; }   // 跨模型切换后的第一条成功请求：下一条成功请求记一次"缓存有没有命中"
         }
@@ -3290,7 +3313,7 @@ function settingsPaneHtml() {
 <section class="ds"><h4><label for="s_proxy_models">走代理的 OpenCode 模型</label></h4><input type="text" id="s_proxy_models" placeholder="beam-contributor" style="width:100%" autocomplete="off" spellcheck="false"><p class="dim">填模型 ID，多个用逗号分隔，留空全部直连。匹配的探测和调用走服务器 127.0.0.1:1080，目录同步仍直连。</p></section>
 </section>
 <section class="set-card set-pane" data-tab="conc" hidden>
-<section class="ds"><h4>New API 并发限流<span class="dim">目前主要针对 Kimi 并发 403 限流</span></h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">针对 New API 的 Kimi 模型并发限制：压榨模式实际放行 = 探测基准 + 超发槽位（如基准 1 + 超发 2 = 放行 3），超发撞 403 不压低基准、仅短节流；开启「并发触顶时溢出走兜底」后，触顶时新对话或空闲满阈值且处于安全点的旧对话直接溢出走兜底；稳态少错（23c）：0 超发、公平排队并定时上探长流；传统模式（22e）：不本地排队，直接换 key 退避。</p></section>
+<section class="ds"><h4>New API 并发限流<span class="dim">目前主要针对 Kimi 并发 403 限流</span></h4><div class="fline"><label class="fld">限流策略 <select id="s_conc_mode"><option value="adaptive">公平动态并发 · 压榨（推荐）</option><option value="smooth">稳态少错（公平排队 23c）</option><option value="legacy">传统换 key 退避（22e）</option></select></label><label class="fld">并发超发 <input id="s_conc_boost" type="number" min="0" max="16" step="1"> 槽</label><label class="fld">单次排队上限 <input id="s_conc_wait" type="number" min="1" max="600" step="1"> 秒</label></div><div class="fline"><label class="chk"><input id="s_conc_force_fb" type="checkbox">超额强制切换兜底</label><label class="fld">等待满 <input id="s_conc_ov_wait" type="number" min="0" max="600" step="1"> 秒强切</label></div><div class="fline"><label class="chk"><input id="s_conc_overflow" type="checkbox">并发触顶时溢出走兜底</label><label class="fld">旧对话空闲满 <input id="s_conc_idle" type="number" min="0" max="1440" step="1"> 分钟可溢出/回切</label></div><p class="dim">针对 New API 的 Kimi 模型并发限制：优先级严格为「强制模型 &gt; 优先 &gt; 普通 &gt; 低优」，且仅计算进行中占用（空闲不占额度）。压榨模式实际放行 = 探测基准 + 超发槽位（如 1 + 1 = 2）。开启「超额强制切换兜底」（默认开）后，未强制对话等待满阈值且无更低优先级占槽仍超额时，强制切走兜底（含热会话与工具循环中，仍保留上下文/视觉/工具等硬能力校验），空闲满阈值且原模型不忙时安全点回切；「并发触顶时溢出走兜底」会让新对话或空闲旧对话触顶时跳过等待直接溢出。</p></section>
 </section>
 <section class="set-card set-pane" data-tab="adv" hidden>
 <section class="ds"><h4>页面</h4><div class="fline"><label class="fld">自动刷新间隔 <input id="s_refresh" type="number" min="3" max="300" step="1"> 秒</label><span class="dim">3 ~ 300 秒</span></div></section>
@@ -3337,7 +3360,11 @@ function pageParts(d, cur) {                            // 页面的三段：顶
   const adPrimary = (d.adaptiveConcurrency || []).filter(a => a.provider === primary.name);
   const adLabel = SNAP.CONC_MODE === 'smooth' ? '动态并发（稳态 23c）' : '动态并发（压榨）';
   const adLive = Object.entries(counts.models).filter(([m, n]) => n > 0 && registry.providersOf(m)[0] === primary.name).map(([m, n]) => `${esc(m)} 在途 <b>${n}</b>`).join('；');
-  const adOvPill = SNAP.CONC_OVERFLOW && SNAP.CONC_MODE !== 'legacy' ? `<span class="rt-pill ov">触顶兜底(${SNAP.CONC_OVERFLOW_IDLE_MIN}m)</span>` : '';
+  const adOvText = SNAP.CONC_MODE === 'legacy' ? ''
+    : (SNAP.CONC_OVERFLOW_FORCE && SNAP.CONC_OVERFLOW) ? `超额强切(${SNAP.CONC_OVERFLOW_WAIT_S}s) · 触顶兜底(${SNAP.CONC_OVERFLOW_IDLE_MIN}m)`
+    : SNAP.CONC_OVERFLOW_FORCE ? `超额强切(${SNAP.CONC_OVERFLOW_WAIT_S}s/${SNAP.CONC_OVERFLOW_IDLE_MIN}m)`
+    : SNAP.CONC_OVERFLOW ? `触顶兜底(${SNAP.CONC_OVERFLOW_IDLE_MIN}m)` : '';
+  const adOvPill = adOvText ? `<span class="rt-pill ov">${adOvText}</span>` : '';
   const adLimited = adPrimary.some(a => a.queued > 0 || a.pausedMs > 0 || a.boostPausedMs > 0 || a.limit != null);
   const adSummary = SNAP.CONC_MODE === 'legacy'
     ? `<span class="qlabel">并发限流</span><span class="rt-ad">传统换 key 退避（22e）</span>`
@@ -4390,11 +4417,13 @@ const PAGE_JS = String.raw`<script>
     for (var i = 0; i < list.length; i++) box.appendChild(makeSwRow(list[i], i));
   }
   function syncConcUi() {
-    var mode = el('s_conc_mode').value, isLeg = mode === 'legacy', ov = el('s_conc_overflow');
+    var mode = el('s_conc_mode').value, isLeg = mode === 'legacy', ov = el('s_conc_overflow'), ffb = el('s_conc_force_fb');
     el('s_conc_boost').disabled = mode !== 'adaptive';
     el('s_conc_wait').disabled = isLeg;
+    ffb.disabled = isLeg;
+    el('s_conc_ov_wait').disabled = isLeg || !ffb.checked;
     ov.disabled = isLeg;
-    el('s_conc_idle').disabled = isLeg || !ov.checked;
+    el('s_conc_idle').disabled = isLeg || !(ov.checked || ffb.checked);
   }
   function fill(s) {                                    // 设置对话框：按代理给的那一份（GET ?settings=1 的内容）填表
     set = s;
@@ -4404,6 +4433,8 @@ const PAGE_JS = String.raw`<script>
     el('s_conc_mode').value = (s.concurrent && s.concurrent.mode) || 'adaptive';
     el('s_conc_boost').value = s.concurrent && s.concurrent.boost != null ? s.concurrent.boost : 2;
     el('s_conc_wait').value = s.concurrent && s.concurrent.queueTimeoutS != null ? s.concurrent.queueTimeoutS : 90;
+    el('s_conc_force_fb').checked = !(s.concurrent && s.concurrent.overflowForceFallback === false);
+    el('s_conc_ov_wait').value = s.concurrent && s.concurrent.overflowWaitS != null ? s.concurrent.overflowWaitS : 10;
     el('s_conc_overflow').checked = !!(s.concurrent && s.concurrent.overflowFallback);
     el('s_conc_idle').value = s.concurrent && s.concurrent.overflowIdleMinutes != null ? s.concurrent.overflowIdleMinutes : 5;
     syncConcUi();
@@ -4568,7 +4599,7 @@ const PAGE_JS = String.raw`<script>
   pane.addEventListener('change', function (e) {
     var t = e.target; if (!t || !pane.querySelector('.set-page')) return;
     if (t.id === 's_free' || t.id === 's_delta' || t.id === 's_interval' || t.id === 's_proxy_models') { editFree(t); return; }
-    if (t.id === 's_conc_mode' || t.id === 's_conc_overflow') { syncConcUi(); return; }
+    if (t.id === 's_conc_mode' || t.id === 's_conc_overflow' || t.id === 's_conc_force_fb') { syncConcUi(); return; }
     if (t.classList.contains('rc-chk')) { var rSc = t.closest('.rc-sched'); if (rSc) rSc.classList.toggle('draft', !t.checked); return; }
     if (t.classList.contains('sw-mode')) { var sRow = t.closest('.sw-row'); if (sRow) syncSwRowUi(sRow); return; }
     if (t.classList.contains('sw-en')) { var sRow2 = t.closest('.sw-row'); if (sRow2) sRow2.classList.toggle('off', !t.checked); return; }
@@ -4658,7 +4689,7 @@ const PAGE_JS = String.raw`<script>
       if (!sid) { while (usedSwIds['sw-' + swSeq]) swSeq++; sid = 'sw-' + swSeq; usedSwIds[sid] = 1; }
       scheduleSwitches.push({ id: sid, enabled: wr.querySelector('.sw-en').checked, from_provider: wr.querySelector('.sw-from-p').value || '', from_models: fms, to_provider: wr.querySelector('.sw-to-p').value || '', to_model: tms, effort: wr.querySelector('.sw-effort').value || '', restrict_source: wr.querySelector('.sw-restrict').checked, windows: readWinList(wr.querySelector('.win-list')), switch_mode: wr.querySelector('.sw-mode').value || 'grace', idle_minutes: Number(wr.querySelector('.sw-idle').value || 0), max_wait_seconds: Number(wr.querySelector('.sw-wait').value || 300) });
     }
-    var body = { refreshS: Number(el('s_refresh').value), session: { force: el('s_force').checked }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value) }, policy: el('s_policy').value, resources: resources, scheduleSwitches: scheduleSwitches };
+    var body = { refreshS: Number(el('s_refresh').value), session: { force: el('s_force').checked }, pool: { pick: el('s_pick').value, holdSeconds: Number(el('s_hold').value) }, concurrent: { mode: el('s_conc_mode').value, queueTimeoutS: Number(el('s_conc_wait').value), boost: Number(el('s_conc_boost').value), overflowFallback: el('s_conc_overflow').checked, overflowIdleMinutes: Number(el('s_conc_idle').value), overflowForceFallback: el('s_conc_force_fb').checked, overflowWaitS: Number(el('s_conc_ov_wait').value) }, policy: el('s_policy').value, resources: resources, scheduleSwitches: scheduleSwitches };
     say('');
     try { routing = JSON.parse(el('s_json').value); } catch (e) { say('没有保存：路由配置不是合法的 JSON：' + e.message, 'bad'); applySetTab('adv'); el('s_json').focus(); return; }
     if (!routing || typeof routing !== 'object' || Array.isArray(routing)) { say('路由配置要是一个 JSON 对象（{ … }）', 'bad'); applySetTab('adv'); el('s_json').focus(); return; }
@@ -5111,7 +5142,7 @@ function serveHealth(req, res) {                          // 健康检查：进�
     keyPool: { file: SNAP.raw.key_pool_file || null, groupWeights: pool.GROUP_WEIGHTS, groupNotes: pool.GROUP_NOTES, keys: pool.keysOpenNow(), allowCount: pool.allow.length, pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000, sticky: SNAP.KEY_PICK === 'sticky' ? pool.holds() : {} },
     persist: persistInfo(), pid: process.pid, started: START.toISOString(),
     // 2026-12-17 起：跨模型策略、规则表、会话上限、资源预算、attempt 汇总、配置文件的热加载状态、能力注册表
-    policy: SNAP.policy, routing: routingInfo(), upstreamHealth: upstreamHealthList(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, adaptiveQueueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), adaptiveConcurrencyBoost: SNAP.CONC_BOOST, concurrentOverflowFallback: SNAP.CONC_OVERFLOW, concurrentOverflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN, limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
+    policy: SNAP.policy, routing: routingInfo(), upstreamHealth: upstreamHealthList(), sessions: { max: SNAP.SESSION_MAX, ttlMinutes: SNAP.SESSION_TTL_MS / 60000, count: sessions.size, overflow: store.overflow }, resources: { ...transport.stats(), rss: process.memoryUsage().rss }, adaptiveConcurrency: adaptive.snapshot(Date.now()), concurrentMode: SNAP.CONC_MODE, adaptiveQueueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), adaptiveConcurrencyBoost: SNAP.CONC_BOOST, concurrentOverflowFallback: SNAP.CONC_OVERFLOW, concurrentOverflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN, concurrentOverflowForceFallback: SNAP.CONC_OVERFLOW_FORCE, concurrentOverflowWaitS: SNAP.CONC_OVERFLOW_WAIT_S, limits: SNAP.limits, retry: SNAP.retry, tele: tele.view(), config: config.status() };
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
   res.end(JSON.stringify(body));
 }
@@ -5255,7 +5286,7 @@ function settingsInfo() {                                 // 设置对话框里�
         idle_minutes: 0,
         max_wait_seconds: SNAP.night.forceAfterSeconds,
       }] : []);
-  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), resources: resourcesTree(), providers: upstreams.map(d => ({ id: d.name, label: upstreamName(d.name) })), modelsByProvider: providerModelsMap(), scheduleSwitches: swView, routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
+  return { refreshS: REFRESH_S, night: nightInfo(), session: { routing: SNAP.routerOn, force: SNAP.forceOn, idleMinutes: SNAP.idleMinutes }, pool: { pick: SNAP.KEY_PICK, holdSeconds: SNAP.KEY_HOLD_MS / 1000 }, concurrent: { mode: SNAP.CONC_MODE, queueTimeoutS: Math.round(SNAP.CONC_QUEUE_TIMEOUT_MS / 1000), boost: SNAP.CONC_BOOST, overflowFallback: SNAP.CONC_OVERFLOW, overflowIdleMinutes: SNAP.CONC_OVERFLOW_IDLE_MIN, overflowForceFallback: SNAP.CONC_OVERFLOW_FORCE, overflowWaitS: SNAP.CONC_OVERFLOW_WAIT_S }, groups: groupInfo().list, groupsHtml: groupHtml(), keySchedules: keySchedulesList(), resources: resourcesTree(), providers: upstreams.map(d => ({ id: d.name, label: upstreamName(d.name) })), modelsByProvider: providerModelsMap(), scheduleSwitches: swView, routing, restartNeeded: restartNeeded(), file: path.basename(cfgPath), cli: HOT_KEYS.filter(k => hasOwn(cli, k)), policy: SNAP.policy, config: config.status() };
 }
 // New API 各分组的负载 = key 池文件（keys.json）里的 group_weights（组间分流比例）。对话框里按组填；保存时只改写文件里的这一项，key 本身不碰、也永远不会出现在接口和页面里
 function groupInfo() { return primary.pool.groupsInfo(); }   // key 池里现在有哪些组：各几把 key、组间权重（没配的按 1 算）、按权重占总流量多少。顺序同"分组负载"tab：先列配了权重的，再列其余的
@@ -5413,6 +5444,14 @@ async function saveSettingsNow(p) {
     if (p.concurrent.overflowIdleMinutes !== undefined) {
       if (!Number.isInteger(p.concurrent.overflowIdleMinutes) || p.concurrent.overflowIdleMinutes < 0 || p.concurrent.overflowIdleMinutes > 1440) throw Error('旧对话空闲阈值（concurrent.overflowIdleMinutes）要是 0 ~ 1440 之间的整数（分钟）');
       put('concurrent_overflow_idle_minutes', p.concurrent.overflowIdleMinutes);
+    }
+    if (p.concurrent.overflowForceFallback !== undefined) {
+      if (typeof p.concurrent.overflowForceFallback !== 'boolean') throw Error('超额强制切换兜底（concurrent.overflowForceFallback）要是 true 或 false');
+      put('concurrent_overflow_force_fallback', p.concurrent.overflowForceFallback);
+    }
+    if (p.concurrent.overflowWaitS !== undefined) {
+      if (!Number.isInteger(p.concurrent.overflowWaitS) || p.concurrent.overflowWaitS < 0 || p.concurrent.overflowWaitS > 600) throw Error('超额等待强切秒数（concurrent.overflowWaitS）要是 0 ~ 600 之间的整数（秒）');
+      put('concurrent_overflow_wait_s', p.concurrent.overflowWaitS);
     }
   }
   if (p.groups !== undefined) {

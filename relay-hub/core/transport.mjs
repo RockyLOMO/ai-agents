@@ -534,10 +534,44 @@ export class AdaptiveConcurrency {
   _waiterPriority(w, key = '') {
     if (typeof this.priorityOf === 'function' && w.session) {
       const p = this.priorityOf(w.session, key);
-      if (Number.isFinite(p)) return Math.max(-2, Math.min(2, Math.trunc(p)));
+      if (Number.isFinite(p)) return Math.max(-4, Math.min(4, Math.trunc(p)));
     }
     const p = Number(w.priority);
-    return Number.isFinite(p) ? Math.max(-2, Math.min(2, Math.trunc(p))) : 0;
+    return Number.isFinite(p) ? Math.max(-4, Math.min(4, Math.trunc(p))) : 0;
+  }
+  _lowerInFlightCount(key, s, myPrio) {
+    if (s.inFlight <= 0) return 0;
+    let tracked = 0, lower = 0;
+    for (const [sid, cnt] of s.sessionActive) {
+      if (!(cnt > 0)) continue;
+      tracked += cnt;
+      const p = this._waiterPriority({ session: sid, priority: 0 }, key);
+      if (p < myPrio) lower += cnt;
+    }
+    const anon = Math.max(0, s.inFlight - tracked);
+    if (anon > 0 && 0 < myPrio) lower += anon;
+    return lower;
+  }
+  _canOverflowWaiter(key, s, w, now) {
+    if (!w.overflowEnabled) return false;
+    if (now < w.overflowAt) return false;
+    const myPrio = this._waiterPriority(w, key);
+    if (myPrio >= 2) return false;   // 强制模型（优先级 >= 2）永不因超额强切
+    return this._lowerInFlightCount(key, s, myPrio) === 0;
+  }
+  _drainOverflowWaiters(key, s, now) {
+    if (!s.queue.length) return;
+    for (let i = s.queue.length - 1; i >= 0; i--) {
+      const w = s.queue[i];
+      if (!this._canOverflowWaiter(key, s, w, now)) continue;
+      s.queue.splice(i, 1);
+      w.overflow(now);
+    }
+    if (s.queue.length === 0) {
+      if (s.resumeTimer) { clearTimeout(s.resumeTimer); s.resumeTimer = null; s.pauseUntil = 0; }
+      this._clearProbeTimer(s);
+      this._clearBoostTimer(s);
+    }
   }
   isEngaged(key) { const s = this.gates.get(key); return !!(s && s.limit < Infinity); }
   inFlightOf(key) { const s = this.gates.get(key); return s ? s.inFlight : 0; }
@@ -770,6 +804,7 @@ export class AdaptiveConcurrency {
         waiter.enter(false, true, now);
       }
     }
+    this._drainOverflowWaiters(key, s, now);
     if (s.queue.length > 0) {
       if (this.boost > 0 && s.limit < Infinity) {
         this._clearProbeTimer(s);
@@ -785,9 +820,10 @@ export class AdaptiveConcurrency {
   _cleanup(key, s) {
     if (s.limit === Infinity && s.inFlight === 0 && s.queue.length === 0 && !s.resumeTimer && !s.probeTimer && !s.boostResumeTimer) this.gates.delete(key);
   }
-  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', priority = 0, retryAfterS = 5, allowBoost = true, bodyBytes = 0, getBytes = null } = {}) {
+  acquire(key, signal, { maxQueued = 128, timeoutMs = 120000, priorityT0 = 0, session = '', priority = 0, retryAfterS = 5, allowBoost = true, bodyBytes = 0, getBytes = null, overflowWaitMs = null } = {}) {
     const now = this.now(), s = this._getOrCreate(key);
     this._maybeDisengage(key, s, now);
+    if (s.queue.length > 0 && now >= s.pauseUntil) this._drain(key, s, now);
     if (s.limit === Infinity || (s.inFlight < s.limit && now >= s.pauseUntil)) {
       s.inFlight++;
       this._incSession(s, session);
@@ -812,6 +848,11 @@ export class AdaptiveConcurrency {
       if (s.inFlight > s.peakInFlight) s.peakInFlight = s.inFlight;
       return Promise.resolve({ waitedMs: 0, queued: false, probedUp: true, boosted: false, enteredAt: now });
     }
+    const overflowEnabled = Number.isFinite(overflowWaitMs) && overflowWaitMs >= 0;
+    if (overflowEnabled && overflowWaitMs === 0 && myPrio < 2 && this._lowerInFlightCount(key, s, myPrio) === 0) {
+      this._cleanup(key, s);
+      return Promise.resolve({ waitedMs: 0, queued: false, probedUp: false, boosted: false, overflowed: true, enteredAt: now });
+    }
     if (signal?.aborted) { this._cleanup(key, s); return Promise.reject(new TransportError('aborted', 'client aborted while queued')); }
     if (timeoutMs <= 0) { this._cleanup(key, s); return Promise.reject(new TransportError('adaptive-budget', 'retry budget exhausted before adaptive queue')); }
     if (maxQueued && s.queue.length >= maxQueued) { this._cleanup(key, s); return Promise.reject(new TransportError('queue-full', 'adaptive model queue is full', { retryAfter: 2 })); }
@@ -821,8 +862,8 @@ export class AdaptiveConcurrency {
     const safeRetryAfter = Math.max(1, Math.min(30, Math.round(retryAfterS || 5)));
     s.totalQueued++;
     return new Promise((resolve, reject) => {
-      let settled = false, timer = null;
-      const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', waiter.cancel); fn(v); };
+      let settled = false, timer = null, overflowTimer = null;
+      const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(overflowTimer); signal?.removeEventListener('abort', waiter.cancel); fn(v); };
       const removeWaiter = () => {
         const idx = s.queue.indexOf(waiter);
         if (idx < 0) return false;
@@ -842,6 +883,9 @@ export class AdaptiveConcurrency {
         allowBoost: !!allowBoost,
         bodyBytes: Number(bodyBytes) > 0 ? Number(bodyBytes) : 0,
         getBytes: typeof getBytes === 'function' ? getBytes : null,
+        overflowEnabled,
+        overflowAt: overflowEnabled ? now + overflowWaitMs : Infinity,
+        overflow: (at = this.now()) => done(resolve, { waitedMs: Math.max(0, at - enqueuedAt), queued: true, probedUp: false, boosted: false, overflowed: true, enteredAt: at }),
         enter: (probedUp, boosted = false, enteredAt = this.now()) => done(resolve, { waitedMs: Math.max(0, enteredAt - enqueuedAt), queued: true, probedUp: !!probedUp, boosted: !!boosted, enteredAt }),
         cancel: () => { if (removeWaiter()) done(reject, new TransportError('aborted', 'client aborted while queued')); },
       };
@@ -858,6 +902,18 @@ export class AdaptiveConcurrency {
         }
       }, timeoutMs);
       timer.unref?.();
+      const scheduleOverflowTimer = delayMs => {
+        clearTimeout(overflowTimer);
+        overflowTimer = setTimeout(() => {
+          overflowTimer = null;
+          if (settled) return;
+          const t = this.now();
+          if (t < waiter.overflowAt) { scheduleOverflowTimer(Math.max(1, waiter.overflowAt - t)); return; }
+          if (this._canOverflowWaiter(key, s, waiter, t) && removeWaiter()) waiter.overflow(t);
+        }, Math.max(0, delayMs));
+        overflowTimer.unref?.();
+      };
+      if (overflowEnabled && overflowWaitMs <= timeoutMs) scheduleOverflowTimer(overflowWaitMs);
       if (signal?.aborted) waiter.cancel();
     });
   }
@@ -921,6 +977,7 @@ export class AdaptiveConcurrency {
     const now = this.now();
     s.inFlight = Math.max(0, s.inFlight - 1);
     this._decSession(s, session);
+    if (s.inFlight === 0) s.sessionActive.clear();
     if (confirmed) {
       s.confirmed = Math.max(0, s.confirmed - 1);
       if (session && durationMs > 0) this._recordSessionBusy(s, session, durationMs, now);
@@ -935,6 +992,7 @@ export class AdaptiveConcurrency {
     const now = this.now();
     s.inFlight = Math.max(0, s.inFlight - 1);
     this._decSession(s, session);
+    if (s.inFlight === 0) s.sessionActive.clear();
     const otherInFlight = s.inFlight;
     if (engage) {
       const wasProbing = s.probingUp || !!probedUp;
