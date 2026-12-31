@@ -183,7 +183,7 @@ try {
   a8b.req.end(msg()); await a8b.done;
   ok(a8a.status === 413 && FULL413.test(a8a.text()) && a8b.status === 200 && hits.length - n8 === 1 && hits.at(-1).bytes === Buffer.byteLength(msg()), 'A8 同一条 keep-alive 连接：前一个超限（413，客户端把剩下的也发完了）之后，后一个正常请求照常到达代理、照常转发（200）');
   agentA.destroy();
-  const files = fs.readdirSync(sb.dir).filter(f => !/^(proxy\.mjs|proxy\.log|relay-proxy\.config\.json|main\.json|core)$/.test(f));
+  const files = fs.readdirSync(sb.dir).filter(f => !/^(proxy\.mjs|proxy\.log|relay-proxy\.config\.json|main\.json|core|data)$/.test(f));   // data/ = 2026-12-29a 起 chat SQLite 目录，不是请求体临时文件
   const after7 = await untilSettled();
   eq(files, [], 'A7 整个过程代理没有写任何临时文件（请求体只放内存）');
   const after9 = await waitUntil(async () => { const r = await H(); return r.rejected.drainStall === 1 && settled(r) && r; }, { timeoutMs: 4000 });
@@ -697,6 +697,62 @@ try {
     eq([[...new Set(rows.slice(0, 6).map(r => r[3]))], rows[6][3]], [['keep-alive'], 'keep-alive'], 'H03b 请求体没收完就应答：Connection: close 的连接，应答也是 keep-alive 的（入口的 lingerClose）；本来就是 keep-alive 的照旧');
     const end = await untilSettled();
     eq([hits.length, end.rejected.budget, settled(end), await overloadLines(mark)], [12, 0, true, 0], 'H03c 上游只收到这 12 个请求（每个一次，没有重试）；没有多出 Buffer 拒绝、没有"过载"日志；结束后并发槽 / 队列 / Buffer 归零');
+  }
+  // ================= L 上游 /v1/messages 的 413 → 400 prompt is too long 触发客户端自动压缩（2027-01-01a） =================
+  // 与 A 段区分开：A 段是代理自己因 max_request_bytes 回 413（仍回 413 request_too_large 不变）；本段是上游回 413（如公司 new-api 前 Istio/Envoy 10 MiB 网关限制）。
+  // Claude Code 实测（2.1.251 黑盒）：只有 400 + invalid_request_error + 精确 "prompt is too long: N tokens > M maximum" 会触发 Reactive Compact 压缩后自动重发。
+  console.log('=== L 上游 413 转自动压缩 ===');
+  const L = name => !process.env.RELAY_L_CASES || process.env.RELAY_L_CASES.split(',').includes(name);
+  const PT_RE = /^prompt is too long: \d+ tokens > \d+ maximum$/;
+  if (L('L1')) {
+    await boot({});
+    Object.assign(mode, { reply: 'err', status: 413, body: 'Payload Too Large', ct: 'text/plain' });
+    const b = msg('kimi-k3.2-flash'), x = open({ 'content-length': String(Buffer.byteLength(b)) });
+    x.req.end(b); await x.done;
+    const end = await untilSettled(), r = (await recent())[0];
+    let j = {}; try { j = JSON.parse(x.text()); } catch {}
+    eq([x.status, x.err, /json/.test(String(x.headers['content-type'] || '')), x.headers['x-relay-proxy-upstream-status'], j.error?.type, j.error?.message],
+      [400, '', true, '413', 'invalid_request_error', 'prompt is too long: 1048577 tokens > 1048576 maximum'], 'L1 上游对 kimi-k3.2-flash 回 413 Payload Too Large → 代理回 400 invalid_request_error，message 精确为 prompt is too long: 1048577 tokens > 1048576 maximum');
+    ok(PT_RE.test(j.error?.message || '') && x.headers['x-relay-proxy'] && hits.length === 1, 'L1b message 满足 Claude Code 全匹配正则；只打上游 1 次（不换 key、不跨模型兜底、不盲目重发同样大的请求体）');
+    eq([r?.status, r?.switches, /上游413/.test(r?.reason || ''), /Payload Too Large/.test(r?.err || '') && /413/.test(r?.err || '')], [400, 0, true, true], 'L1c 看板最近记录：status=400、switches=0、说明含「上游413」来源、报错弹窗写明上游 413 Payload Too Large 与转换原因');
+    eq([end.inFlight, end.queued, end.buffered, end.endpoints.every(e => e.inFlight === 0 && e.queued === 0), (await activeEmpty()).every(n => n === 0)], [0, 0, 0, true, true], 'L1d 结束后并发槽 / 队列 / Buffer / active 全部归零');
+  }
+  if (L('L2')) {
+    await boot({});
+    const gzErr = zlib.gzipSync(Buffer.from(JSON.stringify({ error: { message: 'Payload Too Large' } })));
+    Object.assign(mode, { reply: 'err', status: 413, body: gzErr, ct: 'application/json', gzip: true });
+    const b = msg('glm-5.3-flash'), x = open({ 'content-length': String(Buffer.byteLength(b)) });
+    x.req.end(b); await x.done;
+    const end = await untilSettled();
+    let j = {}; try { j = JSON.parse(x.text()); } catch {}
+    eq([x.status, j.error?.message, hits.length, settled(end)], [400, 'prompt is too long: 1000001 tokens > 1000000 maximum', 1, true], 'L2 上游回 gzip 压缩的错误体 413 也能解开识别；窗口取本次目标模型（glm-5.3-flash = 1000000）→ N=1000001 / M=1000000');
+  }
+  if (L('L3')) {
+    await boot({});
+    Object.assign(mode, { reply: 'early', status: 413, body: 'Payload Too Large', split: 0 });
+    const body = bigOf(8), x = open({ 'content-length': String(body.length), 'user-agent': UA });
+    x.req.write(body.subarray(0, FIRST));                   // 只发 256 KiB，上游早回 413（边收边发场景，gz 未到 10 MiB 也可能因入口策略回 413）
+    await x.done;
+    x.req.write(body.subarray(FIRST)); x.req.end();          // 把剩下的上传发完（代理只排空、不记账）
+    await Promise.race([once(x.req, 'finish'), delay(8000)]);
+    const end = await untilSettled();
+    let j = {}; try { j = JSON.parse(x.text()); } catch {}
+    eq([x.status, x.err, x.headers.connection, PT_RE.test(j.error?.message || ''), hits.length, end.rejected.budget, settled(end), end.endpoints.every(e => e.inFlight === 0 && e.queued === 0), (await activeEmpty()).every(n => n === 0)],
+      [400, '', 'keep-alive', true, 1, 0, true, true, true], 'L3 客户端还在上传时上游早回 413：完整拿到 400 触发压缩 JSON（不丢包不复位）、Connection: close 改 keep-alive、剩余上传只排空不占预算、资源归零');
+  }
+  if (L('L4')) {
+    await boot({});
+    Object.assign(mode, { reply: 'err', status: 413, body: 'Payload Too Large', ct: 'text/plain' });
+    const cb = JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'hi' }] });
+    const c1 = open({ 'content-length': String(Buffer.byteLength(cb)) }, '/v1/messages/count_tokens?beta=true');
+    c1.req.end(cb); await c1.done;
+    eq([c1.status, c1.text(), hits.length], [413, 'Payload Too Large', 1], 'L4a 非 /v1/messages（count_tokens）上游 413 不转换，原样透传 413 与原文');
+    Object.assign(mode, { reply: 'err', status: 400, body: '{"error":{"type":"invalid_request_error","message":"bad param"}}', ct: 'application/json' });
+    const mb = msg('glm-5.4'), c2 = open({ 'content-length': String(Buffer.byteLength(mb)) });
+    c2.req.end(mb); await c2.done;
+    eq([c2.status, c2.text(), hits.length], [400, '{"error":{"type":"invalid_request_error","message":"bad param"}}', 2], 'L4b 上游普通 400（非 413）原样透传，不误改写成 prompt is too long');
+    mode.reply = 'ok';
+    eq([(await call(relay, { model: 'glm-5.4', messages: FRESH })).status, settled(await untilSettled())], [200, true], 'L4c 之后正常请求照常 200，槽位全部可用');
   }
   await testFreeResources(eq);
   // ================= 19b C-03 / C-04 / C-05 资源与撤权回归 =================

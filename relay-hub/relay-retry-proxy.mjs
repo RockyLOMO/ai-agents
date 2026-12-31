@@ -286,6 +286,10 @@
 //      持续成功满 20s 且 ≥ max(2, limit) 小步上探（<12 加 1，≥12 加 2），仅真并发 2xx（confirmed > prevLimit）算确认；连续 5 分钟无限流或探至 32 确认后自动解除；
 //      在途归零且队列非空时启用共享 pauseUntil 退避门控（防 0ms 乒乓）。② 并发限流临时换 key 改为非 sticky 的 KeyPool.pickAlternate()（最多 1 次，且不再改写 sticky hold 或刷“不可用了”日志），
 //      配合 3s 共享软繁忙提示 rgBusyUntil 优先避开刚限流的中转分组。③ 修复 403-concurrent 在 sends === maxAttempts 时仍白睡退避再报 429 的 bug。④ 健康检查/看板透出 adaptiveConcurrency，POST ?reset=1 一并清空。
+// 2027-01-01a（上游 /v1/messages 的 413 → 400 prompt is too long 触发客户端自动压缩）：公司 new-api 前 Istio/Envoy 网关限制请求体线上字节 ≤ 10 MiB（relay-hub 默认 gzip 压缩后按压缩字节计），
+// 超限回 413 纯文本 Payload Too Large；Claude Code 收到 413 只显示 Request too large 不自动压缩。现在非免费池的 /v1/messages 上游 413 由 provider-adapter.promptTooLongFor413 生成
+// 400 + invalid_request_error + 精确 message（N = 模型 context_window + 1，未知窗口回退 200000），CC 实测会走 Reactive Compact 压缩后自动重发且自带防循环；上游只打 1 次、不换 key 不换模型；
+// 代理自己的 max_request_bytes 413、count_tokens 的 413、普通 400 均保持原契约不变。响应头 x-relay-proxy-upstream-status: 413 / x-relay-proxy-rewrite: 413-to-prompt-too-long，看板 reason/err 写明来源。
 // 2026-12-22e（纯展示：模型名右边显示思考级别）：「调用」tab 每条记录的模型名右边加一个小标签显示这次请求的思考级别（会话强制的用强制的值并高亮，没强制的读客户端 output_config.effort）；
 // 「会话」tab 模型名右边也显示（优先当前强制思考，否则最近一次请求的思考级别）。只在请求结束时用 Buffer.lastIndexOf 读一次，不在热路径解析整份 JSON。不改路由 / 重试 / 选 key。
 // 2026-12-24d（Claude CLI Session ID 展示 + 会话并发优先级 + 强制模型加入 go-free）：① 展示原始 x-claude-code-session-id（前 8 位，悬停全量、点击复制完整 36 位 UUID），保留内部 12 位摘要兼容历史会话/备注/强制/接口；② 「会话」tab 增加「优先级」列（优先 > 普通 > 低优），POST ?priority=1 落盘并即时作用于动态并发排队（含超发槽）；③ go_free.enabled 时「强制模型」加入 OpenCode 逻辑模型 go-free。
@@ -324,7 +328,7 @@ import { ProviderRouter } from './core/provider-router.mjs';
 import { KeyPool, NO_KEY, coolUntil, safeGroupName, pairKey } from './core/key-pool.mjs';
 import { SessionStore, noteText } from './core/session-store.mjs';
 import { Transport, AdaptiveConcurrency, StreamBody, TransportError, CLIENT_ABORTED, NET_RETRYABLE, ERR_MAX, makeEndpoint } from './core/transport.mjs';
-import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest, classifyError, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
+import { MODEL_HEAD, bodyModel, swapModel, applyEffort, bodyEffort, parseRequest, classifyError, promptTooLongFor413, classifyGoFailure, parseRetryAfterMs, quotaMsg, logError, makeRedactor, UsageTracker, normalizeUsage, sseDecoder, streamOutcome, getAdapter, RE } from './core/provider-adapter.mjs';
 import { Telemetry, STATE_V, OTHER, useZone } from './core/telemetry.mjs';
 import { isFreeAlias, GO_CHAT_ALIAS } from './core/config-store.mjs';
 import { isRetiredModel, usesGoProxy, GoFreePool, GO_FREE_ALIAS, GO_PROVIDER, isTrustedGoBaseUrl, extractCatalogEfforts, parseCatalog, CATALOG_MAX_BYTES } from './core/go-free-pool.mjs';
@@ -338,7 +342,7 @@ import { createModelCaller } from './core/chat-upstream.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2026-12-29a';
+const BUILD = '2027-01-01a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -2285,7 +2289,7 @@ async function handle(clientReq, clientRes, rawBody) {
       const status = res.statusCode, at = Date.now();
       const needBody = isGoUnit
         ? (status >= 400 && status !== 200) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415))
-        : (status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415)));
+        : (status === 403 || (status === 401 && pooled) || (status === 503 && fbOn) || (status === 429 && fbOn) || (isMsg && status === 413) || (req.streamed && (status === 400 || status === 411 || status === 415)) || (req.gzipped && (status === 400 || status === 415)));
       const confirmFreeSuccess = () => {
         if (count) return;                                  // T-06：计数成功绝不写生成健康、排名、冷却、工作区成功或逻辑池统计
         if (!isFlash) goFreePool?.recordSample(model, key, true, Math.max(0, (tr.headAt || Date.now()) - sentAt), 0, { token: attemptToken, coolGen: attemptCoolGen });
@@ -2415,6 +2419,17 @@ async function handle(clientReq, clientRes, rawBody) {
         if (goFreeSegmentMeta) { goFreeSegmentMeta.nonRateTerminal = true; goFreeSegmentMeta.allModelTransientOr429 = false; }
         settleFreeSegment('blocked');
         return passError(clientRes, lastErr, tr);
+      }
+      if (status === 413 && isMsg) {                    // 2027-01-01a：上游回 413（中转网关请求体超限，换 key / 换同入口模型都没用）→ 改回 400 prompt is too long 触发 Claude Code 自动压缩后用压缩会话重发；只针对 /v1/messages，count_tokens 与其他状态照旧
+        finish();                                       // releaseEndpoint 上面读完错误体已调用（内部幂等），这里把 modelSlot 一并释放；客户端还没传完的上传由 replyJson 的 dropUpload / lingerClose 排空且不记账
+        if (!tr.headAt) tr.headAt = at;
+        tr.endAt = Date.now(); tr.outcome = '';
+        tr.reason = '上游413→转超限自动压缩';
+        const upErr = quotaMsg(errText, redact);
+        tr.errMsg = `上游回 HTTP 413（${upErr}）；本次请求体约 ${(tr.bytes / 1048576).toFixed(2)} MiB、压缩后 ${tr.gzBytes ? (tr.gzBytes / 1048576).toFixed(2) + ' MiB' : '未统计'} 超上游网关体积上限。已改写为 400 prompt is too long 触发客户端自动压缩重试；若压缩后仍超限客户端会停止并报错（本行 status=400 是代理改写，非压缩后重试失败）`.slice(0, 600);
+        const p = promptTooLongFor413(tr.caps);
+        log(`413→400触发压缩 ${clientReq.method} ${clientReq.url} ${Date.now() - tr.t0}ms${tag()}${perfTag(tr)} err=「${logError(errText, redact)}」 → ${p.body.error.message}`);
+        return replyJson(clientRes, p.status, p.body, { 'x-relay-proxy-upstream-status': '413', 'x-relay-proxy-rewrite': '413-to-prompt-too-long' });
       }
       pool.rememberError(model, status, res.headers, dec.body);
       const f = classifyError({ status, body: errText, pooled, primary: dest === primary, fbOn, patterns: { KEY: snap.KEY_PATTERN, FB: snap.FB_PATTERN }, now: at, cooldownMs: snap.FB_COOLDOWN_MS, coolUntil: b => coolUntil(b, at, snap.FB_COOLDOWN_MS) });

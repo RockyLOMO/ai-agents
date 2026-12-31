@@ -2,7 +2,7 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板 + 对话服务。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、健康检查 `/__relay_proxy_health` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容；看板页面路径自 `2026-12-29a` 起改为 `/__dashboard`（原 `/__relay_proxy_recent` 退役、本地回 404）。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2026-12-29a`，线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2027-01-01a`，线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
@@ -16,7 +16,24 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
 
-## 2026-12-29a 对话能力 `/api/llm/**` 迁入 relay-hub + 看板网址改为 `/__dashboard`（本地完成，待批准发布）
+## 2027-01-01a 上游 `/v1/messages` 413 → 400 `prompt is too long` 触发客户端自动压缩（本地完成，待批准发布）
+
+- **背景与根因（2027-01-01 线上实测定位）**：公司中转 `https://new-api.gaojihealth.cn` 前面的 **Istio/Envoy 网关限制 HTTP 线上请求体 ≤ 10 MiB（10,485,760 字节）**，超了在到达 new-api 鉴权之前直接回 **HTTP 413**（`Server: istio-envoy`），响应体是纯文本 `Payload Too Large`。relay-hub 默认对 ≥2 KB JSON 开 gzip（`upstream_gzip_level=6`），所以看板「请求大小」列 **gzip 后（→ 后面的数）超过 10240 KB** 就会触发；实测成功的最大 gz 为 10239 KB，最小失败的 gz 为 10247 KB。该限制与 key / 分组无关（所有池 key 和组都命中），因此换 key、换同入口的兜底模型、原体重试全都无效。Claude Code 原生收到 413 只显示 `Request too large (max 32MB)...` 并结束本轮，**不会自动压缩**。
+- **为什么不是 `type: request_too_large` 或 `prompt is too long` 随便写（Claude Code 2.1.251 黑盒实测）**：
+  - HTTP 413（无论 `error.type` / `message` 是什么）→ CC 只按 413 提示手动 compact，不自动压缩；
+  - `type: 'request_too_large'` 或 message 带 `request_too_large:` 前缀 → 不触发压缩（400 只把**同一请求体原样重试 1 次**，超 10 MiB 的体重试还是 413）；
+  - **唯一稳定触发 Reactive Compact 的格式**：HTTP **400** + `error.type = 'invalid_request_error'` + `error.message` 精确为 `prompt is too long: <N> tokens > <M> maximum`（匹配 CC 的 `^prompt is too long: \d+ tokens > \d+ maximum$`）。CC 收到后自动调摘要压缩、再用压缩后的会话重发；若压缩后仍超限，CC **只压一次**即收口报错（`Prompt is too long · compacted as far as it can go, but the request is still over the … context limit`），不会死循环。
+- **契约（`handle` 内非免费池分支，2027-01-01a 起）**：
+  - **触发范围**：仅 `POST /v1/messages`（`isMsg`）且**上游返回的 HTTP 413**（普通非免费池链路 `!isGoUnit && !isFlash`，池 key 或客户端自带 key 均包含）。普通非流式/流式 413 都读有界错误体（≤64 KiB `ERR_MAX`）后改写。
+  - **不改写的（保持原契约）**：relay-hub 自己因 `max_request_bytes`（默认 64 MiB）回的本地 **413**（仍 `request_too_large`）；`/v1/messages/count_tokens` 与非 Anthropic 路径的 413（仍原样透传）；go-free 免费池分支自身的 413 处理（走原有 `classifyGoFailure`）；普通上游 400 等其他错误照旧透传。
+  - **返回给客户端的应答**：HTTP `400`、`content-type: application/json; charset=utf-8`，正文 `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: <M+1> tokens > <M> maximum"}}`（`M` = 本次目标模型 `caps.context_window` 已知正整数，否则回退 `200000`），额外响应头 `x-relay-proxy-upstream-status: 413`、`x-relay-proxy-rewrite: 413-to-prompt-too-long`（以及常规的 `x-relay-proxy: <BUILD>`）。
+  - **资源与上传边界**：上游只收到这 **1 次**请求，不换 key、不跨模型兜底、不冷却 key、不记额度限制、不确认会话绑定。端点并发槽在读完错误体时已放，`modelSlot` 在转换分支 `finish()` 幂等放掉；客户端若还没传完请求体，走 `replyJson` 的 `dropUpload` + `lingerClose`（剩余上传只排空不记账，`Connection: close` 改成 `keep-alive` 防 RST 丢应答）。
+  - **看板与日志**：最近记录里该条 `status = 400`（代理实际回给客户端的状态），`reason` = `上游413→转超限自动压缩`，点开报错弹窗能看到 `上游回 HTTP 413（Payload Too Large）…已改写为 400…` 的完整说明与当时请求体 / gzip 大小；紧接着客户端自动压缩后重发的新记录会是 `正常`（200）。代理日志输出 `413→400触发压缩 … → prompt is too long: …`。
+  - **对 `/api/llm/**` 回环调用的连带收益**：chat 回环（`chat-upstream.mjs` `isContextLimit`）认 message 里的 `prompt is too long` → 归 `CONTEXT_LIMIT`，`ChatService` 自动按 ×0.8 缩小上下文预算在同一模型重试一次（原本 413 直接失败）。
+- **能力目录（纯函数）**：`core/provider-adapter.mjs` 的 `promptTooLongFor413(caps = null)` → `{ status: 400, body }`。零依赖纯函数，不读全局配置；`caps.context_window` 非正数 / 非数字 / `'unknown'` 回退 `200000`。扩展或调整阈值口径只改这一处，入口 `handle` 只负责触发条件与资源回收。
+- **测试**：`test_routing_core.mjs` `G8g` + `G13a–G13d`（纯函数与 `classifyError` 边界）、`test_resources.mjs` `L1–L4`（端到端转换、gzip 错误体、模型窗口取值、客户端未传完上传的早 413、非 `/v1/messages` 与普通 400 不转换、槽位/Buffer 归零）；另用真实 Claude Code 2.1.251 经 relay-hub `2027-01-01a` 做了两轮全链路实测（恢复成功 + 持续 413 防死循环）。明细见 `.ai-agents/relay-hub/测试套件.md` 顶部。
+
+
 
 - **起因**：原来链路是 `xiaowang → xiaofan-home-hub → relay-hub`，chat 会话存储、上下文预算、滚动摘要压缩（V1）和关键词历史召回（V2）都在 Java hub 里。现改为把这套 chat 能力整体迁到 `relay-hub`（Node 24 原生 ESM、`node:sqlite`、零第三方依赖），`xiaowang` 和 `xiaofan-home-hub` 都直接调 `relay-hub`。
 - **调用链变化**：
@@ -554,7 +571,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 - `key_pick` 默认 `session-sticky`：一个会话（× 模型 × provider）盯住第一次用到的那把 key；被限流 / 熔断后换下一把并记住；旧写法的 `random` 已停用——按 `session-sticky` 处理并在日志提示一次（配置里去掉这一项就不再提示），`sticky`（组盯住一个 key 用满 `key_hold_seconds`）保留 —— 2026-12-22a 起 `sticky` 下不认会话绑定，带会话的请求到点照换（见上面 22a 一节）。key 有稳定 ID（下标变了、热加载了仍然认得同一把），热加载保留仍存在的 key 的冷却；`POST ?reset=1` 才清熔断（热加载不再顺带清）。半开探测同一时刻只放一个。
 - 会话路由状态和"最近记录"脱钩：`session_max`（默认 100，`2026-12-22b` 起，此前 10000）、`session_ttl_minutes`（默认 4320）；`recent_page_count` 只管看板和最近记录条数。被强制的会话不被上限淘汰。
 - 内部重试统一预算：`max_attempts`（默认 12）、`retry_budget_ms`（默认 120000，从第一次尝试算起）、`retry_jitter`（默认 0，0 ~ 0.5）；SSE 已经输出后不再重放；所有槽位 / 缓冲在 finally 里释放。所有候选都在熔断时不再"强制试最后一级"。
-- 资源上限：`max_request_bytes`（默认 64 MiB，超了 413）、`max_buffered_bytes`（默认 512 MiB，全局留住的请求体 / 改写副本 / gzip 副本）、`max_queued`（默认 128，每上游队列）、`queue_timeout_ms`（默认 120000）、`upload_idle_timeout_ms`（默认 120000，只管上传阶段，不管 SSE）；超时 / 满队列 / 预算不足回 503 + `Retry-After`、上传不动的回 408；错误响应缓冲 64 KiB 封顶，不缓存整份请求体做错误回放。16h 的 `Connection: close` 丢 413 的问题已改：先 `drainRest` 丢掉剩余上传、连接保持可用。
+- 资源上限：`max_request_bytes`（默认 64 MiB，超了由代理本地回 413 `request_too_large`）、`max_buffered_bytes`（默认 512 MiB，全局留住的请求体 / 改写副本 / gzip 副本）、`max_queued`（默认 128，每上游队列）、`queue_timeout_ms`（默认 120000）、`upload_idle_timeout_ms`（默认 120000，只管上传阶段，不管 SSE）；超时 / 满队列 / 预算不足回 503 + `Retry-After`、上传不动的回 408；错误响应缓冲 64 KiB 封顶，不缓存整份请求体做错误回放。16h 的 `Connection: close` 丢 413 的问题已改：先 `drainRest` 丢掉剩余上传、连接保持可用。**上游返回的 `/v1/messages` 413 与本地 413 不同**：自 `2027-01-01a` 起改回 `400 prompt is too long` 触发客户端自动压缩（见顶部 `2027-01-01a` 一节）。
 
 **管理端点（health / recent / settings / force / note / save / reset）**
 

@@ -259,6 +259,18 @@ export function classifyError(o) {
   }
   return r;                                                // 其余（真鉴权 403、非额度 429、400、别的 5xx…）原样交回客户端
 }
+// 上游 413（如中转入口网关 Istio/Envoy 默认 10 MiB 请求体上限，正文常是纯文本 "Payload Too Large"）→ 触发客户端自动压缩的错误应答。
+// 2027-01-01 用本机 Claude Code 2.1.251 黑盒实测：
+//   · HTTP 413 原样交回（不论 type/message）→ CC 显示 "Request too large (max 32MB)…" 直接结束，不自动压缩；
+//   · type = 'request_too_large'（400 或带 request_too_large 前缀）→ 不触发压缩（只原体重试 1 次，同样大的请求体还会再撞 413）；
+//   · 只有 HTTP 400 + type='invalid_request_error' + message 精确匹配 ^prompt is too long: \d+ tokens > \d+ maximum$ 才走 Reactive Compact：
+//     CC 先调摘要压缩、再用压缩后的会话自动重发；若压完仍超限，CC 自身只再试这一轮就收口报错（不会死循环）。
+// M 取本次目标模型的已知 context_window（未知回退 200000），N 取 M + 1（刚好超限即可触发压缩；N 虚高过大反而误导 CC 判断压缩收益）。
+// 本代理的 /api/llm 回环（chat-upstream.mjs isContextLimit）也认 message 里的 "prompt is too long" → 归 CONTEXT_LIMIT 缩预算重试一次，行为同样受益。
+export function promptTooLongFor413(caps = null) {
+  const cw = caps && caps.context_window, limit = Number.isFinite(cw) && cw > 0 ? Math.floor(cw) : 200000;
+  return { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${limit + 1} tokens > ${limit} maximum` } } };
+}
 // 从上游错误响应体里提取可读报错原文，限长并脱敏
 export function quotaMsg(body, redactor = redactDefault) {
   let s = '';

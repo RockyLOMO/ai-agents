@@ -1,0 +1,105 @@
+{
+ "build": "2027-01-01a",
+ "files": [
+  {
+   "file": "relay-retry-proxy.mjs",
+   "bytes": 547657,
+   "sha256": "9ADB63063FEBDA8C48B18417E6C56BCA6E2C540BD7415AC9A256D5CC11A68F67"
+  },
+  {
+   "file": "core/chat-compactor.mjs",
+   "bytes": 12737,
+   "sha256": "171D131447ADE269A59FAB10A68C476F5F80FBAC6BBD63171FC84ABEB75B46BC"
+  },
+  {
+   "file": "core/chat-config.mjs",
+   "bytes": 13259,
+   "sha256": "B544B531E140F7C00AB881D8A7754DDA5B6471E3058958B06A428B1FB5D967C0"
+  },
+  {
+   "file": "core/chat-context.mjs",
+   "bytes": 17098,
+   "sha256": "88C7E4958D29AA432625197B189B19DE98E286338C4FBFB745C57A2EB7CE071E"
+  },
+  {
+   "file": "core/chat-http.mjs",
+   "bytes": 9131,
+   "sha256": "D97606CB378CE2993D8E4319FFE2491FCBFD06B5FCF4416379A5B1A1850983FC"
+  },
+  {
+   "file": "core/chat-recall.mjs",
+   "bytes": 22613,
+   "sha256": "670309E18EC2D1561EE3929FEC25561BA808E1CC87B2CE2D3D254D83E6021F23"
+  },
+  {
+   "file": "core/chat-service.mjs",
+   "bytes": 22215,
+   "sha256": "B271BB691A19F18FB00EB72B555D61DA230DEE57A5569BEBB35A4704B0764439"
+  },
+  {
+   "file": "core/chat-store.mjs",
+   "bytes": 20122,
+   "sha256": "F2FDC420207121D72C7950F91461E59B9BAD056534ED4D0FFA4B751BC4A3A42C"
+  },
+  {
+   "file": "core/chat-summary.mjs",
+   "bytes": 8788,
+   "sha256": "9A2620F9A7D1CE6F5232EA32830D9191FCA7E99CBF07EA44BEBDBB142B5230B4"
+  },
+  {
+   "file": "core/chat-tokens.mjs",
+   "bytes": 7057,
+   "sha256": "E620F1211587E79BA340A3F6C23A8EAEC719801AFF34875D95F9657E342EFC42"
+  },
+  {
+   "file": "core/chat-upstream.mjs",
+   "bytes": 16951,
+   "sha256": "4AB0CED854FB95AD78168D6AEE45C6918427BED9B1C68FFA56FD9ECD2986A30D"
+  },
+  {
+   "file": "core/config-store.mjs",
+   "bytes": 43476,
+   "sha256": "C576999718C206488923DA42938CCA0C11EE39123376398B3DC102C9D3436639"
+  },
+  {
+   "file": "core/go-free-pool.mjs",
+   "bytes": 134346,
+   "sha256": "20C0C5FC216452D453255FA40A632F42A05DC6836CC5E66085CD62AF95627F4E"
+  },
+  {
+   "file": "core/key-pool.mjs",
+   "bytes": 34930,
+   "sha256": "754535AD24C45D1F716B44553287BDA000A3986F45CF703F11C9FED528466CBC"
+  },
+  {
+   "file": "core/model-router.mjs",
+   "bytes": 82389,
+   "sha256": "23F6D6FD9F5F77824987048AAB369F0BCACF08544A4715E2C508564FA8B59214"
+  },
+  {
+   "file": "core/provider-adapter.mjs",
+   "bytes": 30321,
+   "sha256": "865FB4AAACFEFE1DC372AF78869475A4F6C91FD88EE0A7C6B82DA0E3D76239DD"
+  },
+  {
+   "file": "core/provider-router.mjs",
+   "bytes": 5976,
+   "sha256": "AC30D613B89EE4EAE0B6D8463AE1BA1C2813816EBD434D138CE069C5A67A638C"
+  },
+  {
+   "file": "core/session-store.mjs",
+   "bytes": 13365,
+   "sha256": "0DF856693C8564B93D44CB15A76457E0EA2A253B2B7699DD3B608C8B64944A07"
+  },
+  {
+   "file": "core/telemetry.mjs",
+   "bytes": 36276,
+   "sha256": "77D11D77E6C568AB923F79AD9FAD7DB065018E5755ACBABDE85EBEBEB4F4DACE"
+  },
+  {
+   "file": "core/transport.mjs",
+   "bytes": 70968,
+   "sha256": "4EE03D8300EC6AAC6F62B50A99A3951367C3B36AA398ADCE54B926DC75DE6376"
+  }
+ ]
+}

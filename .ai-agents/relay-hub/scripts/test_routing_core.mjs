@@ -787,6 +787,14 @@ try {
   eq(cls(429, '{"error":{"message":"quota exceeded"}}').kind, 'pass', 'G8d 429 没配额度的报文 → 原样交回');
   eq(cls(429, '{"error":{"message":"quota exceeded"}}', { peakGlm: true }).kind, 'model-quota', 'G8e 时段分流到 GLM 的会话：GLM 上的额度类 429 → model-quota');
   eq(cls(400, 'bad').kind, 'pass', 'G8f 400 → pass');
+  eq(cls(413, 'Payload Too Large').kind, 'pass', 'G8g 413 在 classifyError 里维持 pass（不冷却 key、不记额度；由入口单独转自动压缩）');
+  // 2027-01-01a：上游 /v1/messages 的 413（如公司 new-api 前面 Istio/Envoy 10 MiB 请求体上限）→ 触发 Claude Code 自动压缩的 400 prompt is too long
+  const p413 = typeof PA.promptTooLongFor413 === 'function' ? PA.promptTooLongFor413 : () => null;
+  const r413a = p413({ context_window: 1048576 });
+  eq(r413a, { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 1048577 tokens > 1048576 maximum' } } }, 'G13a promptTooLongFor413：已知窗口 1048576 → HTTP 400 invalid_request_error，message 精确为 prompt is too long: 1048577 tokens > 1048576 maximum');
+  ok(/^prompt is too long: \d+ tokens > \d+ maximum$/.test(r413a?.body?.error?.message || ''), 'G13b message 满足 Claude Code 精确全匹配 ^prompt is too long: \\d+ tokens > \\d+ maximum$（不带 request_too_large 前缀、不带后缀）');
+  eq(p413({ context_window: 1000000 })?.body?.error?.message, 'prompt is too long: 1000001 tokens > 1000000 maximum', 'G13c 窗口 1000000（glm-5.3-flash 等）→ 1000001 > 1000000');
+  eq([p413(null), p413(undefined), p413({}), p413({ context_window: 'unknown' }), p413({ context_window: 0 }), p413({ context_window: -1 }), p413({ context_window: '999' })].map(x => x?.body?.error?.message), Array(7).fill('prompt is too long: 200001 tokens > 200000 maximum'), 'G13d 窗口缺失 / unknown / 非正数 / 字符串一律回退默认 200000（N = 200001）');
   eq([PA.bodyEffort(Buffer.from(JSON.stringify({ model: 'glm-5.4', messages: [{ role: 'user', content: 'x' }], thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, stream: true }))), PA.bodyEffort(Buffer.from('{"output_config":{"format":{"type":"json_schema"},"effort":"max"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"xhigh"}}')), PA.bodyEffort(Buffer.from('{"output_config":{"effort":"turbo"}}')), PA.bodyEffort(Buffer.from('{"model":"glm-5.4"}')), PA.bodyEffort(Buffer.from('{"other":{"effort":"high"}}')), PA.bodyEffort(null)], ['low', 'max', 'xhigh', '', '', '', ''], 'G12 bodyEffort（2026-12-25c）：只读 output_config.effort 五档（含 xhigh），无 output_config / 非法值 / 别的字段里的 effort 一律空串');
   // 2026-12-22c：429 并发数限流（kimi-k3.2-flash "concurrent request limit"）→ concurrent（换 key / 退避重试），不走 key-limit / model-quota / pass
   const KC = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again. (request id: 202612220924576234016968268d9d6zarYzxGN)";
