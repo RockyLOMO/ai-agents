@@ -159,6 +159,7 @@ try {
   eq([sa[1].bindings[0].length, typeof sa[1].bindings[0][3], sa[1].bindings[0][3].length, sa[1].bindings[0][5] >= T0, sb[1].bindings[0][3].length], [8, 'string', 4, true, 4], '2o2 绑定那一项 8 个元素；key 只有末 4 位，绑定时刻是北京时间今天');
   ok(raw.includes(digest(A)) && raw.includes(digest(B)) && sa[0] === digest(A) && sb[0] === digest(B) && sa[2].cliId === A.toLowerCase() && sb[2].cliId === B.toLowerCase(), '2o3 会话的键仍是 ID 的 sha256，原始 UUID 仅保存在展示字段 cliId 里');
   before = j1;
+  ok(before.recent.length === 6 && before.recent.every(r => Number.isInteger(r.pre) && Number.isInteger(r.rty) && Number.isInteger(r.uph) && Number.isInteger(r.cw) && r.pre >= 0 && r.rty >= 0 && r.uph >= 0 && r.cw >= 0 && r.pre + r.rty + r.uph === r.ttfb), `2p2 最近记录带首字节三段 pre/rty/uph 与并发排队 cw：非负整数、三段和恒等于 ttfb（2027-01-02a）${JSON.stringify(before.recent.map(r => [r.pre, r.rty, r.uph, r.ttfb]))}`);
   ok(before.usage.total === 5 && before.usage.failed === 1 && before.usage.quota.total === 2 && glmRow(before).fallbacks === 1 && glmRow(before).tokens.read === 7000 && glmRow(before).tps > 0 && before.recent.every(r => r.ms > 0), `2p 重启前的数：${before.usage.total} 次成功、失败 ${before.usage.failed}、额度限制 ${before.usage.quota.total} 次（这一条 429 被当成 key 自身限额，同一个 key 试了两回）、兜底 ${glmRow(before).fallbacks} 次、缓存读 ${glmRow(before).tokens.read}`);
 
   // 重启（直接杀进程，走不到退出钩子；靠的是定时保存和 POST ?save=1）
@@ -170,6 +171,7 @@ try {
   const after = await state();
   eq(core(after.usage), core(before.usage), '2t 重启后用量、144 个格、token、速率、兜底、额度限制和重启前一字不差');
   eq(after.recent, before.recent, '2u 最近记录原样回来（顺序、字段）');
+  ok(after.recent.every(r => Number.isInteger(r.uph) && r.pre + r.rty + r.uph === r.ttfb), '2u2 重启读回后首字节三段字段仍是整数且满足 pre + rty + uph = ttfb（recentOf 未丢字段）');
   eq(after.sessions, before.sessions, '2v 会话统计原样回来（顺序也一样）');
   await call({ id: B, messages: old });                                           // B：上次活动 10:00，离现在不到 10 分钟 → 还是 Flash
   await call({ id: A, messages: old, extra: { sample: [100, 20, 2000, 50] }, want: glm });   // A：绑定还在 → 还是 GLM

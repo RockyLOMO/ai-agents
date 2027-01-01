@@ -288,6 +288,10 @@ export class Telemetry {
       status: r.status, switches: num(r.switches), reason: de(r.reason).slice(0, 60), err: de(r.err), kb: num(r.kb), gz: num(r.gz), read: num(r.read), ttfb: num(r.ttfb),
       tokens: t && (t.read || t.create || t.input || t.output) ? { read: num(t.read), create: num(t.create), input: num(t.input), output: num(t.output) } : null, tps: may(r.tps), gen: num(r.gen),
       outcome: ['complete', 'incomplete', 'error'].includes(r.outcome) ? r.outcome : '', attempts: num(r.attempts) };
+    if (isNum(r.pre)) rec.pre = Math.max(0, Math.round(r.pre));   // 2027-01-02a：首字节三段分解与并发排队（旧记录没有就不补，保持 4e2 旧格式形状）
+    if (isNum(r.rty)) rec.rty = Math.max(0, Math.round(r.rty));
+    if (isNum(r.uph)) rec.uph = Math.max(0, Math.round(r.uph));
+    if (isNum(r.cw)) rec.cw = Math.max(0, Math.round(r.cw));
     if (typeof r.routePath === 'string' && r.routePath) rec.routePath = de(r.routePath).slice(0, 160);
     if (typeof r.cliId === 'string' && UUID_RE.test(r.cliId)) rec.cliId = r.cliId.toLowerCase();
     if (typeof r.viaNode === 'string' && r.viaNode) rec.viaNode = txt(r.viaNode, 40);

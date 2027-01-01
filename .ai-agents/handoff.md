@@ -3,6 +3,25 @@
 
 工作目录就是 `D:\projs\ai-agents`（`main`）。做 17a～17f 时用的独立 worktree `D:\projs\ai-agents-relay-core` 已经删掉（分支 `relay-core-routing` 本地和远端都还在，内容已经全部在 `main` 里）。最近一轮计划：**`docs\2026-12-19-relay-hub-go-free-19b-review-fix-plan.md`**（19a 原实施计划 `docs\2026-12-19-relay-hub-go-free-routing-plan.md`；17e / 17d / 17c / 17b / 17a 的计划也在 `docs\` 里）。
 
+## 2027-01-02a 看板「浏览器延迟」平均 RTT + 首字节三段分解 + 上行网速（**本地完成、本地提交，未 push / 未上线**）
+
+- **目标与约束**：用户要在 relay-hub 看板顶部加「浏览器到服务端的平均延迟」（每次刷新算一下，不实时，大致参考），并问能否算出 Claude CLI 延迟 / 转发网速 / 「relay-hub 中转相比直连损耗了多少时间（比如多了 3 秒）」。按锁定约束只本地实现与测试；不 push（push `relay-retry-proxy.mjs`/`core/*`/`README.md` 会触发 `deploy-relay-hub.yml` 重启 AnZhi 生产）。不碰 `xiaowang`（第 4 步仍「先不动」）。
+- **实现（build `2027-01-02a`，入口 SHA-256 前 16 `CD0A8693876AB20A`，20 文件含 19 个 core）**：
+  - 页头「版本」旁加「浏览器延迟 N ms」pill（`#rttpill`/`#rttv`，手机端保留显示）：首屏与每次 `load()` 刷新完成后各测一轮（`GET /__dashboard?ping=1` 1 次热身 + 3 次正式 `fetch` 求成功样本平均），`show()` 重绘 `head` 后立即 `renderRtt()` 回填缓存值。`?ping=1` 过原 Basic Auth，回 11 字节 `{"ok":true}`，不算 `recentData`、不读写盘、不碰上游；错口令 401、`POST ?ping=1` 404、`?save=1&ping=1` 仍 405。
+  - 「首字节」三段严格相加 = `ttfb`：`pre`（到达→首次真实创建上游请求，含上传/路由/排队/gzip）+ `rty`（重试/换 key 段，用 `ttfb - pre - uph` 减法补齐）+ `uph`（末次发出→上游响应头，含网络与模型 prefill），另记 `cw`（动态并发排队累计 ms）。打点在 `core/transport.mjs` `Transport.send` 与 `StreamBody.send` 的 `state.created = true` 处（`tr.firstUpAt/lastUpAt`），排队在 `handle` 累加 `concWaitMs` 处写 `tr.concWaitMs`，合成在 `noteRecent`，落盘白名单在 `core/telemetry.mjs` `recentOf`（条件保留、旧记录不补字段）。
+  - 展示（不加列，表格仍 14 列）：首字节格 `title`（`ttfbTipOf`）显示单次三段 + 客户端上传 ms 与 Mbps + 并发排队；表上方 `.chain-sum`（`chainSumHtml`）显示均值三段、「中转排队+重试均值」（`cw+rty`）与「客户端上行 Mbps」（按总字节÷总时长加权；共用换算函数 `mbpsOf`，测试曾抓出并修掉小 1000 倍的公式 bug）。
+- **给用户的口径结论（详见 `relay-hub/README.md` `2027-01-02a`「怎么用它回答中转相比直连多了多少时间」）**：服务端测不到 Claude CLI 的纯网络 TCP RTT（应用层看不到 ACK；公网经 frps+nginx 反代，本机 socket 是 nginx 本地连接），但页头「浏览器延迟」走同一入口/隧道可作其 RTT 参考。中转损耗要拆：① `cw`/`rty`（排队/重试，中转策略真多出的等待，可精确算）；② `uph` 里大量是模型 prefill（直连也要花，不算中转损耗）；③ 多绕一跳的网络与上行带宽差（客户端→relay 传未压缩原 body，gzip 只压 relay→上游）。精确「直连基线」建议在客户端机器发无效 key 401 探针测（零 token 成本），本版未做外部探针脚本（看用户是否要）。
+- **线上入口现状（重要，未动线上配置）**：老入口 `https://cloud.f-li.cn:6015` 当前 TLS 握手报 `tlsv1 unrecognized name`（6015 现在 `type=tcp` 转 AnZhi `8443` nginx，nginx 只配 `server_name rh.1gh.net`、`default_server` `ssl_reject_handshake on`）。**当前可用公网入口与看板地址是 `https://rh.1gh.net` / `https://rh.1gh.net/__dashboard`**（本机 `ANTHROPIC_BASE_URL` 已是它；链路 `rh.1gh.net`→`f-li.cn` 202.91.34.9 frps https vhost → 隧道 → AnZhi nginx 8443 → `127.0.0.1:6016`）。实测参考：本机 → `rh.1gh.net` 热连接 RTT ≈327 ms；AnZhi → new-api TCP RTT ≈30 ms、复用 HTTP 401 ≈33 ms。详见 auto-memory `relay-hub-entry-rh-1gh-net`。
+- **测试与验证（全绿；红绿对照明细见 `测试套件.md` 顶部 `2027-01-02a`）**：
+  - 新增 `test_latency_dash.mjs`（`LD01–LD12`，已收录 `run_all.ps1`）：work `PASS 12`（exit 0），HEAD 红 `LD01, LD04–LD11`（`LD02/03/12` 为既有不变量两边均过）；`run_all.ps1 -Only test_latency_dash.mjs` `exit=0`。
+  - `test_persist.mjs`：HEAD 原版 `PASS 153`、HEAD+新测试红在 `2p2`、work `PASS 155`。
+  - `test_routing_core.mjs`（临时非中断副本）：HEAD+新测试 `total=755, 10 fails`（8 既有 + `F3z1/F3z2`）、work `total=755, softFails=8`（全是既有 `B4d/B4e/B4f/B4g/B4j/B7q/B7w/D15e`，`work-only=[]`，`F3z1–4` 与 J 段全过）。临时副本已删。
+  - `test_chat.mjs`：`PASS=130 FAIL=0`。快照 `builds/relay-retry-proxy.2027-01-02a/` 与 `buildManifest()` `verifyBuild` 一致（`null`）。
+  - 桌面/390/320 截图已人工复核无横向溢出、样式协调。`test_settings.mjs` 保持原样未改（HEAD 原版写死 `BUILD` 启动超时，改 `buildOf()` 后 HEAD/work 同样在 7m 等 9 项既有失败并于 9a `checked` null 中断——非本次引入，已如实记录，未篡改其旧断言）。
+  - 未跑（按锁定约束，需用户批准才跑）：全量 `run_all.ps1`（不带 `-Only`）、`tplcheck.mjs`、`guardtest.mjs`、`mirror_local.mjs`。
+- **跨仓库文档同步**：`D:\projs\docs\ARCHITECTURE.md`（新增索引行 + 「relay-hub 看板链路延迟与中转损耗分解（2027-01-02a）」节）、`relay-hub/README.md`（新增 `2027-01-02a` 节、查询页/性能节补充，并把 `2027-01-01a` 标题的「待批准发布」改为「已上线 AnZhi」）、`.ai-agents/README.md` 索引、`.ai-agents/relay-hub/测试套件.md`、本文件。
+- **下一步（等用户指令）**：用户说上线 / push 时再 push `ai-agents` `main`（CI `deploy-relay-hub.yml` 自动部署 AnZhi）或按用户指定方式发布，上线后可用 `https://rh.1gh.net/__dashboard` 实测验证；若要「精确直连 vs 中转基线差 ms」工具（`relay-hub/tools/` 下小探针）或修 `6015` nginx SNI，另按用户确认执行。
+
 ## 2027-01-01a 上游 `/v1/messages` 413 → 400 `prompt is too long` 触发 Claude Code 自动压缩（**已 push 并经 CI 上线实测通过**：线上 `build=2027-01-01a`、pid `9324`、入口 SHA-256 前 16 `9ADB63063FEBDA8C`）
 
 - **上线记录（2027-01-01 05:00–05:05 北京时间）**：用户指示「git commit and push all」→ 本地补提交 `0203ac1`（`agents/codex.md` 前端模型强度 `max`→`medium`），连同 `67a7bad` push 到 `origin/main`（`be5908b..0203ac1`；那 2 个 docs 提交 `07f3e8d`/`be5908b` 当时远端已有）。CI `deploy-relay-hub.yml` run **`53037569845` conclusion=success**（21:00:44Z–21:05:37Z）：6026 彩排通过、`SYNC script=9ADB63063FEBDA8C ok=True build=2027-01-01a core=19`、QUIET 等了 1 分钟仍有 4 个在途按规则切换、`SWITCH_END ok`、`GUARD ok: 2027-01-01a is up`、`Verified build=2027-01-01a hash=9ADB63063FEBDA8C reachable`。复核 AnZhi 本机健康 `ok=true, build=2027-01-01a, pid=9324, config.state=ok`，`D:\relay-dashboard\relay-retry-proxy.mjs` SHA-256 前 16 = `9ADB63063FEBDA8C`。启动后真实流量 4 条全 200，暂未出现新 413（本地已用真 `claude.exe` 全链路验证过恢复与防循环）。**小尾巴**：`relay-hub/README.md` 顶部 `2027-01-01a` 标题仍写「（本地完成，待批准发布）」，不要为改这句单独 push（README 命中 workflow paths 会白重启一次线上），下次功能版顺带改即可。

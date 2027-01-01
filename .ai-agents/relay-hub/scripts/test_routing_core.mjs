@@ -675,6 +675,16 @@ try {
   tel.noteRequest(rec({ tokens: { read: 0, create: 0, input: 5, output: 0 }, gen: 0 }));
   tel.noteRequest(rec({ served: 503, status: 503 }));
   eq(tel.RECENT.length, 2, 'F3 noteRequest：最近记录只留 recentMax 条');
+  { // 2027-01-02a F3z：首字节分段字段（pre / rty / uph / cw）的 recentOf 白名单与归一
+    const okSeg = tel.recentOf(rec({ pre: 100.4, rty: 20, uph: 50, cw: 15, ttfb: 170 }));
+    eq([okSeg.pre, okSeg.rty, okSeg.uph, okSeg.cw], [100, 20, 50, 15], 'F3z1 recentOf：合法的 pre / rty / uph / cw 保留（小数取整）');
+    const negSeg = tel.recentOf(rec({ pre: -3, rty: -1, uph: -10, cw: -2 }));
+    eq([negSeg.pre, negSeg.rty, negSeg.uph, negSeg.cw], [0, 0, 0, 0], 'F3z2 recentOf：负分段归成 0');
+    const badSeg = tel.recentOf(rec({ pre: '100', rty: null, uph: 'x' }));
+    eq(['pre' in badSeg, 'rty' in badSeg, 'uph' in badSeg, 'cw' in badSeg], [false, false, false, false], 'F3z3 recentOf：非数字分段不补字段（缺省的 cw 也不补）');
+    const oldSeg = tel.recentOf(rec());
+    eq(['pre' in oldSeg, 'rty' in oldSeg, 'uph' in oldSeg, 'cw' in oldSeg], [false, false, false, false], 'F3z4 recentOf：旧格式记录原样形状，不多加空字段');
+  }
   const tpool = mkPool(true).load({ keys: [{ key: 'main-1234', group: 'a' }], group_weights: { a: 1 }, allow: ['client'] });
   const ctx = { primary: tpool, fbOpen: () => ({}), chainOrder: () => [], providers: [{ name: 'new-api', inFlight: 0, queued: 0, maxConcurrent: null, pool: tpool }] };
   {

@@ -290,6 +290,13 @@
 // 超限回 413 纯文本 Payload Too Large；Claude Code 收到 413 只显示 Request too large 不自动压缩。现在非免费池的 /v1/messages 上游 413 由 provider-adapter.promptTooLongFor413 生成
 // 400 + invalid_request_error + 精确 message（N = 模型 context_window + 1，未知窗口回退 200000），CC 实测会走 Reactive Compact 压缩后自动重发且自带防循环；上游只打 1 次、不换 key 不换模型；
 // 代理自己的 max_request_bytes 413、count_tokens 的 413、普通 400 均保持原契约不变。响应头 x-relay-proxy-upstream-status: 413 / x-relay-proxy-rewrite: 413-to-prompt-too-long，看板 reason/err 写明来源。
+// 2027-01-02a（看板延迟与中转损耗可视：浏览器→服务平均 RTT + 首字节三段分解 + 客户端上行网速）：
+//   ① 页头「版本」旁新增「浏览器延迟」pill：每次页面加载与每次数据刷新（load 完成）后，经 GET /__dashboard?ping=1 做 1 次热身 + 3 次正式取样求平均往返延迟（不轮询、不实时），
+//      ?ping=1 走原 Basic Auth，立即回 11 字节 {"ok":true}，不算 recentData、不读写盘、不碰上游；show() 重绘 head 后自动回填上次结果，不会闪回。
+//   ② 「首字节」拆成严格相加 = ttfb 的三段：pre（到达代理 → 首次真实创建上游请求：含客户端上传/路由/排队/gzip）+ rty（首次发出 → 末次发出的重试/换 key 段）
+//      + uph（末次发出 → 上游响应头开始应答：含 relay→上游网络与模型 prefill），并记 cw（动态并发排队累计 ms）；传输层在 request() 创建处打点，noteRecent 用减法补齐 rty 保证三段和恒等于 ttfb。
+//   ③ 「调用」tab 首字节列悬停显示本次分段与客户端上行网速（kb*8.192/read Mbps），表上方加汇总条（均值分解、排队+重试均值、按总字节÷总时长加权的客户端上行 Mbps）。
+//      注意：服务端无法直接测出 Claude CLI 的纯网络 RTT（应用层看不到 TCP ACK，且公网入口经 frp/nginx 转发，本机 socket 是对端本地连接）——浏览器延迟走同一入口可作 RTT 参考。
 // 2026-12-22e（纯展示：模型名右边显示思考级别）：「调用」tab 每条记录的模型名右边加一个小标签显示这次请求的思考级别（会话强制的用强制的值并高亮，没强制的读客户端 output_config.effort）；
 // 「会话」tab 模型名右边也显示（优先当前强制思考，否则最近一次请求的思考级别）。只在请求结束时用 Buffer.lastIndexOf 读一次，不在热路径解析整份 JSON。不改路由 / 重试 / 选 key。
 // 2026-12-24d（Claude CLI Session ID 展示 + 会话并发优先级 + 强制模型加入 go-free）：① 展示原始 x-claude-code-session-id（前 8 位，悬停全量、点击复制完整 36 位 UUID），保留内部 12 位摘要兼容历史会话/备注/强制/接口；② 「会话」tab 增加「优先级」列（优先 > 普通 > 低优），POST ?priority=1 落盘并即时作用于动态并发排队（含超发槽）；③ go_free.enabled 时「强制模型」加入 OpenCode 逻辑模型 go-free。
@@ -342,7 +349,7 @@ import { createModelCaller } from './core/chat-upstream.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = path.join(__dirname, 'relay-proxy.config.json');
-const BUILD = '2027-01-01a';
+const BUILD = '2027-01-02a';
 const START = new Date();
 const PRIMARY = 'new-api';                                // 主站（New API）的 provider 名
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -2148,7 +2155,7 @@ async function handle(clientReq, clientRes, rawBody) {
           preWarmCancelled = true;
         }
         if (aq.overflowed) {
-          if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
+          if (aq.waitedMs > 0) { concWaitMs += aq.waitedMs; tr.concWaitMs = concWaitMs; }
           if (await nextCandidate({ forceMidLoop: true })) {
             const nextU = units.slice(ui + 1).find(x => !x.done);
             adaptive.noteOverflow(scopeNow);
@@ -2164,7 +2171,7 @@ async function handle(clientReq, clientRes, rawBody) {
           aq = await adaptive.acquire(modelScopeKey, clientReq.relaySignal, { maxQueued: snap.limits.maxQueued, timeoutMs: retryWait, priorityT0: t0, session: modelSession, retryAfterS: Math.min(5, snap.retry.finalRetryAfterS), allowBoost, bodyBytes: knownBytes, getBytes });
         }
         modelSlot = true; modelProbedUp = !!aq.probedUp; modelBoosted = !!aq.boosted; modelEnteredAt = aq.enteredAt || Date.now();
-        if (aq.waitedMs > 0) concWaitMs += aq.waitedMs;
+        if (aq.waitedMs > 0) { concWaitMs += aq.waitedMs; tr.concWaitMs = concWaitMs; }
       }
       await transport.acquire(dest, clientReq.relaySignal);   // 并发槽：满了就排队（有上限、有超时、可以中止）
       slot = true;
@@ -3037,8 +3044,15 @@ function noteRecent(tr, clientRes) {
     let effNow = null;
     try { effNow = typeof tr.getEffort === 'function' ? tr.getEffort() : null; } catch { effNow = null; }   // 2026-12-22e：本次请求实际用的思考级别（最近记录与会话 tab 展示共用）
     if (tr.session && ok) { observeSession(tr, tokens, endAt); if (effNow && effNow.effort) { const stE = store.peek(tr.session)?.stats; if (stE) stE.effort = effNow.effort; } }
-    // kb / gz = 请求体大小、gzip 后大小；read = 收完请求体用了多久；ttfb = 上游多久开始应答（都从请求到达代理算起）；tokens = 本次调用的四项 token；tps = 输出速率（tok/s）；gen = 流式生成耗时（ms，0 = 按总耗时估）；err = 非 2xx 报错原文（脱敏）
-      const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok || (tr.served >= 200 && tr.served < 300) ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: tr.headAt ? tr.headAt - tr.t0 : 0, tokens, tps, gen,
+    // kb / gz = 请求体大小、gzip 后大小；read = 收完请求体用了多久；ttfb = 上游多久开始应答（都从请求到达代理算起）；pre / rty / uph = ttfb 的三段精确拆分（相加恒等于 ttfb），cw = 动态并发排队累计 ms；tokens = 本次调用的四项 token；tps = 输出速率（tok/s）；gen = 流式生成耗时（ms，0 = 按总耗时估）；err = 非 2xx 报错原文（脱敏）
+    const ttfbMs = tr.headAt ? Math.max(0, tr.headAt - tr.t0) : 0;
+    let preMs = 0, rtyMs = 0, uphMs = 0;
+    if (ttfbMs > 0 && tr.lastUpAt) {   // 2027-01-02a：rty 用剩余量补齐，保证 pre + rty + uph === ttfb 不受时钟抖动 / 流式重叠影响
+      preMs = Math.min(ttfbMs, Math.max(0, (tr.firstUpAt || tr.lastUpAt) - tr.t0));
+      uphMs = Math.min(ttfbMs - preMs, Math.max(0, tr.headAt - tr.lastUpAt));
+      rtyMs = ttfbMs - preMs - uphMs;
+    }
+      const rec = { session: tr.session.slice(0, 12), upstream: tr.upstream, requested: cut(tr.requested, 60), forced: !!tr.forced, night: tr.night || 0, at: Date.now(), ms, model: cut(tr.model, 60), via: ok || (tr.served >= 200 && tr.served < 300) ? cut(tr.via, 60) : '', key, group, relayGroup, status, switches: tr.switches || 0, reason: cut(tr.reason, 60), err, kb: Math.round((tr.bytes || 0) / 1024), gz: tr.gzBytes ? kbOf(tr.gzBytes) : 0, read: tr.readMs || 0, ttfb: ttfbMs, pre: preMs, rty: rtyMs, uph: uphMs, cw: Math.max(0, Math.round(tr.concWaitMs || 0)), tokens, tps, gen,
       outcome: tr.outcome || (ok ? 'incomplete' : ''), attempts: tr.attempts || 0 };   // outcome = complete / incomplete / error / ''（2026-12-17 起）；attempts = 一共发了几次上游
     if (tr.routePath) rec.routePath = cut(tr.routePath, 160);
     if (tr.cliId) rec.cliId = tr.cliId;
@@ -3319,6 +3333,35 @@ const niceCeil = n => { const p = 10 ** Math.floor(Math.log10(Math.max(1, n))), 
 const fmtSize = kb => (kb >= 1024 ? (kb / 1024).toFixed(1) + 'M' : kb + 'K');   // 请求体大小：≥ 1 MB 写成 x.xM，其余写 KB（小的带一位小数）
 const fmtTok = n => !Number.isFinite(n) ? '' : n < 1000 ? String(n) : n < 1e4 ? (n / 1e3).toFixed(1) + 'K' : n < 1e6 ? Math.round(n / 1e3) + 'K' : n < 1e8 ? (n / 1e6).toFixed(2) + 'M' : Math.round(n / 1e6) + 'M';   // token 数：999 以内原样，不到 1 万带一位小数（2.0K），不到 100 万取整（45K），再往上是 M
 const fmtTps = n => !Number.isFinite(n) || n <= 0 ? '' : n >= 100 ? String(Math.round(n)) : n.toFixed(1);   // 输出速率（tok/s）：100 以上取整，以下留一位小数
+// 2027-01-02a：首字节三段分解与客户端上行网速的展示助手（纯函数，服务端整页与 ?ajax=1 的 pane 共用）
+const fmtDurMs = ms => { const v = Math.max(0, Number(ms) || 0); return v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms'; };
+const fmtMbps = m => (m >= 100 ? String(Math.round(m)) : m >= 10 ? m.toFixed(1) : m.toFixed(2)) + ' Mbps';
+const mbpsOf = (bytes, ms) => (ms > 0 ? (bytes * 8) / (ms / 1000) / 1e6 : 0);   // 比特率换算单一来源：bps = bytes×8 ÷ (ms/1000)，再 ÷ 1e6 得 Mbps
+const upMbpsOf = r => (r && r.kb > 0 && r.read >= 10) ? mbpsOf(r.kb * 1024, r.read) : null;   // 第一程（客户端→relay-hub）请求体吞吐 Mbps；read<10ms 分母太小，不折算成虚高速率
+function ttfbTipOf(r) {
+  const up = upMbpsOf(r), upTxt = '客户端上传 ' + r.read + 'ms' + (up !== null ? '（约 ' + fmtMbps(up) + '）' : '');
+  if (!Number.isFinite(r.uph)) return r.ttfb ? `首字节 ${(r.ttfb / 1000).toFixed(3)}s：从请求到达代理到上游开始应答（含上传、排队、重试与模型首 token 等待）；${upTxt}` : '';
+  if (!r.ttfb) return `未收到上游响应头（本地拒绝或上游连接未成功）；${upTxt}；并发排队 ${r.cw || 0}ms；总耗时 ${fmtDurMs(r.ms)}`;
+  return `首字节 ${(r.ttfb / 1000).toFixed(2)}s ＝ 发前 ${fmtDurMs(r.pre)} ＋ 重试/换key ${fmtDurMs(r.rty)} ＋ 上游应答 ${fmtDurMs(r.uph)}；${upTxt}；并发排队 ${r.cw || 0}ms。上游应答含网络往返与模型 prefill（直连也要花，不是纯中转损耗）；中转多出的第一程网络往返可参考页头「浏览器延迟」`;
+}
+function chainSumHtml(list = []) {
+  const rows = Array.isArray(list) ? list : [];
+  const seg = rows.filter(r => r && Number.isFinite(r.uph) && Number.isFinite(r.pre) && Number.isFinite(r.rty) && r.ttfb > 0);
+  const up = rows.filter(r => upMbpsOf(r) !== null);
+  const tip = '口径：① 首字节三段严格相加＝首字节总耗时——发前（请求到达到首次真实发出上游，含客户端上传/路由/并发排队/gzip）＋ 重试/换key（首次发出到末次发出的重试、退避、换 key 耗时）＋ 上游应答（末次发出到上游响应头到达，含 relay→上游网络与模型 prefill）。② 中转排队+重试＝动态并发排队 cw 与重试段 rty 之和的均值，是中转策略带来、理想直连一次成功时没有池内排队的等待参考。③ 客户端上行＝客户端 → relay-hub 的请求体吞吐（未压缩大小、read≥10ms 的记录按总字节÷总上传时长加权），不含第一程网络 RTT。';
+  const note = `<div class="cs-note">上游应答含模型 prefill（直连也要花），不是纯中转损耗；悬停每行「首字节」看单次分解</div>`;
+  if (!seg.length && !up.length) return `<div class="chain-sum" title="${esc(tip)}">首字节分解与上行网速：产生调用记录后统计${note}</div>`;
+  const avg = (arr, f) => arr.reduce((a, x) => a + f(x), 0) / arr.length, parts = [];
+  if (seg.length) {
+    parts.push(`首字节均值 <b>${fmtDurMs(avg(seg, r => r.ttfb))}</b> ＝ 发前 <b>${fmtDurMs(avg(seg, r => r.pre))}</b> ＋ 重试/换key <b>${fmtDurMs(avg(seg, r => r.rty))}</b> ＋ 上游应答 <b>${fmtDurMs(avg(seg, r => r.uph))}</b>`);
+    parts.push(`中转排队+重试均值 <b>${fmtDurMs(avg(seg, r => (r.cw || 0) + r.rty))}</b>`);
+  }
+  if (up.length) {
+    const bytes = up.reduce((a, r) => a + r.kb * 1024, 0), ms = up.reduce((a, r) => a + r.read, 0);
+    parts.push(`客户端上行 <b>${fmtMbps(mbpsOf(bytes, ms))}</b>（${up.length} 次加权）`);
+  }
+  return `<div class="chain-sum" title="${esc(tip)}">${parts.join('<span class="cs-sep">｜</span>')}${note}</div>`;
+}
 // 近 24 小时的走势图（内联 SVG）：每 10 分钟一个点，每个系列一条线。按组、按模型各画一张，用的是同一个函数（c 说明画什么）。
 // 最右一个点是正在进行的 10 分钟（数据还不全），最后一段画成半透明并带一个空心点，免得看着像在往下掉。
 // 鼠标停在图上：竖着的一条高亮 + 左上角读数（这一格每个系列各几次），纯 CSS，不需要脚本。
@@ -3543,7 +3586,8 @@ function pageParts(d, cur) {                            // 页面的三段：顶
     const errAttrs = hasErr ? ` tabindex="0" role="button" data-qid="${esc(`r|${r.at}|${r.key}|${r.model}`)}" data-q="${esc(JSON.stringify({ head: `${fmtClock(r.at)} · ${r.key || '客户端自带'}${r.relayGroup ? ` · ${r.relayGroup}` : ''} · ${r.model} · HTTP ${stText}`, msgs: [{ t: fmtClock(r.at), code: r.status === 499 ? '中断' : `HTTP ${stText}`, msg: r.err }] }))}"` : '';
     const badgeHtml = `<span class="b ${type}"${hasErr ? ' title="点击查看报错原文"' : ''}>${name}${hasErr ? ' ▾' : ''}</span>`;
     const errHint = hasErr ? `<span class="ehint">${detail ? ' · 详情' : '点击看报错'}</span>` : '';
-    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td><td class="n">${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td><td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}${realTpsCell}<td class="d" title="${esc((ok ? '' : stText + ' ') + detail)}">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
+    const ttfbCell = `<td class="n"${ttfbTipOf(r) ? ` title="${esc(ttfbTipOf(r))}"` : ''}>${r.ttfb ? (r.ttfb / 1000).toFixed(1) + 's' : ''}</td>`;
+    return `<tr class="r" style="--gc:${colorOfGroup(scoped(r.upstream, r.group))}"${errAttrs}><td class="t" title="${fmtDay(r.at)} ${fmtClock(r.at)}">${fmtClock(r.at)}</td><td>${sidCell}</td><td>${upstreamBadge(r.upstream)}</td><td class="m">${modelName(r.model)}${r.via ? `<span class="arrow">→</span>${modelName(r.via)}` : ''}${effortTag(r.effort, !!r.effortForced, '本次请求的思考级别（output_config.effort）')}${r.billing === 'free' ? '<span class="gfs ready">免费</span>' : r.billing === 'subscription' ? '<span class="gfs">套餐</span>' : ''}</td><td>${r.key ? keyChip(r.key, false, relayTitle(ki), r.upstream) : r.upstream !== primary.name ? '<span class="dim">专用</span>' : '<span class="dim">客户端自带</span>'}</td>${rgCell}<td>${badgeHtml}</td>${tokCell}<td class="n">${r.kb ? fmtSize(r.kb) : ''}${r.gz ? `<span class="dim"> →${fmtSize(r.gz)}</span>` : ''}</td>${ttfbCell}<td class="n">${(r.ms / 1000).toFixed(1)}s</td>${tpsCell}${realTpsCell}<td class="d" title="${esc((ok ? '' : stText + ' ') + detail)}">${ok ? '' : `<span class="code">${stText}</span> `}${esc(detail)}${errHint}</td></tr>`;   // 这一行左侧的色条 = 组的颜色，扫一眼就能看出哪些行是同一个组；带报错原文的错误行点击弹出对话框
   }).join('');
   const gLive = new Map(u.series.map(s => [s.group, '']));   // "按组"图例的每一行：这个组里正在用的 key 和各自的并发（HTML；没有在途请求的是空的）
   for (const g of d.groups) { const row = scoped(g.upstream, g.group), html = g.keys.filter(k => k.inFlight).map(k => `<span class="lk">${keyChip(k.label, false, '', g.upstream)}<span class="kn" title="当前并发">×${k.inFlight}</span></span>`).join(''); if (html && gLive.has(row)) gLive.set(row, html); }
@@ -3613,14 +3657,14 @@ function pageParts(d, cur) {                            // 页面的三段：顶
 <section class="u"><h3>按模型<span>每个模型一条线 · 记在实际应答的模型上 · "其中兜底" = 替别的模型接住的次数</span></h3>${usageChart(u, { series: u.models.map(s => ({ name: s.model, calls: s.calls })), of: (b, name) => b.m[name], colorOf: colorOfModel, nameOf: m => (m === OTHER ? '其他' : m), noteOf: (b, name) => { const ps = []; if (b.fb[name]) ps.push(`兜底 ${b.fb[name]}`); if (b.tps && b.tps[name]) ps.push(`${fmtTps(b.tps[name])} tok/s`); return ps.length ? `（${ps.join('，')}）` : ''; }, what: '每 10 分钟的成功调用次数，每个模型一条线' })}${legend('模型', mRows, `${liveTh('此刻正在发往上游的请求数，记在实际应答的模型上；排队、退避和后台探测不计')}<th class="n">其中兜底</th><th class="n" title="近 24 小时计费的 token 总数 = 输入（非缓存读 + 缓存读）+ 输出；悬停看明细。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="端到端平均实际速率（tokens/s）：总输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th>`, `${liveSum}<td class="n"></td>${u.tokens && billOf(u.tokens) ? billCell(u.tokens, '近 24 小时') : '<td class="n"></td>'}${avgTpsCell(u.tps, u.tpsOut, u.tpsMs)}`)}</section>
 </div>
 <section class="q"><h3>额度限制<span>哪个 key × 模型被额度 / 限额拒过 · 每次上游报错算一次（含回探）${u.quota.total ? ` · 共 ${fmtInt(u.quota.total)} 次` : ''} · 悬停或点击看报错原文 · 小条 = 过去各小时各几次（最右是当前小时）</span></h3>${quotaList()}</section>`,
-    recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${fltRecent}
-<div class="wrap">${rRows ? `<table class="tr"><tr><th>时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要；后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
+    recent: `<h2>最近调用<span>最近 ${d.recentMax} 条 · 新的在前 · 请求大小为压缩前 → 后 · 悬停查看 token 明细 · 点击错误行查看原文</span></h2>${chainSumHtml(d.recent)}${fltRecent}
+<div class="wrap">${rRows ? `<table class="tr"><tr><th>时间</th><th title="Claude CLI Session ID（x-claude-code-session-id）前 8 位，悬停看全量、点击复制完整 UUID；历史记录暂显示 12 位摘要；后面灰色的是这个会话的备注（在“会话”tab 的会话 ID 后面点 ✎ 写）">会话 ID</th><th>上游</th><th>模型</th><th>key</th><th title="组（key 池里的分组，颜色 = 组的固定颜色）- 这个 key 在中转那边的分组（鼠标停在中转分组上可看可用模型清单）；没有中转分组的只显示组">组 - 中转分组</th><th>结果</th><th class="n" title="本次计费的 token 总数（来自上游应答的 usage）= 输入（非缓存读 + 缓存读）+ 输出；灰色的依次是其中的 非缓存读 / 缓存读 / 输出。各部分单价不同，这里是 token 数、不是费用">计费 tokens</th><th class="n" title="HTTP 请求体的大小（KB）：压缩前 → 实际发给上游的（gzip 后）。只是传输量，不是 token，不参与计费">请求大小</th><th class="n" title="到达代理到上游开始应答；悬停看三段分解（发前 ＋ 重试/换key ＋ 上游应答）与客户端上传网速">首字节</th><th class="n">耗时</th><th class="n" title="上游 API 输出生成速率（tokens/s）：流式按第一个内容块到流结束的生成耗时算；非流式或单包按本次耗时算">API速率</th><th class="n" title="端到端实际速率（tokens/s）：输出 token ÷ 总耗时（含排队、限流重试、上传与首字节等待）">实际速率</th><th>说明</th></tr>${rRows}</table>` : '<div class="empty">还没有记录</div>'}</div>`,
     groups: `<h2>分组负载<span>各上游独立轮询 · 占比按站内权重计算 · × 数字为当前并发 · 悬停中转分组查看模型清单</span></h2>
 <div class="wrap"><table class="tg"><tr>${upstreams.length > 1 ? "<th>上游</th>" : ""}<th>组${d.groups.some(g => g.note) ? ' · 备注' : ''}</th><th class="n">权重</th><th class="n">占总流量</th><th class="n" title="最近 ${d.recentMax} 条记录里这个组的调用数">最近调用</th><th>key（序号 · 末 4 位）· 中转分组</th><th>状态</th></tr>${gRows}</table></div>`,
     settings: settingsPaneHtml(),
   };
   const tabs = [['usage', '用量'], ['recent', '调用'], ['sessions', '会话'], ['groups', '分组负载'], ['settings', '设置']].map(([k, name]) => `<a${k === cur ? ' class="on"' : ''} href="?tab=${k}">${name}</a>`).join('');
-  const head = `<div class="head-row" data-persist="${d.persist ? '1' : '0'}"><h1>relay-hub 中转看板</h1><div class="stats"><span class="meta-pill">版本 <b>${esc(d.build)}</b></span><span class="meta-pill" title="跨模型切换的策略，可在「设置」tab 调整">策略 <b>${esc(d.policy)}</b></span><span class="meta-pill" title="${d.persist ? `统计落在 ${esc(d.persist.file)}：有新记录时最多每 ${d.persist.intervalS} 秒存一次，重启后读回；调用记录只保留最近 ${d.recentMax} 条` : `统计全部只放内存、不写硬盘，重启清零；调用记录只保留最近 ${d.recentMax} 条`}">近 24h 数据 <b>${d.persist ? '已落盘' : '仅内存'}</b></span><span class="meta-time">刷新于 <b>${fmtClock(d.now)}</b>（每 ${REFRESH_S} 秒自动刷新）</span></div></div>${rtStrip}${upDrawer}`;
+  const head = `<div class="head-row" data-persist="${d.persist ? '1' : '0'}"><h1>relay-hub 中转看板</h1><div class="stats"><span class="meta-pill">版本 <b>${esc(d.build)}</b></span><span class="meta-pill meta-rtt" id="rttpill" title="浏览器到 relay-hub 服务端的平均往返延迟（RTT）：每次刷新测 3 次取平均"><span>浏览器延迟</span> <b id="rttv">…</b></span><span class="meta-pill" title="跨模型切换的策略，可在「设置」tab 调整">策略 <b>${esc(d.policy)}</b></span><span class="meta-pill" title="${d.persist ? `统计落在 ${esc(d.persist.file)}：有新记录时最多每 ${d.persist.intervalS} 秒存一次，重启后读回；调用记录只保留最近 ${d.recentMax} 条` : `统计全部只放内存、不写硬盘，重启清零；调用记录只保留最近 ${d.recentMax} 条`}">近 24h 数据 <b>${d.persist ? '已落盘' : '仅内存'}</b></span><span class="meta-time">刷新于 <b>${fmtClock(d.now)}</b>（每 ${REFRESH_S} 秒自动刷新）</span></div></div>${rtStrip}${upDrawer}`;
   return { head, tabs, pane: panes[cur] };
 }
 // 页面里的脚本（内联，零依赖）。里面不能出现反引号和 ${，所以全用普通字符串；也不需要反斜杠。
@@ -3800,6 +3844,7 @@ const PAGE_JS = String.raw`<script>
       }
       if (bsav) bsav.hidden = d.head.indexOf('data-persist="1"') < 0;
     }
+    renderRtt();                                      // head 被服务端 HTML 换掉后立刻回填已测到的延迟，避免闪回「…」
     if (d.tabs !== last.tabs) { tabs.innerHTML = d.tabs; last.tabs = d.tabs; }
     if (d.tab === 'settings') {
       if (!pane.querySelector('.set-page')) {
@@ -3821,6 +3866,42 @@ const PAGE_JS = String.raw`<script>
       }
     }
   }
+  var rttAvg = null, rttSamples = [], rttAt = 0, rttBusy = false;
+  function renderRtt() {
+    var b = document.getElementById('rttv'), pill = document.getElementById('rttpill');
+    if (!b) return;
+    b.textContent = rttAvg == null ? '…' : Math.round(rttAvg) + ' ms';
+    if (pill) {
+      var tip = '浏览器到 relay-hub 服务端的平均往返延迟（RTT）：每次刷新后测 1 次热身 + 3 次正式取样求平均（复用已建立连接，不含 TCP/TLS 握手），不做实时轮询。';
+      if (rttSamples.length) tip += ' 本次样本 ' + rttSamples.join(' / ') + ' ms' + (rttAt ? '（测于 ' + new Date(rttAt).toTimeString().slice(0, 8) + '）' : '') + '。';
+      tip += ' Claude CLI 走同一入口时网络往返延迟可参考此值。';
+      pill.title = tip;
+    }
+  }
+  function measureRtt() {
+    if (rttBusy || document.hidden) return;
+    rttBusy = true;
+    var samples = [], seq = 0;
+    function step(i) {                                 // i = 0 热身建连，1..3 正式取样；失败样本丢弃，不拉低均值
+      if (i >= 4) {
+        rttBusy = false;
+        if (samples.length) {
+          var sum = 0;
+          for (var k = 0; k < samples.length; k++) sum += samples[k];
+          rttAvg = sum / samples.length;
+          rttSamples = samples.map(function (x) { return Math.round(x); });
+          rttAt = Date.now();
+        }
+        renderRtt();
+        return;
+      }
+      var t0 = performance.now();
+      fetch(location.origin + location.pathname + '?ping=1&_=' + (++seq) + '.' + Date.now(), Object.assign({ cache: 'no-store' }, auth()))
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+        .then(function () { if (i > 0) samples.push(performance.now() - t0); step(i + 1); }, function () { step(i + 1); });
+    }
+    step(0);
+  }
   function tick() { clearTimeout(timer); timer = setTimeout(load, gap * 1000); }
   function load() {
     tick();
@@ -3839,7 +3920,7 @@ const PAGE_JS = String.raw`<script>
         } else err.appendChild(document.createTextNode('刷新失败（' + e.message + '），' + gap + ' 秒后重试'));
         pane.classList.remove('loading');
       })
-      .then(function () { clearTimeout(kill); busy = false; });
+      .then(function () { clearTimeout(kill); busy = false; measureRtt(); });
   }
   tabs.addEventListener('click', function (e) {
     var a = e.target.closest('a[href^="?tab="]');
@@ -4836,6 +4917,7 @@ const PAGE_JS = String.raw`<script>
   });
   if (tab() === 'settings') loadSettings();
   fit();                                              // 首屏的服务端 HTML 已经在页面里了：一上来就量一次，图的高度不用等第一次取数（最多一个刷新间隔）才对
+  renderRtt(); measureRtt();
   tick();
 })();
 </script>`;
@@ -4987,6 +5069,7 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
 .kn{color:var(--accent);margin-right:8px;font-size:11px}.lk{white-space:nowrap}.tg td:nth-child(5){white-space:normal}
 .provider{color:var(--up);font-weight:600;white-space:nowrap}.provider.alt{color:var(--up2)}
 .flt{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:3px 0 4px}
+.chain-sum{color:var(--dim);font-size:11px;margin:3px 0 1px;line-height:1.55;overflow-wrap:break-word}.chain-sum b{color:var(--fg);font-weight:600;white-space:nowrap}.cs-sep{color:var(--line2);margin:0 6px}.cs-note{opacity:.85}
 .flts{display:inline-flex;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:2px}
 .fc{background:none;border:0;color:var(--dim);font:inherit;font-size:11px;padding:1px 8px;border-radius:4px;cursor:pointer}.fc:hover{color:var(--fg)}.fc.on{background:var(--card2);color:var(--accent);font-weight:600}
 .fs{flex:1 1 180px;max-width:300px;min-width:120px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}.fs:focus{outline:none;border-color:var(--accent)}
@@ -5128,6 +5211,7 @@ table.ts .snt{display:inline-block;max-width:70px;overflow:hidden;text-overflow:
   h1{font-size:13px;min-height:26px}
   .head-row{padding-right:158px;min-height:26px;gap:2px 6px}
   .stats .meta-pill{display:none}
+  .stats .meta-rtt{display:inline-flex}
   .stats .meta-time{font-size:10px}
   .top .acts{height:26px}
   .acts .act{padding:0 6px;font-size:10px;gap:3px}
@@ -5690,6 +5774,11 @@ function serveDashboard(req, res) {                       // 查询页面 /__das
   if (/[?&](?:save|reset)=1(?:&|$)/.test(q)) {            // 旧的"本机直连 GET ?save=1"不再写盘：改变状态的动作一律要 POST
     res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', allow: 'POST', 'x-relay-proxy': BUILD });
     res.end(JSON.stringify({ ok: false, error: '改变状态的动作要用 POST（?save=1 / ?reset=1 只认 POST，并且要带管理口令）' }));
+    return true;
+  }
+  if (/[?&]ping=1(?:&|$)/.test(q)) {                       // 2027-01-02a：页头浏览器→服务延迟探针（已过 Basic Auth；不算 recentData、不读写盘、不碰上游，响应体最小化）
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-relay-proxy': BUILD });
+    res.end('{"ok":true}');
     return true;
   }
   if (/[?&]settings=1(?:&|$)/.test(q)) {                  // 设置对话框里的那一份数据。先看一眼配置文件有没有被手工改过（热加载最多晚 2 秒），免得对话框里显示的还是旧的

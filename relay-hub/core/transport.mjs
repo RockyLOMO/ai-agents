@@ -279,6 +279,7 @@ export class Transport {
       try { req = ep.transport.request(options, res => { state.responseReceived = true; cleanup(); resolve({ req, res }); }); }
       catch (e) { reject(failWithState(e, state)); return; }
       state.created = true; cleanup = attachSendState(req, state);
+      if (tr) { const tUp = Date.now(); if (!tr.firstUpAt) tr.firstUpAt = tUp; tr.lastUpAt = tUp; }   // 2027-01-02a：首次/末次真实创建上游请求的时刻（首字节三段分解用）
       try { if (typeof o.onCreated === 'function') o.onCreated(req, state); }
       catch (e) { cleanup(); try { req.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
       req.gzipped = z.gz;
@@ -430,6 +431,7 @@ export class StreamBody {
         });
       } catch (e) { settled = true; try { gz.destroy(); } catch { /* ignore */ } reject(failWithState(e, state)); return; }
       state.created = true; cleanup = attachSendState(req, state);
+      if (tr) { const tUp = Date.now(); if (!tr.firstUpAt) tr.firstUpAt = tUp; tr.lastUpAt = tUp; }   // 2027-01-02a：同 Transport.send 整份发送处
       const fail = e => { if (settled) return; settled = true; cleanup(); t.untap(); gz.destroy(); req.destroy(); reject(failWithState(e, state)); };
       try { if (typeof hooks.onCreated === 'function') hooks.onCreated(req, state); }
       catch (e) { fail(e); return; }
