@@ -11,7 +11,7 @@
 | agents 交接 | 更新全局规则、技能与分发脚本 | [agents/handoff.md](agents/handoff.md) |
 | relay-hub：部署与回滚 | 要改代理脚本或配置、换 build 上线、回滚、SSH 到 AnZhi-PC、线上出问题时先看什么 | [relay-hub/部署与回滚.md](relay-hub/部署与回滚.md) |
 | relay-hub：测试 | 改了脚本之后要跑哪些套件、怎么跑、各套件测什么、应该多少项通过 | [relay-hub/测试套件.md](relay-hub/测试套件.md) |
-| relay-hub：看板延迟与中转损耗 | 页头「浏览器延迟」RTT、`?ping=1`、首字节三段（`pre/rty/uph`）与上行网速口径、为什么服务端测不到 Claude CLI 纯 RTT、入口拓扑与 RTT 实测（主用 `rh.1gh.net`、备用隧道 `:666`、旧 `cloud.f-li.cn:6015` SNI 不可用） | 仓库 [relay-hub/README.md](../relay-hub/README.md)「入口与线路 RTT 实测」与 `2027-01-02a` 节 + [测试套件.md](relay-hub/测试套件.md) 顶部 + 跨仓库 `D:\projs\docs\ARCHITECTURE.md` |
+| relay-hub：看板延迟与中转损耗 | 页头「浏览器延迟」RTT、`?ping=1`、首字节三段（`pre/rty/uph`）与上行网速口径、为什么服务端测不到 Claude CLI 纯 RTT、入口拓扑与 RTT 实测（主用 `rh.1gh.net`、备用隧道 `:666`、旧 `cloud.f-li.cn:6015` 已下线） | 仓库 [relay-hub/README.md](../relay-hub/README.md)「入口与线路 RTT 实测」与 `2027-01-02a` 节 + [测试套件.md](relay-hub/测试套件.md) 顶部 + 跨仓库 `D:\projs\docs\ARCHITECTURE.md` |
 | relay-hub：新 key 与 key 池 | 用户给了新 key / 新分组 / 新备注，要验证、入池、改 `keys.json` | [relay-hub/新key与key池.md](relay-hub/新key与key池.md) |
 | relay-hub：模型能力核验 | 跨模型切换被拒 / 要放开某模型在某 provider 上的能力（上下文、视觉、工具、工具循环中切换）、做最小实测后改 `model_capabilities` | [relay-hub/模型能力核验.md](relay-hub/模型能力核验.md) |
 | relay-hub：对话接口 `/api/llm/**` | 会话/消息存储、上下文预算、压缩召回、`chat.*` 配置、看板 `/__dashboard` 路径或跨项目接入对话 | 仓库 [relay-hub/README.md](../relay-hub/README.md)「对话接口 `/api/llm/**` 完整说明」；跨项目目录 `D:\projs\docs\ARCHITECTURE.md` |

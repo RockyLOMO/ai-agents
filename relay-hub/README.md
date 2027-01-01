@@ -2,11 +2,11 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板 + 对话服务。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、健康检查 `/__relay_proxy_health` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容；看板页面路径自 `2026-12-29a` 起改为 `/__dashboard`（原 `/__relay_proxy_recent` 退役、本地回 404）。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2027-01-02a`（本地已提交待发布），线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2027-01-02a`，线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
-Claude 多上游代理。公网主入口是 `https://rh.1gh.net`（2027-01-02 起；旧公网入口 `cloud.f-li.cn:6015` 当前因 nginx SNI 未配置而握手失败，详见下节），客户端不需要任何本地设置。查询页面叫「relay-hub 中转看板」，地址 `https://rh.1gh.net/__dashboard`（build `2026-12-17g` 起叫 relay-hub / 曾叫 relay-dashboard）。
+Claude 多上游代理。公网主要访问入口是 `https://rh.1gh.net`（旧公网入口 `cloud.f-li.cn:6015` **已下线，不再使用**，详见下节），客户端不需要任何本地设置。查询页面叫「relay-hub 中转看板」，地址 `https://rh.1gh.net/__dashboard`（build `2026-12-17g` 起叫 relay-hub / 曾叫 relay-dashboard）。
 
 当前入口拓扑（2027-01-02 核实）：
 
@@ -26,7 +26,7 @@ AnZhi 本机排障：客户端 → http://127.0.0.1:6016（回环直连本代理
 
 - **公网主入口用 `https://rh.1gh.net`**：当前本机（Youfan-PC）Claude Code 的 `ANTHROPIC_BASE_URL` 已是这个地址。
 - **`http://127.0.0.1:666`（或本机局域网 IP 的 `:666`）是另一条备用隧道入口**：走的是 **frp STCP（`http.rh`）+ KCP 传输，外层再套 `udp2raw` FakeTCP 伪装**（配置文件 `D:\home\.envKeys\frp\vps247\Youfan-PC\frpc.toml` 与 `...\vps247\AnZhi-PC\frpc.toml` 的 `http.rh` / `http.rh.visitor`，直接转到 AnZhi `127.0.0.1:6016`）。它的特点是**不需要域名、证书和 SNI，纯 HTTP 明文接入**，所以能绕过域名/SNI 阻断；代价是**链路长、重传层叠，RTT 高且抖动大**。
-- **旧公网入口 `https://cloud.f-li.cn:6015` 当前不可用**：`proxies/anzhi-base.toml` 的 `new_api_https` 现在是 `type = "tcp"`、`remotePort = 6015` → `localPort = 8443`（2027-01-01 前后的调整，已不再是 `https2http` 插件直连 6016）。流量转到 AnZhi nginx `8443` 后，SNI 是 `cloud.f-li.cn`，而 nginx 只配了 `server_name rh.1gh.net` 的证书，`default_server` 开了 `ssl_reject_handshake on`，所以直接回 TLS alert 112（`tlsv1 unrecognized name`）。在未改 AnZhi nginx / frp 配置前不要用 `6015`（本仓库文档、脚本和默认配置里的地址已在 2027-01-02 统一改为 `rh.1gh.net`；线上 nginx/frp 未动）。
+- **旧公网入口 `cloud.f-li.cn:6015` 已下线（退役），不再使用**：用户于 2027-01-02 明确确认 `cloud.f-li.cn:6015` 已下掉，**`rh.1gh.net` 是主要访问入口**。现状链路上 `proxies/anzhi-base.toml` 里即便还残留 `new_api_https`（`type=tcp`、`remotePort=6015` → `localPort=8443`）的转发，AnZhi nginx `8443` 也只配了 `server_name rh.1gh.net` 的证书，`default_server` 开 `ssl_reject_handshake on`，用 `cloud.f-li.cn` SNI 连接只会得到 TLS alert 112（`tlsv1 unrecognized name`）。本仓库文档、线上检查脚本和默认配置里的地址均已于 2027-01-02 统一改为 `https://rh.1gh.net`；不要再把 `6015` 配给任何客户端或新增引用，也不要为「恢复 6015」去改 nginx/frp。
 - **RTT 实测数字**（客户端 = Youfan-PC；`rh.1gh.net` 与 `127.0.0.1:666` 用各自一条 keep-alive 连接交错各测 40 次 `GET /__relay_proxy_health`（带 Basic Auth、200 JSON）消除时段偏差）：
 
 | 入口 | 协议 / 加密 | 复用连接 RTT 均值 | P50 中位 | P95 | 范围（min ~ max） | 标准差 | 新建连接首请求 |
@@ -38,9 +38,17 @@ AnZhi 本机排障：客户端 → http://127.0.0.1:6016（回环直连本代理
 - **怎么读 `666` 的 RTT**：本机到 `127.0.0.1:666` 的 TCP connect 只要 **~1 ms**，所以 ~600 ms 的大头全在远端隧道和转发，不是本机开销。40 个样本呈明显聚簇：约一半落在 **~415~465 ms** 一档，一部分在 **~605~670 ms** 一档（两档差 ~180~200 ms），另有 `862 / 1009 / 1129 / 1209 / 1421 / 1778 / 1913 ms` 的长尾毛刺——这是 **udp2raw FakeTCP 与 KCP 两层可靠重传叠加（TCP-over-TCP 类重传放大）**叠加 frp STCP 的典型表现。
 - **选型建议**：
   - **Claude CLI 主力（`ANTHROPIC_BASE_URL`）用 `https://rh.1gh.net`**：平均 RTT 比 `666` **低约 341 ms（快一倍）**，而且极其稳定（P95 349 ms vs `666` 的 1778 ms）。走 `666` 当主力等于每轮请求白付约 270~340 ms 额外的网络往返期望，还常撞 1~1.9 秒毛刺。
-  - **`666` 适合当备用兜底**：当域名入口 / 证书 / SNI 被网络策略干扰时，把客户端 `BASE_URL` 临时切到 `http://<本机或内网可达机器>:666`（明文 HTTP，走隧道内 frp TLS）仍能通到同一个 relay-hub（实测线上 `build=2027-01-01a`、pid 9324 与主入口完全一致）。注意它是 HTTP 明文接入（隧道里 frp TLS 加密），公网/不可信机器暴露 `0.0.0.0:666` 时只在受信内网开放；客户端若设了 HTTP 代理，确保 `NO_PROXY` 包含访问 `666` 的主机地址。
+  - **随时复测 RTT（零依赖工具 `tools/rtt-probe.mjs`）**：
+  - 默认一键测 `https://rh.1gh.net` 和 `http://127.0.0.1:666`（交错打 `/__relay_proxy_health`，自动读看板口令、不打印口令，输出复用 RTT / TCP connect / 新建连接 RTT / 实际复用 socket 数以及可直接贴文档的 Markdown 表格）：`node tools/rtt-probe.mjs`。
+  - 常用参数：`--urls https://rh.1gh.net,http://127.0.0.1:666`（自定义线路列表）、`--path /__relay_proxy_health`（默认健康检查，可换 `--path "/__dashboard?ping=1"`——需已上线 `2027-01-02a`）、`--count 40`（每线复用取样次数）、`--warmup 1`、`--interval 25`（ms）、`--cold 5`（新建连接样本数，0 = 不测）、`--timeout 10000`、`--pass-file <口令文件>`、`--no-auth`、`--insecure`（仅自签证书排障）、`--json`（纯 JSON 输出供脚本消费）。多线路默认交错正逆序交替测试以减少时段偏差；输出里 `sockets` 是实际用到的 TCP 连接条数（1 = keep-alive 完全复用成功）。
+  - 该工具交付前实测（`node tools/rtt-probe.mjs --count 40 --cold 5`，2027-01-02）：`https://rh.1gh.net` 回 `200×41`、`build=2027-01-01a`、`sockets=1`，复用 RTT **均值 328.4 ms / P50 328.4 ms / P95 333.9 ms**（sd 3.9 ms，min 321.2 ~ max 342.1 ms，TCP connect 150.3 ms，新建连接均值 790.7 ms）；`http://127.0.0.1:666` 回 `200×41`、`sockets=1`，复用 RTT **均值 648.9 ms / P50 625.3 ms / P95 1540.3 ms**（sd 343.7 ms，min 418.7 ~ max 2306.6 ms，TCP connect 1.2 ms，新建连接均值 903.8 ms）——与上面首轮 40 次结论一致（主入口约 330 ms 级极稳，备用 `:666` 约 650 ms 级且抖动大）。
+- **随时复测 RTT（零依赖工具 `tools/rtt-probe.mjs`）**：
+  - 默认一键测 `https://rh.1gh.net` 和 `http://127.0.0.1:666`（交错打 `/__relay_proxy_health`，自动读看板口令、不打印口令，输出复用 RTT / TCP connect / 新建连接 RTT / 实际复用 socket 数以及可直接贴文档的 Markdown 表格）：`node tools/rtt-probe.mjs`。
+  - 常用参数：`--urls https://rh.1gh.net,http://127.0.0.1:666`（自定义线路列表）、`--path /__relay_proxy_health`（默认健康检查，可换 `--path "/__dashboard?ping=1"`——需已上线 `2027-01-02a`）、`--count 40`（每线复用取样次数）、`--warmup 1`、`--interval 25`（ms）、`--cold 5`（新建连接样本数，0 = 不测）、`--timeout 10000`、`--pass-file <口令文件>`、`--no-auth`、`--insecure`（仅自签证书排障）、`--json`（纯 JSON 输出供脚本消费）。多线路默认交错正逆序交替测试以减少时段偏差；输出里 `sockets` 是实际用到的 TCP 连接条数（1 = keep-alive 完全复用成功）。
+  - 该工具交付前实测（`node tools/rtt-probe.mjs --count 40 --cold 5`，2027-01-02）：`https://rh.1gh.net` 回 `200×41`、`build=2027-01-01a`、`sockets=1`，复用 RTT **均值 328.4 ms / P50 328.4 ms / P95 333.9 ms**（sd 3.9 ms，min 321.2 ~ max 342.1 ms，TCP connect 150.3 ms，新建连接均值 790.7 ms）；`http://127.0.0.1:666` 回 `200×41`、`sockets=1`，复用 RTT **均值 648.9 ms / P50 625.3 ms / P95 1540.3 ms**（sd 343.7 ms，min 418.7 ~ max 2306.6 ms，TCP connect 1.2 ms，新建连接均值 903.8 ms）——与上面首轮 40 次结论一致（主入口约 330 ms 级极稳，备用 `:666` 约 650 ms 级且抖动大）。
+- **`666` 适合当备用兜底**：当域名入口 / 证书 / SNI 被网络策略干扰时，把客户端 `BASE_URL` 临时切到 `http://<本机或内网可达机器>:666`（明文 HTTP，走隧道内 frp TLS）仍能通到同一个 relay-hub（实测线上 `build=2027-01-01a`、pid 9324 与主入口完全一致）。注意它是 HTTP 明文接入（隧道里 frp TLS 加密），公网/不可信机器暴露 `0.0.0.0:666` 时只在受信内网开放；客户端若设了 HTTP 代理，确保 `NO_PROXY` 包含访问 `666` 的主机地址。
 
-## 2027-01-02a 看板「浏览器延迟」平均 RTT + 首字节三段分解与客户端上行网速（本地完成，待批准发布）
+## 2027-01-02a 看板「浏览器延迟」平均 RTT + 首字节三段分解与客户端上行网速
 
 - **背景**：想知道① 打开看板的浏览器到 relay-hub 服务端平均延迟多少（每次刷新算一下，不需要实时）；② 转发一个请求（如 Claude CLI）网速多少、relay-hub 中转相比直连多花了多少时间。答案分「服务端能精确算的」和「服务端测不到的」两半：
   - **服务端能精确算**：每次请求在代理侧的耗时构成、动态并发排队、重试 / 换 key / 兜底段耗时、客户端 → relay-hub 的请求体上传吞吐、relay → 上游应答首字节耗时、上游 TCP RTT（原有 `upstreamHealth.rttMs`）。代理代码本身的纯路由 / 转发开销历来实测只有十几毫秒级（见下「性能：代理有没有拖慢请求」）。
@@ -73,7 +81,7 @@ AnZhi 本机排障：客户端 → http://127.0.0.1:6016（回环直连本代理
   4. **第一程上传网速（客户端 → relay-hub 带宽差）**：看「客户端上行 Mbps」和单条 `客户端上传 Xms`。客户端→relay-hub 这一程传的是**未压缩原 body**（relay-hub 的 gzip 只压缩 relay→上游那一程）：如果某客户端到隧道入口只有 6~8 Mbps，5 MB 原 body 光上传就要 5~7 秒——这是大 body 场景「中转比直连慢几秒」最现实的原因之一，且从客户端侧能直接看出来。
   5. **想要更精确的「直连基线对照」（可选下一步，未包含在本版）**：在 Claude CLI 所在机器跑一个小探针脚本，用 keep-alive 热连接分别向「上游直连地址」和「relay-hub 入口」发**无效 key 的最小 POST**（上游/网关回 401，不跑模型、不花 token），对比两边纯网络往返 RTT；或再发固定大小（如 500 KB / 2 MB）的 401 探测对比第一程上传吞吐，两者之差就是这条链路的真实「直连 vs 中转」网络损耗。看板浏览器本身因为跨域（CORS）无法直接请求上游 API 测直连，所以直连基线必须由客户端侧脚本（或本地带时间戳的测量代理）提供。
 
-- **测试与发布**：新增独立聚焦套件 `.ai-agents/relay-hub/scripts/test_latency_dash.mjs`（`LD01–LD12`，已收录 `run_all.ps1`；`test_latency_dash.mjs` 用冻结假时钟精确拨出 `pre=120, rty=0, uph=250, ttfb=370`、覆盖 `StreamBody` 边收边发打点、`.chain-sum` 与悬停文案与 14 列不变、无头 Edge 首屏/手动刷新/SPA 切 tab 保留/1366/390/320 无溢出/零异常），加上 `test_persist.mjs`（`2p2`、`2u2` 分段字段落盘读回）与 `test_routing_core.mjs`（`F3z1–F3z4` `recentOf` 归一）。`test_settings.mjs` 未改（HEAD 原版自身有写死 `BUILD='2026-12-25c'` 导致 `start()` 超时及后续 7m/9a 既有漂移失败，红绿对照已在 HEAD 复现，明细见 `.ai-agents/relay-hub/测试套件.md` 顶部 `2027-01-02a`）。`core` 模块数与依赖 DAG 未变。快照 `builds/relay-retry-proxy.2027-01-02a/`（入口 SHA-256 前 16 `CD0A8693876AB20A`）。**本地完成，未 push、未部署**（按锁定约束发布需用户明确同意）。
+- **测试与发布**：新增独立聚焦套件 `.ai-agents/relay-hub/scripts/test_latency_dash.mjs`（`LD01–LD12`，已收录 `run_all.ps1`；`test_latency_dash.mjs` 用冻结假时钟精确拨出 `pre=120, rty=0, uph=250, ttfb=370`、覆盖 `StreamBody` 边收边发打点、`.chain-sum` 与悬停文案与 14 列不变、无头 Edge 首屏/手动刷新/SPA 切 tab 保留/1366/390/320 无溢出/零异常），加上 `test_persist.mjs`（`2p2`、`2u2` 分段字段落盘读回）与 `test_routing_core.mjs`（`F3z1–F3z4` `recentOf` 归一）。`test_settings.mjs` 未改（HEAD 原版自身有写死 `BUILD='2026-12-25c'` 导致 `start()` 超时及后续 7m/9a 既有漂移失败，红绿对照已在 HEAD 复现，明细见 `.ai-agents/relay-hub/测试套件.md` 顶部 `2027-01-02a`）。`core` 模块数与依赖 DAG 未变。快照 `builds/relay-retry-proxy.2027-01-02a/`（入口 SHA-256 前 16 `CD0A8693876AB20A`）。随本次 push 经 `.github/workflows/deploy-relay-hub.yml` 发布上线（上线实测记录见 `.ai-agents/handoff.md` 与 `.ai-agents/relay-hub/测试套件.md`）。
 
 
 ## 2027-01-01a 上游 `/v1/messages` 413 → 400 `prompt is too long` 触发客户端自动压缩（已上线 AnZhi）
@@ -780,7 +788,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 
 `https://rh.1gh.net/__dashboard`
 
-备用打开方式：AnZhi 本机 `http://127.0.0.1:6016/__dashboard`（回环直连，同样要口令）；备用隧道 `http://<本机>:666/__dashboard`（纯 HTTP，隧道 RTT 较高见顶部实测表）。旧公网地址 `https://cloud.f-li.cn:6015/__dashboard` 当前不可用（SNI 未配）。
+备用打开方式：AnZhi 本机 `http://127.0.0.1:6016/__dashboard`（回环直连，同样要口令）；备用隧道 `http://<本机>:666/__dashboard`（纯 HTTP，隧道 RTT 较高见顶部实测表）。旧公网地址 `cloud.f-li.cn:6015/__dashboard` **已下线**，不要再用。
 
 > **网址改名（`2026-12-29a` 起）**：看板及全部看板写接口从 `/__relay_proxy_recent` 迁到 `/__dashboard`（查询参数 `?json=1` / `?ajax=1` / `?settings=1` / `?ping=1`（2027-01-02a 起测延迟轻量探针） / `?force=1` / `?note=1` / `?priority=1` / `?settings=1` / `?save=1` / `?reset=1` / `?go_free_refresh=1` / `?upstream_check=1` 不变，Basic Auth 与 realm 不变）。旧地址 `/__relay_proxy_recent` **本地回 404、绝不转发给上游**；`/v1/*` 客户端调用路径和 `/__relay_proxy_health`、响应头 `x-relay-proxy*` 都不变。收藏夹或外部脚本里的旧网址请改到 `/__dashboard`。部署切换模板 `deploy-switch.tpl.ps1` 同时兼容切换前旧进程（先试 `/__dashboard` 再回退 `/__relay_proxy_recent`）。
 
@@ -858,8 +866,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 
 ## 统计工具（按需，在 `tools\`）
 
-三个零依赖脚本，输出里只有"序号(末 4 位)"，不打印 key。
+四个零依赖脚本；key 相关工具输出里只有"序号(末 4 位)"，均不打印 key 或口令。
 
+- `node tools\rtt-probe.mjs [--urls u1,u2] [--path /__relay_proxy_health] [--count 40] [--json]`：**入口线路 RTT 对比工具**（2027-01-02a 新增），默认测 `https://rh.1gh.net` 与 `http://127.0.0.1:666`，输出 TCP connect、复用 HTTP RTT（均值/P50/P95/min/max/标准差/socket 复用数）与新建连接 RTT，支持 `--json`；口令从 `recent-page-password.txt` 读且不打印。详见上面「入口与线路 RTT 实测」节。
 - `node tools\key-stats.mjs [--model glm-5.4] [--since 6h] [--rows] [--pairs]`：**只读代理日志，不发请求**。给出每个 key 的成败次数、整个池子"全挂 / 全好 / 抖动"的时段，以及哪些 key 像是走同一个上游。在 AnZhi-PC 上直接跑（默认读那里的日志）；在别的机器上把日志喂给标准输入：`ssh … "type <日志路径>" | node tools\key-stats.mjs`。
 - `node tools\key-probe.mjs [--rounds 5] [--interval 20] [--sequential]`：**同步探测，有成本**（每轮每个 key 一个最小请求）。打印"同一时刻哪些 key 能用、哪些不能用"。直连中转本体，不经代理。
 
