@@ -2,19 +2,43 @@
 
 > **项目名：relay-hub**（2026-12-18 改名，原 `reply-hub` / `relay-dashboard`）。就是这一个中转入口守卫 / 重试代理 + 看板 + 对话服务。仓库目录已改为 `relay-hub\`、脚本和文档目录改为 `.ai-agents\relay-hub\`、页面标题和页头改为「`relay-hub 中转看板`」；入口文件名仍为 `relay-retry-proxy.mjs`、AnZhi-PC 线上运行目录暂仍为 `D:\relay-dashboard`、健康检查 `/__relay_proxy_health` 与响应头 `x-relay-proxy*` 不变，以保持客户端与 frp 无缝兼容；看板页面路径自 `2026-12-29a` 起改为 `/__dashboard`（原 `/__relay_proxy_recent` 退役、本地回 404）。
 
-开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2027-01-01a`，线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
+开发母本在本仓库 `relay-hub\`（build `2026-12-17a` 起为多文件，`2026-12-19a` 扩展为 `relay-retry-proxy.mjs` 入口 + `core\*.mjs` 模块，`2026-12-29a` 新增 10 个 `core\chat-*.mjs` 后共 19 个 `core` 模块，复制时整份一起；开发母本当前构建 `2027-01-02a`（本地已提交待发布），线上版本和开关以健康接口 `/__relay_proxy_health` 的 `build` 字段为准）。AnZhi-PC 只从 `D:\relay-dashboard` 跑（与 `D:\rx-mimic` 同级，不在 Syncthing 里）。key 池仍是 `D:\home\.envKeys\relay-retry\keys.json`。
 
 # relay-retry-proxy（入口版）
 
-Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经过它，客户端不需要任何本地设置。查询页面叫「relay-hub 中转看板」（build `2026-12-17g` 起；16h–17f 曾叫「relay-dashboard 中转看板」）。
+Claude 多上游代理。公网主入口是 `https://rh.1gh.net`（2027-01-02 起；旧公网入口 `cloud.f-li.cn:6015` 当前因 nginx SNI 未配置而握手失败，详见下节），客户端不需要任何本地设置。查询页面叫「relay-hub 中转看板」，地址 `https://rh.1gh.net/__dashboard`（build `2026-12-17g` 起叫 relay-hub / 曾叫 relay-dashboard）。
+
+当前入口拓扑（2027-01-02 核实）：
 
 ```
-客户端 → cloud.f-li.cn:6015（frps）
-       → 隧道 → AnZhi-PC 的 frpc：new_api_https，https2http 插件，在这里解 TLS
-       → 本代理 127.0.0.1:6016
-       → 默认 https://new-api.gaojihealth.cn
+主入口（推荐）：客户端 → https://rh.1gh.net（DNS → f-li.cn VPS 202.91.34.9，frps type="https" vhost rh-fli）
+             → frp 隧道 → AnZhi-PC 的 frpc → AnZhi nginx 127.0.0.1:8443（server_name rh.1gh.net，在这里解 TLS）
+             → 本代理 http://127.0.0.1:6016（纯 HTTP keep-alive）
+备用隧道（本机/内网）：客户端 → http://<本机IP 或 127.0.0.1>:666（本机 frpc 的 STCP visitor http.rh.visitor，vps247 配置，明文 HTTP）
+             → udp2raw（FakeTCP，127.0.0.1:24770 → 182.255.85.247:24771）→ vps247 frps（KCP）
+             → AnZhi 的 frpc STCP http.rh → 本代理 http://127.0.0.1:6016（不过 nginx，纯 HTTP）
+AnZhi 本机排障：客户端 → http://127.0.0.1:6016（回环直连本代理，纯 HTTP，仍需 Basic Auth）
+本代理 → 默认上游 https://new-api.gaojihealth.cn
        → DeepSeek V4.1 Flash https://opencode.ai/inference/go/anthropic
 ```
+
+## 入口与线路 RTT 实测（2027-01-02 实测更新）
+
+- **公网主入口用 `https://rh.1gh.net`**：当前本机（Youfan-PC）Claude Code 的 `ANTHROPIC_BASE_URL` 已是这个地址。
+- **`http://127.0.0.1:666`（或本机局域网 IP 的 `:666`）是另一条备用隧道入口**：走的是 **frp STCP（`http.rh`）+ KCP 传输，外层再套 `udp2raw` FakeTCP 伪装**（配置文件 `D:\home\.envKeys\frp\vps247\Youfan-PC\frpc.toml` 与 `...\vps247\AnZhi-PC\frpc.toml` 的 `http.rh` / `http.rh.visitor`，直接转到 AnZhi `127.0.0.1:6016`）。它的特点是**不需要域名、证书和 SNI，纯 HTTP 明文接入**，所以能绕过域名/SNI 阻断；代价是**链路长、重传层叠，RTT 高且抖动大**。
+- **旧公网入口 `https://cloud.f-li.cn:6015` 当前不可用**：`proxies/anzhi-base.toml` 的 `new_api_https` 现在是 `type = "tcp"`、`remotePort = 6015` → `localPort = 8443`（2027-01-01 前后的调整，已不再是 `https2http` 插件直连 6016）。流量转到 AnZhi nginx `8443` 后，SNI 是 `cloud.f-li.cn`，而 nginx 只配了 `server_name rh.1gh.net` 的证书，`default_server` 开了 `ssl_reject_handshake on`，所以直接回 TLS alert 112（`tlsv1 unrecognized name`）。在未改 AnZhi nginx / frp 配置前不要用 `6015`（本仓库文档、脚本和默认配置里的地址已在 2027-01-02 统一改为 `rh.1gh.net`；线上 nginx/frp 未动）。
+- **RTT 实测数字**（客户端 = Youfan-PC；`rh.1gh.net` 与 `127.0.0.1:666` 用各自一条 keep-alive 连接交错各测 40 次 `GET /__relay_proxy_health`（带 Basic Auth、200 JSON）消除时段偏差）：
+
+| 入口 | 协议 / 加密 | 复用连接 RTT 均值 | P50 中位 | P95 | 范围（min ~ max） | 标准差 | 新建连接首请求 |
+|---|---|---|---|---|---|---|---|
+| `https://rh.1gh.net` | HTTPS（TLS 在 AnZhi nginx 终止） | **340.5 ms** | **338.8 ms** | **349.2 ms** | 332.7 ~ 398.9 ms | **9.9 ms** | ≈700 ~ 760 ms（含 TCP+TLS 握手） |
+| `http://127.0.0.1:666` | 纯 HTTP（隧道内 frp TLS + udp2raw/KCP） | **681.8 ms** | **605.7 ms** | **1777.7 ms**（P90 = 1209 ms） | 414.6 ~ 1912.6 ms | **365 ms** | ≈607 ~ 1387 ms |
+| AnZhi 本机 `http://127.0.0.1:6016` | 纯 HTTP 回环 | **≈2.8 ms**（15 次稳态 2.6 ~ 3.2 ms） | ≈2.8 ms | ≈3.2 ms | — | — | 首次含 JIT 约 100 ms |
+
+- **怎么读 `666` 的 RTT**：本机到 `127.0.0.1:666` 的 TCP connect 只要 **~1 ms**，所以 ~600 ms 的大头全在远端隧道和转发，不是本机开销。40 个样本呈明显聚簇：约一半落在 **~415~465 ms** 一档，一部分在 **~605~670 ms** 一档（两档差 ~180~200 ms），另有 `862 / 1009 / 1129 / 1209 / 1421 / 1778 / 1913 ms` 的长尾毛刺——这是 **udp2raw FakeTCP 与 KCP 两层可靠重传叠加（TCP-over-TCP 类重传放大）**叠加 frp STCP 的典型表现。
+- **选型建议**：
+  - **Claude CLI 主力（`ANTHROPIC_BASE_URL`）用 `https://rh.1gh.net`**：平均 RTT 比 `666` **低约 341 ms（快一倍）**，而且极其稳定（P95 349 ms vs `666` 的 1778 ms）。走 `666` 当主力等于每轮请求白付约 270~340 ms 额外的网络往返期望，还常撞 1~1.9 秒毛刺。
+  - **`666` 适合当备用兜底**：当域名入口 / 证书 / SNI 被网络策略干扰时，把客户端 `BASE_URL` 临时切到 `http://<本机或内网可达机器>:666`（明文 HTTP，走隧道内 frp TLS）仍能通到同一个 relay-hub（实测线上 `build=2027-01-01a`、pid 9324 与主入口完全一致）。注意它是 HTTP 明文接入（隧道里 frp TLS 加密），公网/不可信机器暴露 `0.0.0.0:666` 时只在受信内网开放；客户端若设了 HTTP 代理，确保 `NO_PROXY` 包含访问 `666` 的主机地址。
 
 ## 2027-01-02a 看板「浏览器延迟」平均 RTT + 首字节三段分解与客户端上行网速（本地完成，待批准发布）
 
@@ -154,7 +178,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 #### 上线顺序与兼容性提醒（执行前需用户批准）
 
-1. **凭证与配置**：往 `D:\home\.envKeys\relay-retry\keys.json` 的 `allow`（或复用 `keys`）加一把供程序调用的 token；在 `D:\home\.envKeys\services.json` 增加 `"relay-hub": { "defaults": { "baseUrl": "https://cloud.f-li.cn:6015" }, "projects": { "xiaowang": { "token": "<同一 token>" } } }`（或在 AnZhi `D:\xiaowang\production.env` 设 `CHAT_RELAY_BASE_URL` / `CHAT_RELAY_TOKEN`）。可选在 AnZhi `D:\relay-dashboard\relay-proxy.config.json` 写 `chat` 节（不写也有默认值）。xiaofan-hub 侧默认 `llmChatRelay.apiKey` 为空时会取第一个可用 `llmProviders.apiKey`——该 key 若是 new-api 的 key 而非 relay-hub `keys ∪ allow` 里的凭证，必须在 Apollo `app.voiceAI.llmChatRelay.apiKey` 或 `env.bat` 的 `LLM_CHAT_RELAY_API_KEY` 显式配 relay-hub 认可的 token。
+1. **凭证与配置**：往 `D:\home\.envKeys\relay-retry\keys.json` 的 `allow`（或复用 `keys`）加一把供程序调用的 token；在 `D:\home\.envKeys\services.json` 增加 `"relay-hub": { "defaults": { "baseUrl": "https://rh.1gh.net" }, "projects": { "xiaowang": { "token": "<同一 token>" } } }`（或在 AnZhi `D:\xiaowang\production.env` 设 `CHAT_RELAY_BASE_URL` / `CHAT_RELAY_TOKEN`）。可选在 AnZhi `D:\relay-dashboard\relay-proxy.config.json` 写 `chat` 节（不写也有默认值）。xiaofan-hub 侧默认 `llmChatRelay.apiKey` 为空时会取第一个可用 `llmProviders.apiKey`——该 key 若是 new-api 的 key 而非 relay-hub `keys ∪ allow` 里的凭证，必须在 Apollo `app.voiceAI.llmChatRelay.apiKey` 或 `env.bat` 的 `LLM_CHAT_RELAY_API_KEY` 显式配 relay-hub 认可的 token。
 2. **先上 relay-hub 并验证**：发布 relay-hub（`deploy_anzhi.ps1` 或 CI），确认 `/__relay_proxy_health` 的 `build=2026-12-29a` 且 `chat.enabled=true`，并用上面 token 实测一次 `POST /api/llm/chat` SSE 与 `/__dashboard?json=1` Basic Auth。注意看板旧书签/外部脚本要改成 `/__dashboard`（旧路径已 404）。
 3. **再上 xiaofan-home-hub**：发新 hub jar 并重启（`deploy\xiaofan-home-deploy.bat hub`）。**旧 H2 聊天历史不迁移**：旧 `chatId` 在 relay-hub 回 `会话不存在`，客户端重新建会话即可。
 4. **最后上 xiaowang**：push 触发部署（确保 `services.json` 的 `relay-hub` 节已同步到 AnZhi `D:\home\.envKeys\services.json`）。`xiaowang` 对旧 `chatId` 有 `missing-chat` 自动重发兜底，用户无感开新会话；回滚顺序相反（先回 xiaowang 配置或代码，再回 hub）。
@@ -374,7 +398,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 
 ## 2026-12-19d 免费编码和聊天
 
-用 Anthropic Messages 客户端向 `https://cloud.f-li.cn:6015/v1/messages` 发送请求，凭据仍使用 relay 客户端 key。
+用 Anthropic Messages 客户端向 `https://rh.1gh.net/v1/messages` 发送请求，凭据仍使用 relay 客户端 key。
 
 | 模型名 | 用途 | 选取规则 |
 |---|---|---|
@@ -738,7 +762,7 @@ Claude 多上游代理。所有走 `https://cloud.f-li.cn:6015` 的请求都经�
 ## 运行方式
 
 - 计划任务 `relay-retry-proxy`：开机 25 秒后以 SYSTEM 启动 `relay-retry-proxy.bat`，bat 里循环拉起 node（异常退出 5 秒后重启）。
-- **任务停了，`cloud.f-li.cn:6015` 这个入口就整体不可用。**
+- **任务停了，relay-hub 的全部入口都拿不到正常应答**（公网 `https://rh.1gh.net` 与旧 `6015` 转发后端都是它，备用隧道 `:666` 直连的也是它）。
 - 日志：`C:\Users\AnZhi\AppData\Local\Temp\relay-proxy\relay-proxy.log`（故意不放在本目录，`D:\home\.app` 是 Syncthing 同步目录）。
 
 ## 日常操作
@@ -754,7 +778,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 
 ## 查询页面
 
-`https://cloud.f-li.cn:6015/__dashboard`
+`https://rh.1gh.net/__dashboard`
+
+备用打开方式：AnZhi 本机 `http://127.0.0.1:6016/__dashboard`（回环直连，同样要口令）；备用隧道 `http://<本机>:666/__dashboard`（纯 HTTP，隧道 RTT 较高见顶部实测表）。旧公网地址 `https://cloud.f-li.cn:6015/__dashboard` 当前不可用（SNI 未配）。
 
 > **网址改名（`2026-12-29a` 起）**：看板及全部看板写接口从 `/__relay_proxy_recent` 迁到 `/__dashboard`（查询参数 `?json=1` / `?ajax=1` / `?settings=1` / `?ping=1`（2027-01-02a 起测延迟轻量探针） / `?force=1` / `?note=1` / `?priority=1` / `?settings=1` / `?save=1` / `?reset=1` / `?go_free_refresh=1` / `?upstream_check=1` 不变，Basic Auth 与 realm 不变）。旧地址 `/__relay_proxy_recent` **本地回 404、绝不转发给上游**；`/v1/*` 客户端调用路径和 `/__relay_proxy_health`、响应头 `x-relay-proxy*` 都不变。收藏夹或外部脚本里的旧网址请改到 `/__dashboard`。部署切换模板 `deploy-switch.tpl.ps1` 同时兼容切换前旧进程（先试 `/__dashboard` 再回退 `/__relay_proxy_recent`）。
 
@@ -828,7 +854,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 
 还剩一处不在代理手里，没动：
 
-- **客户端 → 入口 → AnZhi-PC 这一段**（请求体的第一程）：从 Xsy-PC 实测只有约 6 Mbps（别的客户端快得多，1.4 MB 约 0.4 秒就到了）。frp 自带的压缩（frpc 的 `transport.useCompression`，只有开 / 关、没有档位）对这个入口**没用**：`new_api_https` 是 `tcp` + `https2http` 插件，证书在 AnZhi-PC 上，TLS 到了 frpc 才解开，隧道里跑的是密文，压不动（2026-12-10 核对配置后没有开）。要压这一程只能在云服务器上先解 TLS 再压，等于在云服务器上再加一跳，没有做。
+- **客户端 → 入口 → AnZhi-PC 这一段**（请求体的第一程）：2026-12-10 从 Xsy-PC 经旧入口实测只有约 6 Mbps（别的客户端快得多，1.4 MB 约 0.4 秒就到了）。frp 自带的压缩（frpc 的 `transport.useCompression`，只有开 / 关、没有档位）对这个入口**没用**：现在主入口 `rh.1gh.net` 走 frps https vhost 到 AnZhi 隧道、TLS 在 AnZhi nginx 才解开，隧道里跑的是密文流，压不动（2026-12-10 核对旧 `new_api_https` 时同样是密文结论，配置后来调整但「隧道内密文压不动」不变）。要压这一程只能在云服务器上先解 TLS 再压，等于在云服务器上再加一跳，没有做。
 
 ## 统计工具（按需，在 `tools\`）
 
@@ -846,8 +872,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\relay-dashboard\Install-R
 - **16h 起查询页面的「设置」对话框能直接改**（保存即生效，不用手改文件）：刷新间隔、夜间规则、会话分流的两个开关和空闲分钟数、组内选 key 的策略和时长、New API 各分组的组间权重、兜底链等路由配置。见上面 16h 那一节。
 - 手改文件也一样：改兜底链（`fallbacks`）、匹配规则、熔断时长、回探间隔（`fallback_probe_ms`）、重试间隔、请求体压缩（`upstream_gzip_level` / `upstream_gzip_min_bytes`）、边收边压边发（`upstream_stream`）、强制模型开关（`claude_session_force`，16f）：保存后 2 秒内生效。`key_error_pattern`（哪些报文算"这个 key 自身的问题"——换 key 就解决，包括 401 / 被封 / 自身额度·频率限额、**`[1302]` 账户速率限制（12-14f 起，同一请求换 key 试同一个模型）**、"分组下没有这个模型"、"令牌无权访问模型"；不用配：默认已经把中转的中英文提示语都写全了，含 `This token has no access to model …`）也一样。
 - 改 `upstream` / `port` / `max_concurrent` / `log_file`：要 `-Action Restart`。
-- 改 frp 那一侧（插件、端口、证书）：`D:\home\.envKeys\frp\AnZhi-PC\proxies\anzhi-base.toml` 里的 `new_api_https`，改完用 `Restart-Frp.bat` 重启 frpc。
+- 改 frp / 入口那一侧（属线上配置变更，先问用户并先备份）：主入口 `rh.1gh.net` 的 vhost 在 `D:\home\.envKeys\frp\AnZhi-PC\fli-frpc.toml`（`rh-fli`），旧 `6015` 的 TCP 转发在 `...\proxies\anzhi-base.toml`（`new_api_https`），TLS 证书与 `server_name` 在 AnZhi `D:\home\.app\devices\AnZhi-PC\nginx\conf\nginx.conf`（`127.0.0.1:8443`）；备用隧道 `666` 在本机 `D:\home\.envKeys\frp\vps247\` 下各机 `frpc.toml`（`http.rh` / `http.rh.visitor`）。
 
-## 回滚（让入口绕过代理直连中转）
+## 回滚与入口逃生
 
-把 `anzhi-base.toml` 里 `new_api_https` 的插件从 `https2http` 改回 `https2https`、`localAddr` 改回 `new-api.gaojihealth.cn:443`，再 `Restart-Frp.bat`。同目录有改动前的备份 `anzhi-base.toml.bak-20261208`。
+- **代理版本回滚**：按 `.ai-agents/relay-hub/部署与回滚.md` 的「回滚」节用 `builds/` 快照与 `backup-*` 回滚（不要用改 frp 代替版本回滚）。
+- **代理进程本身起不来时的入口逃生**：当前链路是「frps（`rh-fli` / `new_api_https`）→ AnZhi nginx `127.0.0.1:8443`（`server_name rh.1gh.net`）→ `127.0.0.1:6016`」。现配置里**已经没有 `https2http` 插件**，**不要再照抄旧版「把 `anzhi-base.toml` 插件从 `https2http` 改成 `https2https`、`localAddr` 改 `new-api.gaojihealth.cn:443`」的做法**（会写出无效/冲突配置；`proxies/anzhi-base.toml` 里还定义了 `anzhi_rdp`，直接拿 `retired-web-20270101/anzhi-base.toml` 覆盖会报 `proxy name [anzhi_rdp] is duplicated`，`restore-6015-20270101/apply.log` 实测报过这个错）。
+- 真要绕过代理直连公司中转（`new-api.gaojihealth.cn`）：属于线上 frp/nginx 变更，必须先备份现 `proxies/anzhi-base.toml`、`fli-frpc.toml` 与 `nginx.conf`、经用户批准后，单独改 nginx 的 `proxy_pass` 到可用后端或另加指向 `new-api.gaojihealth.cn` 的反代入口并验证 TLS/Host，重启前用 `frpc verify -c` 与 `nginx -t` 预检。历史备份 `anzhi-base.toml.bak-20261208` 与 `retired-web-20270101/` 只作历史对照，不直接覆盖。

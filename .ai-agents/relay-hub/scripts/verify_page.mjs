@@ -1,4 +1,4 @@
-// verify_page.mjs — 经入口 https://cloud.f-li.cn:6015 检查线上的查询页面（整页、?ajax=1、三个 tab、JSON）。口令从本地凭据文件读，经 curl 的配置.stdin 传入，不进命令行、不打印。
+// verify_page.mjs — 经入口 https://rh.1gh.net 检查线上的查询页面（整页、?ajax=1、三个 tab、JSON）。口令从本地凭据文件读，经 curl 的配置.stdin 传入，不进命令行、不打印。
 // 用法: node verify_page.mjs [build] [保存网页的目录]
 // 2026-12-16h 起还看：页面改名和"设置"对话框、刷新间隔、夜间规则那一行、会话备注的 ✎，以及设置接口（只读 + 注定校验不过的保存 → 400，线上什么都不改）。
 // 2026-12-17a 起：night 多 graceSeconds / policy，设置多 policy / config，pool.pick 是 session-sticky 或 sticky；GET ?save=1 只能回 405（写操作只认 POST + 口令）。
@@ -8,7 +8,7 @@ const BUILD = process.argv[2] || '2026-12-25c', outDir = process.argv[3] || '';
 const lines = fs.readFileSync('D:/home/.envKeys/relay-retry/recent-page-password.txt', 'utf8').split(/\r?\n/);
 const user = (lines[2].match(/用户名：\s*(\S+)/) || [])[1], pass = (lines[3].match(/口令：\s*(\S+)/) || [])[1];
 if (!user || !pass) throw new Error('credential file format changed');
-const base = 'https://cloud.f-li.cn:6015/__dashboard';
+const base = 'https://rh.1gh.net/__dashboard';
 const CRLF2 = String.fromCharCode(13, 10, 13, 10);
 function get(auth, suffix = '') {                                   // 返回 { status, build, body }。本机 curl 走正向代理（HTTPS_PROXY），响应头前面会多一段 CONNECT 的 "200 Connection established"，状态码以 curl 自己报的为准
   const out = execFileSync('curl.exe', ['-s', '-m', '25', '-D', '-', '-w', '\n__STATUS__%{http_code}', '-K', '-', base + suffix], { input: auth ? `user = "${auth}"\n` : '', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });

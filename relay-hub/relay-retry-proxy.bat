@@ -3,7 +3,7 @@ setlocal EnableExtensions
 title relay-retry-proxy
 cd /d "%~dp0"
 
-REM Relay entrance guard: frp entrance cloud.f-li.cn:6015 -> frpc (https2http) -> this proxy (127.0.0.1:6016) -> new-api.
+REM Relay entrance guard: https://rh.1gh.net -> frps https vhost -> tunnel -> nginx 127.0.0.1:8443 (TLS) -> this proxy (127.0.0.1:6016) -> new-api.
 REM Started by the scheduled task "relay-retry-proxy" (SYSTEM, at startup, see Install-RelayProxyTask.ps1).
 REM Loops: if node exits with an error it is restarted after 5s. node exits 0 only when another instance already owns the
 REM port, in that case stop looping instead of fighting it.

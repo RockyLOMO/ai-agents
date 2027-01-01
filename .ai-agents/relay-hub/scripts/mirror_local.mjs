@@ -82,7 +82,7 @@ const port = await freePort(), relay = 'http://127.0.0.1:' + port, stubPort = aw
 
 // ---- 入口：只改 Host（代理据此判断"不是本机直连"） ----
 const gate = http.createServer((req, res) => {
-  const p = http.request({ host: '127.0.0.1', port, path: req.url, method: req.method, headers: { ...req.headers, host: 'cloud.f-li.cn:6015' } }, r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+  const p = http.request({ host: '127.0.0.1', port, path: req.url, method: req.method, headers: { ...req.headers, host: 'rh.1gh.net' } }, r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
   p.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
   req.pipe(p);
 }).listen(stubPort, '127.0.0.1');
@@ -174,8 +174,8 @@ try {
     const a2 = src2.indexOf('const lines = fs.readFileSync('), b2 = src2.indexOf('const url = ');
     if (a2 < 0 || b2 < 0) throw Error('test_live.mjs 头部变了，改写点找不到');
     const viaGate = 'http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@127.0.0.1:' + stubPort + '/';
-    const p2 = src2.slice(0, a2) + `const user = '${USER}', pass = '${PW}';\n` + src2.slice(b2).replace("const url = 'https://cloud.f-li.cn:6015/__dashboard';", `const url = '${stub}/__dashboard';`).replace('https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@cloud.f-li.cn:6015/', () => viaGate);
-    if (/envKeys|cloud\.f-li\.cn/.test(p2)) throw Error('test_live 副本里还有线上入口或口令文件');
+    const p2 = src2.slice(0, a2) + `const user = '${USER}', pass = '${PW}';\n` + src2.slice(b2).replace("const url = 'https://rh.1gh.net/__dashboard';", `const url = '${stub}/__dashboard';`).replace('https://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@rh.1gh.net/', () => viaGate);
+    if (/envKeys|cloud\.f-li\.cn|rh\.1gh\.net/.test(p2)) throw Error('test_live 副本里还有线上入口或口令文件');
     const file2 = path.join(root, 'test_live_copy.mjs'); fs.writeFileSync(file2, p2);
     const r2 = await run([file2]);
     out += '\n--- test_live.mjs（镜像）---\n' + r2.so + (r2.se ? '\n[stderr] ' + r2.se : '') + (r2.code ? `\n[exit ${r2.code}]` : '');

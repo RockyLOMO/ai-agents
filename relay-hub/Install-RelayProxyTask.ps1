@@ -4,7 +4,7 @@
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File Install-RelayProxyTask.ps1 [-Action Add|Query|Start|Stop|Restart|Delete]
 #   Add     register (or re-register) the task and start it now        Query   show task, process and health
 #   Start / Stop / Restart   manage the running task                   Delete  unregister the task (and stop it)
-# The task sits in the public relay path: frp entrance cloud.f-li.cn:6015 -> frpc -> this proxy -> new-api.
+# The task sits in the relay path: public entrance https://rh.1gh.net (frps https vhost -> tunnel -> nginx 8443) -> this proxy 127.0.0.1:6016 -> new-api.
 # If this task is stopped, that entrance returns errors for every client.
 param(
     [Parameter(Mandatory = $false)]
@@ -96,7 +96,7 @@ function Register-ProxyTask {
     $settings.RunOnlyIfNetworkAvailable = $false
     $settings.DisallowStartIfOnBatteries = $false
     Register-ScheduledTask -TaskName $TaskName -Action $actionObj -Trigger $trigger -Principal $principal -Settings $settings `
-        -Description "relay-retry-proxy: model fallback + 403 retry in front of new-api, behind the frp entrance cloud.f-li.cn:6015." -Force | Out-Null
+        -Description "relay-retry-proxy: model fallback + 403 retry in front of new-api, behind public entrance https://rh.1gh.net." -Force | Out-Null
     Write-Host "OK task: $TaskName (AtStartup + 25s, SYSTEM, restart on failure)"
 }
 
@@ -115,7 +115,7 @@ switch ($Action) {
     }
     "Query" { Show-Proxy }
     "Start" { Start-ScheduledTask -TaskName $TaskName; Start-Sleep -Seconds 3; Show-Proxy }
-    "Stop" { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Stop-ProxyProcesses; Write-Host "stopped: $TaskName (relay entrance cloud.f-li.cn:6015 is DOWN until it is started again)" }
+    "Stop" { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Stop-ProxyProcesses; Write-Host "stopped: $TaskName (relay-hub entrance https://rh.1gh.net is DOWN until it is started again)" }
     "Restart" {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 1
